@@ -62,6 +62,8 @@ struct FakeSsh {
     script: PathBuf,
     record: PathBuf,
     tunnels: PathBuf,
+    /// The user `-G` prints when the file exists (else `u`).
+    user: PathBuf,
     pids: Arc<Mutex<Vec<u32>>>,
     /// The preparing and go files of a gated fake.
     gate: Option<(PathBuf, PathBuf)>,
@@ -104,6 +106,7 @@ impl FakeSsh {
         let script = base.with_extension("sh");
         let record = base.with_extension("record");
         let tunnels = base.with_extension("tunnels");
+        let user = base.with_extension("user");
         let gate = gated.then(|| (base.with_extension("preparing"), base.with_extension("go")));
         let (preparing, go) = match &gate {
             Some((preparing, go)) => (preparing.display().to_string(), go.display().to_string()),
@@ -114,7 +117,8 @@ impl FakeSsh {
             &script,
             &format!(
                 "#!/bin/sh\ncase \" $* \" in *\" -G \"*)\n\
-                 printf 'hostname h.example\\nport 22\\nuser u\\n'; exit 0;;\n\
+                 u=u; [ -f '{user}' ] && u=$(cat '{user}')\n\
+                 printf 'hostname h.example\\nport 22\\nuser %s\\n' \"$u\"; exit 0;;\n\
                  *\" -L \"*)\necho tunnel >> '{tunnels}'\n\
                  {FAKE_ARGS_ENV}=\"$*\"\nexport {FAKE_ARGS_ENV}\n\
                  {FAKE_READY_ENV}='{preparing}'\nexport {FAKE_READY_ENV}\n\
@@ -122,6 +126,7 @@ impl FakeSsh {
                  exec '{exe}' {FORWARDER_TEST} --exact --nocapture --test-threads=1 >/dev/null;;\n\
                  esac\ncat '{record}'\n",
                 tunnels = tunnels.display(),
+                user = user.display(),
                 record = record.display(),
                 exe = exe.display(),
             ),
@@ -131,6 +136,7 @@ impl FakeSsh {
             script,
             record,
             tunnels,
+            user,
             pids: Arc::new(Mutex::new(Vec::new())),
             gate,
             _one_at_a_time: one_at_a_time,
@@ -148,6 +154,11 @@ impl FakeSsh {
     fn let_tunnels_bind(&self) {
         let (_, go) = self.gate.as_ref().expect("a gated fake");
         write_file(go, "go\n", "600");
+    }
+
+    /// Makes `-G` print `user` from now on (a configuration that changed).
+    fn resolve_user(&self, user: &str) {
+        write_file(&self.user, user, "600");
     }
 
     fn publish(&self, text: &str) {
@@ -208,7 +219,7 @@ impl FakeSsh {
 impl Drop for FakeSsh {
     fn drop(&mut self) {
         let gate = self.gate.iter().flat_map(|(a, b)| [a, b]);
-        for path in [&self.script, &self.record, &self.tunnels]
+        for path in [&self.script, &self.record, &self.tunnels, &self.user]
             .into_iter()
             .chain(gate)
         {
@@ -376,6 +387,35 @@ fn a_published_tunnel_is_shared_until_its_last_channel_ends() {
     drop(second);
     drop(third);
     wait_until("the tunnels to be reaped", || transport.live_tunnels() == 0);
+    wait_until("the ssh children to exit", || fake.tunnel_pids().is_empty());
+}
+
+/// A published tunnel is reused only for a discovery that reached the target the tunnel was
+/// opened to: the same shared key resolved to another target later (here `-G` prints another
+/// user) ends with `TargetMismatch` before the token goes through the tunnel, and no tunnel is
+/// started (docs/design/ssh-backends.md "포트 발견과 터널의 대상 일치").
+#[test]
+fn a_shared_tunnel_is_not_reused_for_another_target() {
+    let server = echo_server(token('a'));
+    let fake = FakeSsh::new("reuse-target");
+    fake.publish_record(server.addr.port(), token('a'), "instance-1");
+    let transport = fake.transport();
+    let cancel = AttemptCancel::new();
+    let conn = transport.connect(&target(), &cancel).expect("connect");
+    let first = dial_handshake(conn, &client(), Holder::Dialer, None, &cancel).expect("handshake");
+    assert_eq!(transport.live_tunnels(), 1);
+    fake.resolve_user("other");
+    match transport.connect(&target(), &cancel) {
+        Err(ConnectError::TargetMismatch { discovery, tunnel }) => {
+            assert_eq!(discovery.user, "other");
+            assert_eq!(tunnel.user, "u");
+        }
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("the tunnel to user u was reused for user other"),
+    }
+    assert_eq!(fake.tunnels_started(), 1);
+    drop(first);
+    wait_until("the tunnel to be reaped", || transport.live_tunnels() == 0);
     wait_until("the ssh children to exit", || fake.tunnel_pids().is_empty());
 }
 

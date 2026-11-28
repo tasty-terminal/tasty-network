@@ -9,7 +9,7 @@
 pub mod p2p;
 pub mod process;
 pub mod rendezvous;
-mod russh_server;
+pub mod russh_server;
 pub mod scene;
 pub mod sshd;
 pub mod table;

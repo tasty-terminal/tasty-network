@@ -223,7 +223,7 @@ OpenSSH의 `Match command`·`Match sessiontype`은 용도와 명령에 따라 �
 용도마다 해석하므로 포트 발견과 터널이 `Match command`·`Match sessiontype`으로 다른 대상에 갈 수 있다. 발견한 레코드에는 토큰이 있고, handshake v2는 상대 기기 서명을 확인하기 전에 첫 메시지로 토큰을 보낸다([handshake v2](handshake.md)). 그래서 레코드는 발견과 같은 유효 대상으로 가는 터널에만 쓴다(android 요구 #7+).
 
 - 비교하는 값: 실제 호스트·포트·사용자와 `ProxyJump` 홉마다의 같은 세 값(시스템 백엔드는 아래처럼 홉 명세 문자열까지). 세션 키의 첫 두 묶음과 같다(위).
-- 비교하는 자리: 발견 결과로 터널을 만들거나 공유 터널을 다시 쓰고 레코드의 토큰을 넣는 transport 경로(`tasty-net-transport/src/ssh.rs`). 터널을 열거나 다시 쓰기 전, 토큰을 보내기 전에 비교한다. 다시 쓰는 공유 터널은 그 터널을 열 때의 해석 결과와 비교한다. 연결 전 설정 조회(`inspect`)의 결과로는 비교하지 않는다. 실제로 쓴 해석이 아니기 때문이다.
+- 비교하는 자리: 발견 결과로 터널을 만들거나 공유 터널을 다시 쓰고 레코드의 토큰을 넣는 transport 경로(`tasty-net-transport/src/ssh.rs`). 터널을 열거나 다시 쓰기 전, 토큰을 보내기 전에 비교한다. 다시 쓰는 공유 터널은 그 터널을 열 때의 해석 결과(`SshTunnel::effective_target`)와 비교한다. 같은 공유 키가 나중에 다른 대상으로 해석되면(설정이 바뀜, `Match exec`) 그 시도는 공유 터널을 쓰지 않고 `TargetMismatch`로 끝난다(두 백엔드, 시험 `tasty-net-transport/tests/ssh.rs`의 `a_shared_tunnel_is_not_reused_for_another_target`, `tasty-net-demo/tests/ssh_shared_tunnel.rs`의 `a_shared_embedded_tunnel_is_not_reused_for_another_target`). 연결 전 설정 조회(`inspect`)의 결과로는 비교하지 않는다. 실제로 쓴 해석이 아니기 때문이다.
 - 내장 백엔드는 포트 발견 시도가 실제로 쓴 해석 결과와 터널 용도의 해석 결과를 비교한다. 홉마다의 값도 이 레포가 해석하므로 홉별로 비교한다(아래).
 - 시스템 백엔드(director 2937): 용도마다 실제 자식과 같은 인자로 `ssh -G`를 돌려 그 해석의 `hostname`·`port`·`user`와 `proxyjump`를 비교한다. 다르면 토큰을 보내기 전에 `TargetMismatch`로 끝낸다. `proxyjump`는 설정에 적힌 홉 명세를 다시 짠 문자열이다(`readconf.c:3943`–`:3965`). 각 홉의 설정은 그 홉을 여는 `ssh` 프로세스가 따로 해석하므로(`ssh.c:1307`–`:1325`) 최종 목적지의 `ssh -G`(`ssh.c:1612`–`:1615`)로는 홉마다의 유효 호스트·포트·사용자를 얻지 못한다. 그래서 시스템 백엔드의 홉 비교는 홉 명세 문자열 비교까지다.
 - 시스템 백엔드의 한계: 사용자 설정의 `Match exec` 명령이 `ssh -G` 때 한 번 더 실행된다. 두 `ssh -G`와 실제 자식 사이에 설정 파일이 바뀌면 판정이 늦을 수 있다(바뀐 설정은 그다음 시도에서 걸린다).

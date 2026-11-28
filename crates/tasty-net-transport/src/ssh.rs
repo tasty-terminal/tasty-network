@@ -323,6 +323,36 @@ impl SshTransport {
             })
     }
 
+    /// Compares the target the port discovery reached with the one the shared tunnel `hold`
+    /// was opened to (its resolution when it opened), before the tunnel is reused and the
+    /// record's token is sent through it: the same shared key can be resolved to another
+    /// target later (a configuration that changed, `Match exec`). A different one ends with
+    /// [`ConnectError::TargetMismatch`] (docs/design/ssh-backends.md "포트 발견과 터널의 대상
+    /// 일치").
+    fn check_reuse(
+        &self,
+        selected: &SelectedBackend,
+        target: &SshTarget,
+        discovered: &Discovered<ParsedRecord>,
+        hold: &TunnelHold,
+    ) -> Result<(), ConnectError> {
+        let expected = self
+            .connector
+            .discovery_target(selected, target, discovered)
+            .map_err(|e| ConnectError::Tunnel(TunnelError::Backend(e)))?;
+        // A tunnel of the same key was opened with a discovery target of the same backend, so
+        // both sides have one when a backend is built.
+        match (expected, hold.tunnel.effective_target()) {
+            (Some(discovery), Some(tunnel)) if discovery != *tunnel => {
+                Err(ConnectError::TargetMismatch {
+                    discovery: Box::new(discovery),
+                    tunnel: Box::new(tunnel.clone()),
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The published tunnel for `key`, if it still runs.
     fn shared_tunnel(&self, key: &TunnelKey) -> Option<Arc<TunnelHold>> {
         let mut published = lock(&self.published);
@@ -412,6 +442,7 @@ impl SshTransport {
         let mut joined = None;
         let (hold, owned) = match self.shared_tunnel(&key) {
             Some(hold) => {
+                self.check_reuse(&selected, target, &discovered, &hold)?;
                 if let Some(entry) = entry {
                     match (
                         &hold.entry,
