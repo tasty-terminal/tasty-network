@@ -753,9 +753,24 @@ impl P2pEndpoint {
     /// Wait for the next incoming connection up to `limit` (the wait for another caller's
     /// accept counts in it). A close wakes it with [`P2pError::Closed`].
     pub fn accept_timeout(&self, limit: Option<Duration>) -> Result<P2pConnection, P2pError> {
+        self.accept_with_cancel(limit, &P2pCancel::new())?
+            .ok_or(P2pError::TimedOut)
+    }
+
+    /// [`P2pEndpoint::accept_timeout`] that `cancel` also ends: `Ok(None)` once the signal is
+    /// set (also when it is set before the call), and no connection is taken then. A
+    /// connection that came before the signal is returned.
+    pub fn accept_with_cancel(
+        &self,
+        limit: Option<Duration>,
+        cancel: &P2pCancel,
+    ) -> Result<Option<P2pConnection>, P2pError> {
         let Some(life) = &self.inner.on else {
             return Err(P2pError::Disabled);
         };
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
         let core = &life.core;
         let take = async {
             let mut rx = core.accepted_rx.lock().await;
@@ -769,8 +784,23 @@ impl P2pEndpoint {
                 None => take.await,
             }
         };
-        let inner = core.block(wait)??;
-        Ok(P2pConnection::new(life.clone(), inner))
+        // The receive gives a connection up only when it returns it, so a wait the signal ends
+        // takes none.
+        let cancelled = async {
+            cancel.cancelled().await;
+            Ok(None)
+        };
+        let raced = async {
+            tokio::select! {
+                biased;
+                taken = wait => taken.map(Some),
+                none = cancelled => none,
+            }
+        };
+        #[cfg(test)]
+        let raced = cancel.noting_wait(raced);
+        let taken = core.block(raced)??;
+        Ok(taken.map(|inner| P2pConnection::new(life.clone(), inner)))
     }
 
     /// The endpoint's state and registration.

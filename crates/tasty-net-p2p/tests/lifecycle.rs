@@ -1564,3 +1564,46 @@ fn a_stream_open_ends_at_its_limit_or_its_signal() {
     a.ep.close();
     b.ep.close();
 }
+
+/// An accept with a signal ends with `Ok(None)` when the signal is set before the call and
+/// takes no connection then; its limit still ends it with `TimedOut`, and a connection that
+/// comes is returned (docs/design/p2p.md "스트림과 연결 (어댑터와의 경계)"). A signal set while
+/// the accept waits is the crate's unit test
+/// `wait_tests::a_signal_set_while_an_accept_waits_ends_it`, whose hook holds the signal until
+/// the accept waits.
+#[test]
+fn an_accept_ends_at_its_signal() {
+    let w = World::new();
+    let s = w.server(1, server_settings());
+    let (n1, n2) = (w.net.nat(1, NatSpec::eim()), w.net.nat(2, NatSpec::eim()));
+    let a = device(&n1, 2, 1, &s, settings(&[]));
+    let b = device(&n2, 2, 2, &s, settings(&[]));
+    pair(&a, &b);
+    registered(&a);
+    registered(&b);
+    let set = tasty_net_p2p::P2pCancel::new();
+    set.cancel();
+    let r = b.ep.accept_with_cancel(None, &set);
+    assert!(matches!(r, Ok(None)), "{r:?}");
+    let r = b.ep.accept_with_cancel(
+        Some(Duration::from_millis(200)),
+        &tasty_net_p2p::P2pCancel::new(),
+    );
+    assert!(matches!(r, Err(tasty_net_p2p::P2pError::TimedOut)), "{r:?}");
+    // The ended waits took nothing: the next connection comes to the next accept.
+    std::thread::scope(|sc| {
+        let accepted = sc.spawn(|| {
+            b.ep.accept_with_cancel(Some(LONG), &tasty_net_p2p::P2pCancel::new())
+        });
+        let ca = a.ep.connect(b.id()).expect("connect");
+        let cb = accepted
+            .join()
+            .unwrap()
+            .expect("accept")
+            .expect("the connection");
+        assert_eq!(cb.remote_device_id(), a.id());
+        drop((ca, cb));
+    });
+    a.ep.close();
+    b.ep.close();
+}

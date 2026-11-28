@@ -180,3 +180,23 @@ fn a_signal_set_while_a_stream_open_waits_ends_it() {
     a.close();
     b.close();
 }
+
+/// An accept that waits for a connection gives `Ok(None)` within [`SIGNALLED`] when its signal
+/// is set during the wait.
+#[test]
+fn a_signal_set_while_an_accept_waits_ends_it() {
+    let server = Rendezvous::start(213);
+    let peer = DeviceKey::from_seed([215; 32]).id();
+    let b = endpoint(214, server.info, peer, &[]);
+    let cancel = P2pCancel::new();
+    let r = {
+        let (ep, signal) = (b.clone(), cancel.clone());
+        signalled(
+            &cancel,
+            || b.close(),
+            move || ep.accept_with_cancel(None, &signal).map(|c| c.is_some()),
+        )
+    };
+    assert!(matches!(r, Ok(false)), "{r:?}");
+    b.close();
+}
