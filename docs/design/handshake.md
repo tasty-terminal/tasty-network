@@ -109,7 +109,7 @@ dialer 쪽도 2번 메시지를 받은 뒤 서명 → 자기 자신 → TOFU 순
 | `purpose` | 1 | `attach` · `bulk` · `request` |
 | `token` | 1 | 받는 쪽 인스턴스의 연결 토큰, 64자 소문자 hex([기기 키·토큰](identity.md)). SSH 경로만 |
 | `device_id` | 1, 2 | 기기 ID 문자열 |
-| `instance_id` | 1, 2 | 인스턴스 ID(소비자가 준 불투명 문자열). 자기 자신 판정용 |
+| `instance_id` | 1, 2 | 인스턴스 ID(소비자가 준 불투명 문자열). 비어 있으면 안 된다: 받는 쪽은 메시지 1의 빈 값을 `malformed`로 거절하고, dialer는 challenge·hello의 빈 값을 프로토콜 오류로 본다. 같은 규칙으로 dialer 설정 `DialConfig::new`가 빈 값을 `InvalidInstanceId`로 돌려준다. 자기 자신 판정용 |
 | `nonce` | 1, 2 | 32바이트 난수의 hex. SSH 경로만 |
 | `holder` | 1 | `dialer` · `acceptor`. `purpose = attach`일 때만 |
 | `caps` | 1, 2 | 이 레포 수준 capability 이름 목록(예: `net.request`, `net.topology`). 모르는 이름은 무시 |

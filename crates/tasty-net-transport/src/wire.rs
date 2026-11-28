@@ -75,6 +75,12 @@ pub fn is_valid_capability(name: &str) -> bool {
             .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
 }
 
+/// Whether `id` is a valid instance ID: any non-empty text (docs/design/handshake.md "필드").
+/// The accepting end refuses another one as `malformed`, the dialer refuses an acceptor's.
+pub(crate) fn valid_instance_id(id: &str) -> bool {
+    !id.is_empty()
+}
+
 /// Checks a capability list: every name valid, no name twice.
 pub(crate) fn valid_caps(caps: &[String]) -> bool {
     caps.iter().all(|c| is_valid_capability(c))
@@ -251,7 +257,7 @@ pub(crate) fn parse_fields(
         .and_then(Purpose::parse)
         .ok_or(RejectReason::Malformed)?;
     let instance_id = string_field(params, "instance_id", true)?
-        .filter(|s| !s.is_empty())
+        .filter(|s| valid_instance_id(s))
         .ok_or(RejectReason::Malformed)?
         .to_string();
     let ext = string_field(params, "ext", false)?.map(str::to_string);
@@ -336,7 +342,7 @@ impl Greeting {
     fn parse(fields: &Map<String, Value>, ssh: bool) -> Option<Self> {
         let device_id = DeviceId::from_str(fields.get("device_id")?.as_str()?).ok()?;
         let instance_id = fields.get("instance_id")?.as_str()?.to_string();
-        if instance_id.is_empty() {
+        if !valid_instance_id(&instance_id) {
             return None;
         }
         let caps = caps_field(fields.get("caps")).ok()?;

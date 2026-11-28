@@ -311,7 +311,7 @@ fn serve_one(
 
 fn dialer(store: Option<Arc<dyn PeerKeyStore>>) -> Dialer {
     Dialer {
-        config: DialConfig::new(key(1), "dialer-1"),
+        config: DialConfig::new(key(1), "dialer-1").expect("instance ID"),
         store,
     }
 }
@@ -1421,7 +1421,7 @@ const MASK: &str = "[token]";
 #[test]
 fn a_token_the_peer_sends_back_is_masked() {
     let dialer = Dialer {
-        config: DialConfig::new(key(1), "dialer-1"),
+        config: DialConfig::new(key(1), "dialer-1").expect("instance ID"),
         store: None,
     };
     let refusing_peer = refuses_with_the_token();
@@ -1487,7 +1487,7 @@ fn a_token_the_peer_gives_as_its_instance_id_is_masked() {
 
 fn peer_instance_id_is_masked(instance_id: &str) {
     let dialer = Dialer {
-        config: DialConfig::new(key(1), "dialer-1"),
+        config: DialConfig::new(key(1), "dialer-1").expect("instance ID"),
         store: None,
     };
     let peer = peer_as(

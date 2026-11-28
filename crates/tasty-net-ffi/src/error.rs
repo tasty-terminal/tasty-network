@@ -15,7 +15,8 @@ use tasty_net_frame::ReadFailure;
 use tasty_net_identity::IdentityError;
 use tasty_net_p2p::{P2pCloseReason, P2pConnectError, P2pError, StopCause};
 use tasty_net_transport::{
-    ConnectError, HandshakeError, ReadError, RejectReason, RequestError, TooOldEvidence,
+    ConnectError, HandshakeError, InvalidInstanceId, ReadError, RejectReason, RequestError,
+    TooOldEvidence,
 };
 
 /// Why the receiving end refused a handshake (`RejectReason`).
@@ -910,6 +911,12 @@ impl From<&P2pError> for SetupFailure {
             kind: error.into(),
             detail: error.to_string(),
         }
+    }
+}
+
+impl From<InvalidInstanceId> for SetupFailure {
+    fn from(_: InvalidInstanceId) -> Self {
+        Self::InvalidInstanceId
     }
 }
 

@@ -34,7 +34,9 @@ pub fn timeouts() -> LinkTimeouts {
 }
 
 pub fn client() -> DialConfig {
-    DialConfig::new(key(1), "dialer-1").with_timeouts(timeouts())
+    DialConfig::new(key(1), "dialer-1")
+        .expect("instance ID")
+        .with_timeouts(timeouts())
 }
 
 /// Takes every attach link and every bulk channel, and counts the links.

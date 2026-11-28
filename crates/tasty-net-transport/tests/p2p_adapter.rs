@@ -356,7 +356,9 @@ impl Pair {
             transport: Arc::new(P2pTransport::new(a.clone()).with_connections(table_a.clone())),
             a,
             b,
-            dial: DialConfig::new(ka, format!("dialer-{seed}")).with_timeouts(timeouts()),
+            dial: DialConfig::new(ka, format!("dialer-{seed}"))
+                .expect("instance ID")
+                .with_timeouts(timeouts()),
             policy,
             table_a,
             table_b,
@@ -1628,7 +1630,9 @@ fn a_not_paired_close_ends_the_handshake_with_its_code() {
         })
     };
     let transport = P2pTransport::new(a.clone());
-    let dial = DialConfig::new(ka, "dialer-24").with_timeouts(timeouts());
+    let dial = DialConfig::new(ka, "dialer-24")
+        .expect("instance ID")
+        .with_timeouts(timeouts());
     let started = Instant::now();
     let error = loop {
         let cancel = AttemptCancel::new();
@@ -1675,7 +1679,9 @@ fn a_plain_close_during_the_first_handshake_keeps_its_code_in_the_entry() {
     };
     let table = ConnectionTable::default();
     let transport = P2pTransport::new(a.clone()).with_connections(table.clone());
-    let dial = DialConfig::new(ka, "dialer-78").with_timeouts(timeouts());
+    let dial = DialConfig::new(ka, "dialer-78")
+        .expect("instance ID")
+        .with_timeouts(timeouts());
     let started = Instant::now();
     let error = loop {
         let cancel = AttemptCancel::new();
@@ -1728,7 +1734,9 @@ fn a_not_paired_close_before_the_first_stream_keeps_its_code() {
     let b = endpoint(&server, 67, ka.id());
     let table = ConnectionTable::default();
     let transport = P2pTransport::new(a.clone()).with_connections(table.clone());
-    let dial = DialConfig::new(ka, "dialer-66").with_timeouts(timeouts());
+    let dial = DialConfig::new(ka, "dialer-66")
+        .expect("instance ID")
+        .with_timeouts(timeouts());
     for _ in 0..3 {
         let closer = {
             let b = b.clone();

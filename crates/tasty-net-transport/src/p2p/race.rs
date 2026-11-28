@@ -99,7 +99,9 @@ fn a_round_of_the_connection_thread_before_the_cause_is_noted_keeps_the_refusal(
             }));
         });
     }
-    let dial = DialConfig::new(ka, "dialer-200").with_timeouts(timeouts);
+    let dial = DialConfig::new(ka, "dialer-200")
+        .expect("instance ID")
+        .with_timeouts(timeouts);
     let refused = dial_handshake(conn, &dial, Holder::Dialer, None, &cancel);
     assert!(
         matches!(

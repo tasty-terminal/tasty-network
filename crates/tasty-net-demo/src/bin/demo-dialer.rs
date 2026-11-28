@@ -294,7 +294,9 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let dial = Dial {
         transport,
         target,
-        config: DialConfig::new(key, instance_id.clone()).with_timeouts(timeouts),
+        config: DialConfig::new(key, instance_id.clone())
+            .map_err(|e| tasty_net_demo::UsageError(format!("--instance-id: {e}")))?
+            .with_timeouts(timeouts),
         timeouts,
         instance_id,
         also_call: args.value("also-call").map(str::to_string),

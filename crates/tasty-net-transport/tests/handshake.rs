@@ -16,11 +16,11 @@ use tasty_net_identity::{
 use tasty_net_transport::{
     AcceptConfig, Accepted, AttachRequest, AttemptCancel, BulkRequest, ChannelConfig, DialAuth,
     DialConfig, DomainAccept, DomainPolicy, DomainReject, FirstLineError, HandshakeError, Holder,
-    LEGACY_PROTOCOL_ERROR, Link, LinkTimeouts, Listener, MAX_HANDSHAKE_LINE, MemoryListener,
-    MemoryTransport, PeerInfo, RawChannel, RejectReason, RequestError, RequestHandler, Side,
-    TooOldEvidence, Transport, TransportKind, accept_handshake, accept_p2p_handshake,
-    dial_handshake, dial_request, domain_code, memory_channel_pair, memory_transport,
-    read_first_line,
+    InvalidInstanceId, LEGACY_PROTOCOL_ERROR, Link, LinkTimeouts, Listener, MAX_HANDSHAKE_LINE,
+    MemoryListener, MemoryTransport, PeerInfo, RawChannel, RejectReason, RequestError,
+    RequestHandler, Side, TooOldEvidence, Transport, TransportKind, accept_handshake,
+    accept_p2p_handshake, dial_handshake, dial_request, domain_code, memory_channel_pair,
+    memory_transport, read_first_line,
 };
 
 fn key(n: u8) -> DeviceKey {
@@ -116,7 +116,9 @@ fn server(token: Option<ConnectionToken>) -> Server {
 }
 
 fn client(n: u8, instance: &str) -> DialConfig {
-    DialConfig::new(key(n), instance).with_timeouts(timeouts())
+    DialConfig::new(key(n), instance)
+        .expect("instance ID")
+        .with_timeouts(timeouts())
 }
 
 /// Accepts one channel on `listener` and runs the SSH-path accepting handshake on it.
@@ -178,6 +180,20 @@ fn refused_reason(result: Result<Link, HandshakeError>) -> (RejectReason, Option
     match result {
         Err(HandshakeError::Rejected { reason, ext, .. }) => (reason, ext),
         other => panic!("expected a refusal: {other:?}"),
+    }
+}
+
+/// The dialer refuses an instance ID the wire format does not take (an empty one) when it is
+/// made, instead of every peer refusing each handshake as `malformed`; any other text is taken.
+#[test]
+fn a_dialer_needs_a_non_empty_instance_id() {
+    assert_eq!(
+        DialConfig::new(key(1), "").map(|_| ()),
+        Err(InvalidInstanceId)
+    );
+    assert_eq!(InvalidInstanceId.to_string(), "the instance ID is empty");
+    for id in [" ", "x", "인스턴스", "a b\tc"] {
+        assert!(DialConfig::new(key(1), id).is_ok(), "{id:?}");
     }
 }
 
@@ -632,7 +648,9 @@ fn the_same_instance_is_refused_as_self_attach() {
         .connect(&(), &AttemptCancel::new())
         .expect("connect");
     // Same device key and instance as the acceptor.
-    let config = DialConfig::new(key(2), "acceptor-1").with_timeouts(timeouts());
+    let config = DialConfig::new(key(2), "acceptor-1")
+        .expect("instance ID")
+        .with_timeouts(timeouts());
     let result = dial_handshake(conn, &config, Holder::Dialer, None, &AttemptCancel::new());
     assert!(
         matches!(result, Err(HandshakeError::SelfAttach)),

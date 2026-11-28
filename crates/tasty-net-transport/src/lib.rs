@@ -29,7 +29,7 @@
 //! | [`RequestClient`] · [`RequestServer`] · [`RequestHandler`] · [`RequestError`] · [`ServeError`] · [`RESPONSE_TOO_LARGE`] | request channels (port-based lookup, creation, status) |
 //! | [`RejectReason`] · [`HandshakeError`] · [`TooOldEvidence`] · [`P2pCloseReason`] | consumers that branch on why a handshake ended (`is_retryable`) |
 //! | [`Holder`] · [`Side`] · [`Roles`] · [`roles`] | consumers that act on the roles of a link |
-//! | [`Purpose`] · [`PROTO`] · [`STREAM_OPEN_METHOD`] · [`MAX_HANDSHAKE_LINE`] · [`LEGACY_PROTOCOL_ERROR`] · [`is_valid_capability`] · [`InvalidCapabilities`] | the wire constants |
+//! | [`Purpose`] · [`PROTO`] · [`STREAM_OPEN_METHOD`] · [`MAX_HANDSHAKE_LINE`] · [`LEGACY_PROTOCOL_ERROR`] · [`is_valid_capability`] · [`InvalidCapabilities`] · [`InvalidInstanceId`] | the wire constants |
 //! | [`ConnectionTable`] · [`ConnectionTableConfig`] · [`ConnectionInfo`] · [`ConnectionId`] · [`ConnectionEvent`] · [`ConnectionState`] · [`ConnectionPeer`] · [`PathKind`] · [`Direction`] · [`Phase`] · [`Cause`] · [`Segment`] · [`Via`] · [`HistoryEntry`] · [`LinkInfo`] · [`EdgeTransport`] · [`RedialProgress`] · [`settings`] · [`Redialer`] · [`RedialerConfig`] · [`RedialError`] | consumers that show which devices this one is connected with, over which path and addresses (docs/design/transport.md "연결 목록") |
 #![cfg_attr(
     feature = "ssh",
@@ -88,8 +88,8 @@ pub use domain::{
 pub use end::{EndReason, LinkCloser};
 pub use handshake::{
     AcceptConfig, Accepted, DEFAULT_MAX_HANDSHAKES, DialConfig, FirstLineError,
-    InvalidCapabilities, RoleProposal, accept_handshake, accept_p2p_handshake, dial_handshake,
-    dial_request, read_first_line,
+    InvalidCapabilities, InvalidInstanceId, RoleProposal, accept_handshake, accept_p2p_handshake,
+    dial_handshake, dial_request, read_first_line,
 };
 pub use heartbeat::HeartbeatPolicy;
 pub use link::{BulkChannel, Link, LinkTimeouts, PeerInfo};

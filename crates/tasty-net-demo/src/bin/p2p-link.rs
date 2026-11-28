@@ -246,7 +246,8 @@ fn run() -> Result<ExitCode, Failure> {
         None => listen(end, key, instance_id, timeouts),
         Some(target) => {
             let patience = args.millis("patience-ms", DEFAULT_PATIENCE)?;
-            Ok(dial_link(end, key, instance_id, timeouts, target, patience))
+            let dial = DialConfig::new(key, instance_id)?.with_timeouts(timeouts);
+            Ok(dial_link(end, &dial, target, patience))
         }
     }
 }
@@ -570,23 +571,15 @@ impl Up {
     }
 }
 
-fn dial_link(
-    end: Ends,
-    key: DeviceKey,
-    instance_id: String,
-    timeouts: LinkTimeouts,
-    target: DeviceId,
-    patience: Duration,
-) -> ExitCode {
+fn dial_link(end: Ends, dial: &DialConfig, target: DeviceId, patience: Duration) -> ExitCode {
     let transport = P2pTransport::new(end.endpoint.clone()).with_connections(end.table.clone());
-    let dial = DialConfig::new(key, instance_id).with_timeouts(timeouts);
     let lines = stdin_lines();
     let cancel = AttemptCancel::new();
     let hold = std::env::var_os(HOLD_ATTEMPT_ENV).is_some_and(|v| v == "1");
     let attempt = || {
         let linked = connect(&transport, target, patience, &cancel)
             .map_err(HandshakeError::Connect)
-            .and_then(|conn| dial_handshake(conn, &dial, Holder::Dialer, None, &cancel));
+            .and_then(|conn| dial_handshake(conn, dial, Holder::Dialer, None, &cancel));
         if hold {
             hold_attempt(&linked, &cancel, patience);
         }

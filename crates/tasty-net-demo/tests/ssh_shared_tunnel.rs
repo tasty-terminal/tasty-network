@@ -68,6 +68,7 @@ fn a_shared_embedded_tunnel_is_not_reused_for_another_target() {
     let target = SshTarget::parse("h.example");
     let cancel = AttemptCancel::new();
     let dial = DialConfig::new(DeviceKey::generate().expect("device key"), "shared-tunnel")
+        .expect("instance ID")
         .with_timeouts(tasty_net_demo::link_timeouts(Duration::from_secs(10)));
     let conn = transport.connect(&target, &cancel).expect("connect");
     let link = dial_handshake(conn, &dial, Holder::Dialer, None, &cancel).expect("handshake");

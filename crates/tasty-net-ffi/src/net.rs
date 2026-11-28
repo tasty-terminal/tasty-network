@@ -289,14 +289,16 @@ impl TastyNet {
                     detail: e.to_string(),
                 })?;
         }
-        // The handshake wire format takes any non-empty `instance_id`; the core `DialConfig`
-        // does not check it, so a peer would refuse every handshake of an empty one.
+        // `DialConfig::new` below refuses an instance ID the wire format does not take (an
+        // empty one); its rule is checked here first only so that a refused setup makes no
+        // device key, as a refused setting does not.
         if config.instance_id.is_empty() {
             return Err(SetupFailure::InvalidInstanceId);
         }
         let key_dir = PathBuf::from(&config.key_dir);
         let key = DeviceKey::load_or_create(&key_dir).map_err(|e| SetupFailure::from(&e))?;
         let dial = DialConfig::new(key.clone(), config.instance_id.clone())
+            .map_err(SetupFailure::from)?
             .with_caps(config.caps.clone())
             .map_err(|_| SetupFailure::InvalidCapabilities)?;
         let table = ConnectionTable::new(ConnectionTableConfig::new());

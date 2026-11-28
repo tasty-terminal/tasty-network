@@ -61,7 +61,9 @@ fn timeouts() -> LinkTimeouts {
 }
 
 fn dialer() -> DialConfig {
-    DialConfig::new(key(1), "dialer-1").with_timeouts(timeouts())
+    DialConfig::new(key(1), "dialer-1")
+        .expect("instance ID")
+        .with_timeouts(timeouts())
 }
 
 /// Fails when `text` holds a secret in a form this end masks: the token's hex in any case, the

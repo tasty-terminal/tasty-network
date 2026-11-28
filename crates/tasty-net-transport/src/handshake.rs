@@ -38,7 +38,7 @@ use crate::transport::{Connection, DialAuth, TransportKind};
 use crate::wire::{
     Ack, Greeting, MAX_HANDSHAKE_LINE, OpenIn, OpenOut, PROTO, Path, Purpose, Reply, Signer,
     Transcript, check_token, encode_proof, parse_fields, parse_open_line, parse_proof, parse_reply,
-    valid_caps,
+    valid_caps, valid_instance_id,
 };
 
 /// A capability list with an invalid or repeated name.
@@ -52,6 +52,20 @@ impl fmt::Display for InvalidCapabilities {
 }
 
 impl std::error::Error for InvalidCapabilities {}
+
+/// An instance ID the handshake wire format does not take: it is empty
+/// (docs/design/handshake.md "필드"). The peer would refuse every handshake with it as
+/// `malformed`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvalidInstanceId;
+
+impl fmt::Display for InvalidInstanceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the instance ID is empty")
+    }
+}
+
+impl std::error::Error for InvalidInstanceId {}
 
 type SharedStore = Arc<dyn PeerKeyStore + Send + Sync>;
 
@@ -98,18 +112,23 @@ impl fmt::Debug for DialConfig {
 }
 
 impl DialConfig {
-    /// A dialer with `key` and the consumer's opaque `instance_id`. The defaults: no
-    /// capability, [`LinkTimeouts::default`], [`HeartbeatPolicy::Periodic`] (the tasty
-    /// client's policy), no TOFU check.
-    pub fn new(key: DeviceKey, instance_id: impl Into<String>) -> Self {
-        Self {
+    /// A dialer with `key` and the consumer's opaque `instance_id`, which must be what the
+    /// wire format takes (not empty): the peer would refuse every handshake of another one.
+    /// The defaults: no capability, [`LinkTimeouts::default`], [`HeartbeatPolicy::Periodic`]
+    /// (the tasty client's policy), no TOFU check.
+    pub fn new(key: DeviceKey, instance_id: impl Into<String>) -> Result<Self, InvalidInstanceId> {
+        let instance_id = instance_id.into();
+        if !valid_instance_id(&instance_id) {
+            return Err(InvalidInstanceId);
+        }
+        Ok(Self {
             key,
-            instance_id: instance_id.into(),
+            instance_id,
             caps: Vec::new(),
             timeouts: LinkTimeouts::default(),
             heartbeat: HeartbeatPolicy::Periodic,
             tofu: None,
-        }
+        })
     }
 
     /// The capability names this end offers.
