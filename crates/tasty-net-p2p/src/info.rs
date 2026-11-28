@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -204,6 +204,9 @@ pub(crate) struct Rec {
 #[derive(Debug)]
 pub(crate) struct Tracker {
     records: Mutex<BTreeMap<u64, Arc<Mutex<Rec>>>>,
+    /// The endpoint ended ([`Tracker::end`]): no attempt enters the list any more. Set and
+    /// read with `records` locked.
+    ended: AtomicBool,
     next: AtomicU64,
     events: Arc<Events>,
     history_limit: usize,
@@ -225,6 +228,7 @@ impl Tracker {
     pub(crate) fn new(events: Arc<Events>, history_limit: usize) -> Self {
         Tracker {
             records: Mutex::default(),
+            ended: AtomicBool::new(false),
             next: AtomicU64::new(u64::MIN),
             events,
             history_limit,
@@ -238,7 +242,8 @@ impl Tracker {
     /// by the queue's limit). The list stays locked
     /// until the event is queued, so the endpoint's end ([`Tracker::close_attempts`]) either
     /// sees the attempt with its first event already queued or comes before it (the lock order
-    /// is the record, then the list, then the queue).
+    /// is the record, then the list, then the queue). After [`Tracker::end`] the attempt is
+    /// `Closed` from the start: it does not enter the list and gives no event.
     pub(crate) fn start(
         self: &Arc<Self>,
         side: Side,
@@ -285,8 +290,12 @@ impl Tracker {
         };
         let mut r = lock(&t.rec);
         let mut list = lock(&self.records);
-        list.insert(id, Arc::clone(&t.rec));
-        t.record(&mut r, None, phase, cause);
+        if self.ended.load(Ordering::Relaxed) {
+            r.info.state = AttemptPhase::Closed;
+        } else {
+            list.insert(id, Arc::clone(&t.rec));
+            t.record(&mut r, None, phase, cause);
+        }
         drop(list);
         drop(r);
         t
@@ -297,10 +306,25 @@ impl Tracker {
     /// gets its `Closed` transition and leaves the list. A connection closes through its own
     /// watcher.
     pub(crate) fn close_attempts(self: &Arc<Self>, cause: &Cause) {
-        let records: Vec<_> = lock(&self.records)
-            .iter()
-            .map(|(id, rec)| (*id, Arc::clone(rec)))
-            .collect();
+        self.close_in(cause, false);
+    }
+
+    /// [`Tracker::close_attempts`] for the last time: an attempt that starts after it does not
+    /// enter the list (its start and its `Closed` would come after the endpoint's `Off`).
+    pub(crate) fn end(self: &Arc<Self>, cause: &Cause) {
+        self.close_in(cause, true);
+    }
+
+    fn close_in(self: &Arc<Self>, cause: &Cause, end: bool) {
+        let records: Vec<_> = {
+            let list = lock(&self.records);
+            if end {
+                self.ended.store(true, Ordering::Relaxed);
+            }
+            list.iter()
+                .map(|(id, rec)| (*id, Arc::clone(rec)))
+                .collect()
+        };
         for (id, rec) in records {
             let t = Tracked {
                 id,
@@ -647,5 +671,77 @@ mod tests {
         );
         let listed: Vec<_> = tracker.snapshot().iter().map(|i| i.id).collect();
         assert_eq!(listed, [first]);
+    }
+
+    /// An attempt that starts after the endpoint's end is `Closed` from the start: it is not
+    /// in the list, it gives no event, and its later moves give none either.
+    #[test]
+    fn an_attempt_that_starts_after_the_end_is_not_listed() {
+        let events = Arc::new(Events::new(16));
+        let tracker = Arc::new(Tracker::new(events.clone(), 16));
+        let peer = tasty_net_identity::DeviceKey::from_seed([7; 32]).id();
+        tracker.end(&Cause::named("endpoint_off"));
+        let t = tracker.start(
+            Side::Dialer,
+            peer,
+            AttemptPhase::Requesting,
+            Cause::named("connect_called"),
+            |_| {},
+        );
+        assert_eq!(t.phase(), AttemptPhase::Closed);
+        t.to(AttemptPhase::Scheduled, Cause::named("punch_go"));
+        t.to(AttemptPhase::Closed, Cause::named("endpoint_off"));
+        assert!(tracker.snapshot().is_empty());
+        assert!(events.drain().is_empty());
+    }
+
+    /// An attempt starting while the endpoint ends (`end`, then `Off` and the end of the
+    /// queue), closing itself when it sees the end: either its start and its `Closed` both
+    /// come before `Off`, or it gives no event; the list keeps nothing.
+    #[test]
+    fn an_attempt_starting_during_the_end_gives_its_events_before_off_or_none() {
+        let peer = tasty_net_identity::DeviceKey::from_seed([7; 32]).id();
+        for _ in 0..500 {
+            let events = Arc::new(Events::new(16));
+            let tracker = Arc::new(Tracker::new(events.clone(), 16));
+            let off = P2pEvent::Transition {
+                subject: Subject::Endpoint,
+                from: Some(Phase::Endpoint(EndpointPhase::Registered)),
+                to: Phase::Endpoint(EndpointPhase::Off),
+                cause: Cause::named("disabled"),
+                at: SystemTime::now(),
+                nat: None,
+            };
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    let t = tracker.start(
+                        Side::Dialer,
+                        peer,
+                        AttemptPhase::Requesting,
+                        Cause::named("connect_called"),
+                        |_| {},
+                    );
+                    t.to(AttemptPhase::Closed, Cause::named("endpoint_off"));
+                });
+                s.spawn(|| {
+                    tracker.end(&Cause::named("endpoint_off"));
+                    events.push(off.clone());
+                    events.end();
+                });
+            });
+            let got: Vec<_> = events
+                .drain()
+                .into_iter()
+                .map(|e| match e {
+                    P2pEvent::Transition { to, .. } => to,
+                    P2pEvent::Lagged { .. } => panic!("lagged"),
+                })
+                .collect();
+            let start = Phase::Attempt(AttemptPhase::Requesting);
+            let closed = Phase::Attempt(AttemptPhase::Closed);
+            let ended = Phase::Endpoint(EndpointPhase::Off);
+            assert!(got == [start, closed, ended] || got == [ended], "{got:?}");
+            assert!(tracker.snapshot().is_empty());
+        }
     }
 }

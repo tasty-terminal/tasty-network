@@ -942,8 +942,9 @@ fn shutdown_work(core: Arc<Core>) -> crate::runtime::Shutdown {
             }
             let _released = core.gate.release();
             drop(lock(&core.key_hold).take());
-            // An attempt the server loop began while the shutdown started ends here too.
-            core.tracker.close_attempts(&off);
+            // An attempt the server loop began while the shutdown started ends here too. An
+            // attempt that starts after this does not enter the list and gives no event.
+            core.tracker.end(&off);
             // `Off` ends the registration in the same section: the server loop may not have
             // cleared it yet (or never will, when the runtime ends its task first), and the
             // state shows no link, no judgement and no value of it from `Off` on. A judgement
