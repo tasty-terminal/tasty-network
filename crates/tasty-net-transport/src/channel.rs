@@ -136,7 +136,7 @@ impl RawChannel {
         let mut channel = Self::new(
             Box::new(SharedTcp(Arc::clone(&stream))),
             Box::new(SharedTcp(Arc::clone(&stream))),
-            Arc::new(TcpControl { stream }),
+            Arc::new(TcpControl::new(stream)),
             kind,
         );
         channel.addrs = addrs.ok();
@@ -839,6 +839,62 @@ impl Drop for ChannelWriter {
 /// Control of a TCP channel.
 pub(crate) struct TcpControl {
     stream: Arc<TcpStream>,
+    /// The error the socket held when a timeout call first failed ([`TcpControl::explained`]).
+    held: Mutex<Option<HeldError>>,
+}
+
+/// A socket error kept to explain later failed timeout calls: taking it clears it on the
+/// socket.
+#[derive(Clone, Copy)]
+struct HeldError {
+    kind: io::ErrorKind,
+    code: Option<i32>,
+}
+
+impl HeldError {
+    fn of(error: &io::Error) -> Self {
+        Self {
+            kind: error.kind(),
+            code: error.raw_os_error(),
+        }
+    }
+
+    fn to_error(self) -> io::Error {
+        self.code
+            .map_or_else(|| io::Error::from(self.kind), io::Error::from_raw_os_error)
+    }
+}
+
+impl TcpControl {
+    fn new(stream: Arc<TcpStream>) -> Self {
+        Self {
+            stream,
+            held: Mutex::new(None),
+        }
+    }
+
+    /// A failed timeout call explained by the error the socket holds. A peer's reset closes
+    /// the socket both ways, and macOS (XNU) then refuses socket options with `EINVAL` while
+    /// the socket still holds `ECONNRESET`; Linux takes the options. So a call the OS refused
+    /// (an error with an OS code) returns the socket's error when it holds one, taken once and
+    /// kept for the later refusals (a reset socket does not come back), and its own error
+    /// otherwise. A call refused without an OS code (an argument the standard library refuses,
+    /// such as a zero timeout) always returns its own error.
+    fn explained(&self, result: io::Result<()>) -> io::Result<()> {
+        let Err(error) = result else {
+            return Ok(());
+        };
+        if error.raw_os_error().is_none() {
+            return Err(error);
+        }
+        let mut held = lock(&self.held);
+        if held.is_none()
+            && let Ok(Some(socket)) = self.stream.take_error()
+        {
+            *held = Some(HeldError::of(&socket));
+        }
+        Err(held.map_or(error, HeldError::to_error))
+    }
 }
 
 /// A half of a TCP channel on the handle its [`TcpControl`] sets the timeouts of.
@@ -862,11 +918,11 @@ impl Write for SharedTcp {
 
 impl ChannelControl for TcpControl {
     fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        self.stream.set_read_timeout(timeout)
+        self.explained(self.stream.set_read_timeout(timeout))
     }
 
     fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        self.stream.set_write_timeout(timeout)
+        self.explained(self.stream.set_write_timeout(timeout))
     }
 
     fn shutdown_write(&self) -> io::Result<()> {
@@ -934,6 +990,89 @@ mod tests {
         let end = b.reader.read_frame().expect_err("EOF after the last frame");
         assert_eq!(end.failure(), ReadFailure::PeerClosed);
         drop(writer.join().expect("writer"));
+    }
+
+    /// A timeout call on a TCP channel whose peer reset it succeeds or gives the reset, never
+    /// the OS refusal of options on a socket shut both ways (macOS: `EINVAL`), also on later
+    /// calls; a zero timeout, which the standard library refuses, still gives `InvalidInput`.
+    /// The peer gets bytes and closes without reading them, which resets the connection; the
+    /// reset is seen by peeking before the calls. Windows may name the reset an abort.
+    #[test]
+    fn a_timeout_call_on_a_reset_tcp_channel_gives_the_reset() {
+        const WAIT: Duration = Duration::from_secs(5);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let dialed = TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
+        let (accepted, _) = listener.accept().expect("accept");
+        let probe = dialed.try_clone().expect("clone");
+        // Set while the connection is up: the peeks below wait at most this long each.
+        probe
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .expect("probe timeout");
+        accepted
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .expect("peer timeout");
+        let ch = RawChannel::from_tcp(dialed).expect("dialer");
+        (&probe).write_all(b"unread").expect("write");
+        let until = Instant::now() + WAIT;
+        let mut byte = [0u8; 1];
+        while !matches!(accepted.peek(&mut byte), Ok(n) if n > 0) {
+            assert!(Instant::now() < until, "the bytes did not arrive");
+        }
+        drop(accepted);
+        loop {
+            match probe.peek(&mut byte) {
+                // Windows may name the peer's reset an abort.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    break;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                other => panic!("not a reset: {other:?}"),
+            }
+            assert!(Instant::now() < until, "the reset did not arrive");
+        }
+        let control = ch.control();
+        for round in 0..2 {
+            for (what, result) in [
+                (
+                    "read",
+                    control.set_read_timeout(Some(Duration::from_secs(1))),
+                ),
+                (
+                    "write",
+                    control.set_write_timeout(Some(Duration::from_secs(1))),
+                ),
+            ] {
+                if let Err(e) = result {
+                    assert!(
+                        matches!(
+                            e.kind(),
+                            io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                        ),
+                        "{what} timeout, call {round}: {e}"
+                    );
+                }
+            }
+        }
+        // An argument the standard library refuses keeps its own error, also after a reset
+        // was taken.
+        for (what, result) in [
+            ("read", control.set_read_timeout(Some(Duration::ZERO))),
+            ("write", control.set_write_timeout(Some(Duration::ZERO))),
+        ] {
+            assert!(
+                matches!(&result, Err(e) if e.kind() == io::ErrorKind::InvalidInput),
+                "{what} timeout of zero: {result:?}"
+            );
+        }
     }
 
     #[test]
