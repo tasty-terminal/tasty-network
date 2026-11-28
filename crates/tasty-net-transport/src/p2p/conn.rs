@@ -76,6 +76,8 @@ struct Channels {
     /// The QUIC connection ended (its thread saw the end, whoever closed it): no channel
     /// takes it and no drain timer waits on it.
     ended: bool,
+    /// The streams whose finish waits for the peer's end, woken when the connection ends.
+    finishing: Vec<Weak<stream::Stream>>,
 }
 
 impl Channels {
@@ -194,10 +196,30 @@ impl ConnState {
     }
 
     /// The connection's thread saw the connection end: wakes the drain timer, which then
-    /// lets the connection go, and no later channel end starts one.
+    /// lets the connection go, and no later channel end starts one; wakes every stream's
+    /// finish that waits for the peer's end, which no longer comes.
     fn mark_ended(&self) {
-        lock(&self.channels).ended = true;
+        let finishing = {
+            let mut channels = lock(&self.channels);
+            channels.ended = true;
+            std::mem::take(&mut channels.finishing)
+        };
         self.channels_changed.notify_all();
+        for stream in finishing.iter().filter_map(Weak::upgrade) {
+            stream.connection_ended();
+        }
+    }
+
+    /// Wakes `stream`'s finish wait when the connection ends ([`ConnState::mark_ended`]).
+    /// False when it ended already: the caller does not wait.
+    pub(crate) fn wake_at_end(&self, stream: &Arc<stream::Stream>) -> bool {
+        let mut channels = lock(&self.channels);
+        if channels.ended {
+            return false;
+        }
+        channels.finishing.retain(|s| s.strong_count() > 0);
+        channels.finishing.push(Arc::downgrade(stream));
+        true
     }
 
     /// Closes the whole connection with `reason`; no new channel takes it.
@@ -322,6 +344,11 @@ pub(crate) struct ChannelSlot {
 }
 
 impl ChannelSlot {
+    /// The connection the place is on.
+    pub(crate) fn conn(&self) -> &Arc<ConnState> {
+        &self.conn
+    }
+
     /// The channel of `control` holds this place: the connection's entry follows it, so a
     /// local end takes the cause of the link whose channel gives the last place back
     /// ([`EndBy::LastLink`]).

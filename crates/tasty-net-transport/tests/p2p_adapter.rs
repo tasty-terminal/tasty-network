@@ -2431,3 +2431,33 @@ fn the_listener_refuses_a_stream_past_its_queue_limit() {
     a.close();
     b.close();
 }
+
+/// The accepting side's finish that waits for the dialer's end (here up to a long drain cap)
+/// stops waiting when the connection ends: a channel dropped while its connection lived does
+/// not keep the accepting endpoint running until the drain cap after the connection's end
+/// (docs/design/transport.md "연결을 닫는 때").
+#[test]
+fn the_finish_wait_ends_with_the_connection() {
+    let long = Duration::from_secs(10);
+    let server = Rendezvous::start();
+    let (a, b, listener) = draining_ends(&server, 104, long);
+    let conn = dial_raw(&a, &b);
+    let mut stream = conn.open_bi().expect("a stream");
+    stream
+        .write_all(b"waits")
+        .expect("bytes that open the stream");
+    let inbound = listener
+        .accept_timeout(Some(PATIENCE))
+        .expect("the channel");
+    // Dropped while the dialer has not ended its side: its finish waits for that end.
+    drop(inbound);
+    // The dialer closes the connection without ending its side.
+    conn.close(P2pCloseReason::Closed);
+    drop((stream, conn, listener, b));
+    let took = bind_again(&server, 105, key(104).id());
+    assert!(
+        took < long / 2,
+        "the accepting endpoint ended {took:?} after the connection's end: the finish wait kept it"
+    );
+    a.close();
+}

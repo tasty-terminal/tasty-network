@@ -62,6 +62,8 @@ struct EndState {
     finished: bool,
     /// The stream was closed both ways.
     aborted: bool,
+    /// The QUIC connection ended: no peer end comes any more.
+    conn_ended: bool,
 }
 
 impl Stream {
@@ -95,6 +97,10 @@ impl Stream {
             if !end.eof_read && !ended {
                 end.finish_wanted = true;
                 drop(end);
+                if !self.wake_at_connection_end() {
+                    // The connection ended meanwhile.
+                    return self.finish_now();
+                }
                 self.finish_after_drain_cap();
                 return Ok(());
             }
@@ -102,7 +108,25 @@ impl Stream {
         self.finish_now()
     }
 
-    /// Finishes at the drain cap unless the peer's end, a forced close or the finish came first.
+    /// Has the connection's end wake the finish wait; false when the connection ended already.
+    /// The stream still holds its place here (a forced close, which gives it back, wants no
+    /// finish).
+    fn wake_at_connection_end(self: &Arc<Self>) -> bool {
+        let conn = lock(&self.slot)
+            .as_ref()
+            .map(|slot| Arc::clone(slot.conn()));
+        conn.is_none_or(|conn| conn.wake_at_end(self))
+    }
+
+    /// The connection ended: a finish that waited for the peer's end stops waiting.
+    pub(crate) fn connection_ended(&self) {
+        lock(&self.end).conn_ended = true;
+        self.end_changed.notify_all();
+    }
+
+    /// Finishes at the drain cap unless the peer's end, a forced close or the finish came
+    /// first; at the connection's end it stops waiting, so the wait does not keep the stream
+    /// (and through it the endpoint) until the drain cap.
     fn finish_after_drain_cap(self: &Arc<Self>) {
         let stream = Arc::clone(self);
         let spawned = std::thread::Builder::new()
@@ -112,6 +136,13 @@ impl Stream {
                 let cap = *lock(&stream.drain_cap);
                 let mut end = lock(&stream.end);
                 while end.finish_wanted && !end.finished && !end.aborted {
+                    if end.conn_ended {
+                        drop(end);
+                        if let Err(error) = stream.finish_now() {
+                            tracing::debug!(%error, "finishing a P2P stream at its connection's end failed");
+                        }
+                        return;
+                    }
                     let Some(left) = cap
                         .checked_sub(started.elapsed())
                         .filter(|d| !d.is_zero())
