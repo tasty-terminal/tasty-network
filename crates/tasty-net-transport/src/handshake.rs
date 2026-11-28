@@ -1538,9 +1538,11 @@ fn hand_over(registration: Registration, closer: &LinkCloser) -> Result<(), Hand
 /// the OS says about a shut socket. On macOS that is `EINVAL` from `setsockopt` (XNU refuses
 /// options on a socket shut in both directions; Linux takes them). So a cancel that came
 /// first is `Cancelled` (also with the ACK out: no channel reaches the caller, and the peer
-/// sees the channel close), a close code is `Closed`, and otherwise the error is the call's
-/// own, kept as [`HandshakeError::Io`]: no frame was read or written, so its kind says
-/// nothing about the peer's bytes.
+/// sees the channel close), a close code is `Closed`, an error that says the connection
+/// dropped (a reset, an abort, an EOF or a broken pipe: a TCP control gives the reset its
+/// socket holds when the peer reset it) is `PeerClosed`, and otherwise the error is the
+/// call's own, kept as [`HandshakeError::Io`]: no frame was read or written, so its kind
+/// says nothing about the peer's bytes.
 fn option_failed(
     cancel: &AttemptCancel,
     control: &dyn ChannelControl,
@@ -1550,6 +1552,14 @@ fn option_failed(
         HandshakeError::Cancelled
     } else if let Some(reason) = control.close_reason() {
         HandshakeError::Closed(reason)
+    } else if matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::BrokenPipe
+    ) {
+        HandshakeError::PeerClosed
     } else {
         HandshakeError::Io(error)
     }
@@ -1930,8 +1940,9 @@ mod tests {
     }
 
     /// Without a cancel or a close code, a failed socket timeout call keeps its own error as
-    /// Io, whatever its kind: InvalidData there is not bytes that are not a frame (no frame
-    /// was read), so it does not become a protocol error.
+    /// Io for every kind but those of a dropped connection (reset, abort, EOF, broken pipe:
+    /// `PeerClosed`): InvalidData there is not bytes that are not a frame (no frame was read),
+    /// so it does not become a protocol error.
     #[test]
     fn a_failed_socket_option_without_a_cancel_stays_io() {
         let peer = PeerInfo {
@@ -2037,5 +2048,58 @@ mod tests {
         }
         assert_eq!(inbound_addrs(TransportKind::Ssh, loopback), None);
         assert_eq!(inbound_addrs(TransportKind::Tcp, None), None);
+    }
+
+    /// Without a cancel or a close code, a socket timeout call that fails with an error of a
+    /// dropped connection (a TCP control gives the reset its socket holds) is `PeerClosed`,
+    /// in the approval wait, a Control read and a Control write.
+    #[test]
+    fn a_socket_option_refused_after_the_peer_dropped_is_peer_closed() {
+        let peer = PeerInfo {
+            device_id: DeviceKey::from_seed([1; 32]).id(),
+            instance_id: "peer".into(),
+            holder: Some(Holder::Acceptor),
+            caps: Vec::new(),
+            transport: TransportKind::Tcp,
+            local_side: Side::Acceptor,
+        };
+        type Step = fn(&mut Io<'_>, &PeerInfo) -> Result<(), HandshakeError>;
+        let steps: [(&str, Step); 3] = [
+            ("approval wait", |io, peer| {
+                let kept: Arc<Mutex<Vec<RoleProposal>>> = Arc::default();
+                let keep = Arc::clone(&kept);
+                let open: ProposalHandler =
+                    Arc::new(move |proposal| keep.lock().expect("lock").push(proposal));
+                await_proposal(io, &open, peer, Duration::from_secs(5)).map(drop)
+            }),
+            ("control read", |io, _| io.read_control().map(drop)),
+            ("control write", |io, _| io.write_control(b"{}")),
+        ];
+        for kind in [
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::BrokenPipe,
+        ] {
+            for (what, step) in steps {
+                let mut ch = RawChannel::new(
+                    Box::new(io::empty()),
+                    Box::new(io::sink()),
+                    Arc::new(FailingOptions(kind)),
+                    TransportKind::Tcp,
+                );
+                let cancel = AttemptCancel::new();
+                let mut io = Io {
+                    ch: &mut ch,
+                    deadline: Instant::now() + Duration::from_secs(5),
+                    cancel: &cancel,
+                };
+                let result = step(&mut io, &peer);
+                assert!(
+                    matches!(result, Err(HandshakeError::PeerClosed)),
+                    "{what}, {kind:?}: {result:?}"
+                );
+            }
+        }
     }
 }
