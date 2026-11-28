@@ -206,6 +206,7 @@ const REKEY_TIME: &str = "embedded.rekey.time";
 const GEX_MIN_BITS: &str = "embedded.gex.min_bits";
 const GEX_PREFERRED_BITS: &str = "embedded.gex.preferred_bits";
 const GEX_MAX_BITS: &str = "embedded.gex.max_bits";
+const EXEC_OUTPUT_BUFFER: &str = "exec.output_buffer";
 
 /// Every setting with its default and range, in the order of the design table.
 pub static DEFAULTS: &[Setting] = &[
@@ -446,6 +447,13 @@ pub static DEFAULTS: &[Setting] = &[
         Value::Count(8192),
         Value::Count(2048),
         Value::Count(8192),
+    ),
+    entry(
+        "exec.output_buffer",
+        Kind::Bytes,
+        Value::Bytes(MIB),
+        Value::Bytes(4 * KIB),
+        Value::Bytes(64 * MIB),
     ),
 ];
 
@@ -1347,6 +1355,12 @@ impl SshSettings {
     /// `embedded.rekey.time`: the russh `Limits::rekey_time_limit`.
     pub fn rekey_time(&self) -> Duration {
         self.duration(REKEY_TIME)
+    }
+
+    /// `exec.output_buffer`: how much stdout and how much stderr of an exec the app may leave
+    /// unread; one more byte ends that exec with `ExecError::OutputLimitExceeded`.
+    pub fn exec_output_buffer(&self) -> usize {
+        self.bytes(EXEC_OUTPUT_BUFFER)
     }
 
     /// `embedded.gex.min_bits`, `preferred_bits`, `max_bits` (`min ≤ preferred ≤ max`).

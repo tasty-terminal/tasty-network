@@ -695,3 +695,18 @@ fn override_values_are_split_like_openssh() {
     assert_eq!(split("x\\y"), Some(vec!["x\\y".to_string()]));
     assert_eq!(split("\"open"), None);
 }
+
+#[test]
+fn the_exec_output_buffer_is_a_size_of_its_range() {
+    let mut settings = SshSettings::new();
+    assert_eq!(settings.exec_output_buffer(), 1024 * 1024);
+    settings
+        .set("exec.output_buffer", Value::Bytes(4 * 1024))
+        .unwrap();
+    assert_eq!(settings.exec_output_buffer(), 4 * 1024);
+    assert!(
+        settings
+            .set("exec.output_buffer", Value::Bytes(4 * 1024 - 1))
+            .is_err()
+    );
+}

@@ -213,6 +213,7 @@ P2P에서 두 endpoint 사이의 QUIC 연결 하나를 그 위의 모든 링크�
 | `embedded.gex.min_bits` | 3072 | 2048 ~ 8192 | russh `GexParams`. 세 값은 `min ≤ preferred ≤ max`여야 하고 어긋나면 `SettingsError`로 거절한다 |
 | `embedded.gex.preferred_bits` | 8192 | 2048 ~ 8192 | 같다 |
 | `embedded.gex.max_bits` | 8192 | 2048 ~ 8192 | 같다 |
+| `exec.output_buffer` | 1 MiB | 4 KiB ~ 64 MiB | exec의 stdout·stderr마다 앱이 아직 읽지 않은 바이트의 상한. 정확히 상한까지는 담고, 넘는 첫 바이트가 오면 그 exec만 `ExecError::OutputLimitExceeded`로 끝낸다([SSH 백엔드](ssh-backends.md#출력-상한과-세션-수신-루프)) |
 
 - `backoff.*`와 transport의 `redial.initial`·`redial.multiplier`·`redial.max_delay`(아래 "보관 상한과 재연결 도우미")는 기본값이 같지만 원천은 따로다. `Backoff`는 소비자가 직접 쓰는 도구이고, `Redialer`는 transport 설정으로 받는다. 한쪽을 바꿔도 다른 쪽은 바뀌지 않는다.
 - 설정이 아닌 값:
