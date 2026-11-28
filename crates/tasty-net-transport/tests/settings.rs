@@ -1,20 +1,56 @@
-//! The settings of the connection table and the redialer (docs/design/crates.md "설정값
-//! 규칙", docs/design/testing.md "설정값 시험").
+//! The settings of the connection table, the redialer and the P2P listener
+//! (docs/design/crates.md "설정값 규칙", docs/design/testing.md "설정값 시험").
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tasty_net_transport::settings::{DEFAULTS, Setting, SettingSource, SettingValue};
-use tasty_net_transport::{ConnectionTable, ConnectionTableConfig, Redialer, RedialerConfig};
+use tasty_net_transport::{
+    AcceptConfig, ConnectionTable, ConnectionTableConfig, DomainAccept, DomainPolicy, DomainReject,
+    P2pListener, P2pListenerConfig, Redialer, RedialerConfig,
+};
 
-/// Every setting the connection table and a redialer show.
-fn shown(table: &ConnectionTable, redialer: &Redialer) -> Vec<Setting> {
+/// Every setting the connection table, a redialer and a P2P listener show.
+fn shown(table: &ConnectionTable, redialer: &Redialer, listener: &P2pListener) -> Vec<Setting> {
     table
         .settings()
         .into_iter()
         .chain(redialer.settings())
+        .chain(listener.settings())
         .collect()
+}
+
+/// Takes nothing: the listeners here never get a stream.
+struct NoPolicy;
+
+impl DomainPolicy for NoPolicy {
+    fn accept_attach(
+        &self,
+        _request: &tasty_net_transport::AttachRequest<'_>,
+    ) -> Result<DomainAccept, DomainReject> {
+        Err(DomainReject::new("no"))
+    }
+
+    fn accept_bulk(
+        &self,
+        _request: &tasty_net_transport::BulkRequest<'_>,
+    ) -> Result<DomainAccept, DomainReject> {
+        Err(DomainReject::new("no"))
+    }
+}
+
+/// A P2P listener on an endpoint that is off (it takes nothing), with `settings`.
+fn listener(seed: u8, settings: P2pListenerConfig) -> std::io::Result<P2pListener> {
+    let key = tasty_net_identity::DeviceKey::from_seed([seed; 32]);
+    let off = tasty_net_p2p::P2pEndpoint::bind(tasty_net_p2p::P2pConfig::new(
+        key.clone(),
+        Arc::new(tasty_net_p2p::PairingList::new()),
+    ))
+    .expect("an endpoint that is off");
+    let accept = AcceptConfig::new(key, "settings", None, Arc::new(NoPolicy));
+    P2pListener::with_config(off, accept, settings)
 }
 
 #[test]
@@ -22,20 +58,21 @@ fn settings_list_matches_query() {
     // Untouched: every key of the defaults, with its default value and source.
     let table = ConnectionTable::default();
     let redialer = Redialer::new(&table, RedialerConfig::new()).expect("defaults");
+    let untouched = listener(1, P2pListenerConfig::new()).expect("defaults");
     let listed: Vec<_> = DEFAULTS.iter().map(|d| (d.key, d.value)).collect();
-    let queried: Vec<_> = shown(&table, &redialer)
+    let queried: Vec<_> = shown(&table, &redialer, &untouched)
         .iter()
         .map(|s| (s.key, s.value))
         .collect();
     assert_eq!(queried, listed);
     assert!(
-        shown(&table, &redialer)
+        shown(&table, &redialer, &untouched)
             .iter()
             .all(|s| s.source == SettingSource::Default)
     );
 
     // Each value given: that key is configured with the value, the others stay default.
-    let given: [(&str, SettingValue); 4] = [
+    let given: [(&str, SettingValue); 5] = [
         ("connections.history_limit", SettingValue::Count(4)),
         ("connections.event_queue_limit", SettingValue::Count(9)),
         (
@@ -43,6 +80,7 @@ fn settings_list_matches_query() {
             SettingValue::Duration(Duration::from_millis(250)),
         ),
         ("redial.jitter", SettingValue::Ratio(0.5)),
+        ("p2p.accept_queue_limit", SettingValue::Count(3)),
     ];
     let table = ConnectionTable::new(
         ConnectionTableConfig::new()
@@ -55,7 +93,10 @@ fn settings_list_matches_query() {
     assert_eq!(config.initial(), Duration::from_millis(250));
     assert_eq!(config.multiplier(), 2.0, "not given: the default");
     let redialer = Redialer::new(&table, config).expect("valid");
-    let queried = shown(&table, &redialer);
+    let listener_config = P2pListenerConfig::new().with_queue_limit(3);
+    assert_eq!(listener_config.queue_limit(), 3);
+    let given_listener = listener(2, listener_config).expect("valid");
+    let queried = shown(&table, &redialer, &given_listener);
     assert_eq!(
         queried.iter().map(|s| s.key).collect::<Vec<_>>(),
         DEFAULTS.iter().map(|d| d.key).collect::<Vec<_>>()
@@ -78,6 +119,19 @@ fn settings_list_matches_query() {
     }
     assert_eq!(SettingSource::Configured.as_str(), "configured");
     assert_eq!(SettingSource::Default.as_str(), "default");
+    // Out of range: a listener keeps at least one channel waiting.
+    let refused =
+        listener(3, P2pListenerConfig::new().with_queue_limit(0)).expect_err("a queue limit of 0");
+    assert_eq!(
+        refused.kind(),
+        std::io::ErrorKind::InvalidInput,
+        "{refused}"
+    );
+    let invalid = refused
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<tasty_net_transport::settings::InvalidSetting>())
+        .expect("the invalid setting");
+    assert_eq!(invalid.key, "p2p.accept_queue_limit");
 }
 
 /// A value cell of the design table: `32`, `500 ms`, `30 s`, `0.2`, or a number followed by
@@ -121,7 +175,8 @@ fn table_rows(doc: &str, heading: &str) -> Vec<(String, String)> {
 fn defaults_match_design_tables() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/design/transport.md");
     let doc = std::fs::read_to_string(&path).expect("docs/design/transport.md");
-    let rows = table_rows(&doc, "### 보관 상한과 재연결 도우미");
+    let mut rows = table_rows(&doc, "### 보관 상한과 재연결 도우미");
+    rows.extend(table_rows(&doc, "### P2P 받는 쪽 대기 상한"));
     assert_eq!(
         rows.iter()
             .map(|(k, _)| k.as_str())

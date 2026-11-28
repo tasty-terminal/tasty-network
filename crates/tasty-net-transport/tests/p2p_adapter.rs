@@ -2374,3 +2374,60 @@ fn the_link_that_gives_the_last_place_back_names_the_local_end() {
         drop(second);
     }
 }
+
+/// A listener that is not asked keeps at most `p2p.accept_queue_limit` channels waiting: a
+/// stream past them is refused (its reader sees the reset), the waiting one stays, and once it
+/// is taken the next stream waits again (docs/design/transport.md "P2P 받는 쪽 대기 상한").
+#[test]
+fn the_listener_refuses_a_stream_past_its_queue_limit() {
+    let server = Rendezvous::start();
+    let (ka, kb) = (key(102), key(103));
+    let a = endpoint(&server, 102, kb.id());
+    let b = endpoint(&server, 103, ka.id());
+    let accept = AcceptConfig::new(kb, "acceptor-103", None, Arc::new(Policy::default()))
+        .with_timeouts(timeouts());
+    let listener = P2pListener::with_config(
+        b.clone(),
+        accept,
+        tasty_net_transport::P2pListenerConfig::new().with_queue_limit(1),
+    )
+    .expect("listener");
+    assert_eq!(
+        listener.settings()[0].source,
+        SettingSource::Configured,
+        "{:?}",
+        listener.settings()
+    );
+    let conn = dial_raw(&a, &b);
+    let open = |bytes: &[u8]| {
+        let mut stream = conn.open_bi().expect("a stream");
+        stream.set_read_timeout(Some(PATIENCE));
+        stream.write_all(bytes).expect("bytes that open the stream");
+        stream
+    };
+    let first = open(b"one");
+    wait_until("the waiting channel", || {
+        format!("{listener:?}").contains("waiting: 1")
+    });
+    let mut second = open(b"two");
+    let mut byte = [0u8; 1];
+    let refused = second.read(&mut byte);
+    assert!(
+        matches!(&refused, Err(e) if e.kind() == io::ErrorKind::ConnectionReset),
+        "{refused:?}"
+    );
+    assert!(
+        format!("{listener:?}").contains("waiting: 1"),
+        "{listener:?}"
+    );
+    let taken = listener
+        .accept_timeout(Some(PATIENCE))
+        .expect("the channel that waited");
+    let third = open(b"three");
+    wait_until("the next waiting channel", || {
+        format!("{listener:?}").contains("waiting: 1")
+    });
+    drop((taken, first, second, third, listener, conn));
+    a.close();
+    b.close();
+}

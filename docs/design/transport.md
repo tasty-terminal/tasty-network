@@ -124,6 +124,17 @@ P2P에서 두 endpoint 사이의 QUIC 연결 하나를 그 위의 모든 링크�
   - 첫 스트림이 거절돼 공유 링크가 하나도 없는 연결도 같다. 이 규칙은 handshake와 링크 계약을 쓰는 transport의 P2P 어댑터가 지키므로 시험도 `tasty-net-transport`의 `tests/`에 둔다([크레이트 구성](crates.md#시험의-자리)). 시험은 `rejected_first_stream_ack_is_read`(거절 ACK의 `reason`을 dialer가 읽음)와 `bidirectional_last_frames_are_read`(양쪽이 마지막 프레임을 보낸 정상 종료에서 두 앱이 모두 상대의 마지막 프레임을 읽음)다.
 - 연결 공유의 시작: 새 QUIC 연결은 그 연결을 만든 시도의 첫 채널 handshake가 성공할 때까지 그 시도의 `AttemptCancel`이 소유한다. 그동안 다른 채널은 그 연결을 쓰지 않는다(공개를 기다리거나 시도가 끝나면 새 연결을 연다). handshake가 성공하면 연결을 공유 목록에 공개하고 `AttemptCancel`에서 뺀다. 그 뒤의 연결 수명은 공유 목록이 갖고, 시도 취소는 그 시도의 스트림만 닫는다. 공유 연결에서 채널을 열지 못하면 열려던 때 그 연결이 이미 닫혀 있던 경우(채널 자리를 못 받았거나, 연 스트림이 끝난 연결에서 실패한 경우. 종료 코드 없이 idle timeout으로 끝난 연결도 같다)에만 새 연결을 연다. 그 밖의 실패(시도 취소, async 작업 안의 호출)는 그 실패 뒤 채널 자리를 놓아 연결이 닫히더라도 새 펀칭 없이 그 `connect`의 오류로 돌아온다.
 
+### P2P 받는 쪽 대기 상한
+
+`P2pListener`는 받은 연결의 dialer가 연 스트림을 채널로 받아, `accept`가 가져갈 때까지 대기 큐에 둔다. 큐에 이미 `p2p.accept_queue_limit`개가 있으면 새 스트림은 받지 않고 강제 종료(`reset`·`stop`)한다. 그 스트림을 연 dialer의 handshake는 읽기·쓰기 실패로 끝나고, 같은 연결의 다른 링크·채널과 큐에서 기다리던 채널은 남는다. 근거: `accept`를 부르지 않는 소비자 때문에 메모리가 늘지 않게 한다. 연결 하나의 동시 스트림은 `quic.max_bidi_streams`가 막지만([P2P](p2p.md#설정값)) 연결 수에는 상한이 없다.
+
+| 키 | 기본 | 근거 |
+|---|---|---|
+| `p2p.accept_queue_limit` | 64 | 연결 하나가 동시에 열 수 있는 양방향 스트림 수 `quic.max_bidi_streams`의 기본 64와 같다. 연결 하나가 한꺼번에 연 스트림은 모두 기다릴 수 있다. 1 이상만 받는다 |
+
+- 바꾸기: `P2pListenerConfig::with_queue_limit`로 주고 `P2pListener::with_config`에 넘긴다. 1보다 작으면 `with_config`가 `InvalidInput`(원인은 `InvalidSetting`)으로 거절한다. `P2pListener::new`는 기본값이다.
+- 조회: `P2pListener::settings()`가 `{key, value, source}`(`default`·`configured`)로 돌려준다.
+
 ### 터널 수명과 재연결
 
 - SSH 터널은 공유 핸들 `SshTunnel`이 소유한다. `SshTransport`는 공유 키 (대상, 발견한 원격 포트, 원격 `instance_id`)마다 공개된 터널을 하나 두고, `connect`·`connect_more`로 연 채널(attach 링크, bulk, 요청 채널)이 각각 그 핸들의 참조를 가진다. 마지막 참조가 사라지면 터널 자식을 끝내고 회수한다. 그래서 attach 없이 연 요청 채널은 자기가 만든 터널을 혼자 소유하고, attach와 터널을 함께 쓰던 요청 채널은 attach가 먼저 닫혀도 계속 쓸 수 있다. 터널 자체가 죽으면 그 위 모든 채널이 `PeerClosed`로 끝난다.

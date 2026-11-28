@@ -365,7 +365,7 @@ impl Cancellable for PunchCancel {
 /// Starts the thread that takes the peer's streams on `state` until the connection ends. On
 /// the dialing side every stream the peer opens is refused (only the dialer opens streams); on
 /// the accepting side each one goes to `queue` as a new channel, or is refused when the
-/// listener is gone. Between streams it closes an idle accepted connection after the drain cap.
+/// listener is gone or its queue is full. Between streams it closes an idle accepted connection after the drain cap.
 pub(crate) fn watch(state: Arc<ConnState>, queue: Option<Weak<Queue>>, poll: Duration) {
     let watched = Arc::clone(&state);
     let spawned = std::thread::Builder::new()
@@ -414,19 +414,10 @@ fn serve(state: &Arc<ConnState>, queue: Option<&Weak<Queue>>, poll: Duration) {
 }
 
 fn take(state: &Arc<ConnState>, queue: Option<&Weak<Queue>>, stream: P2pStream) {
-    let queue = match (state.side, queue.and_then(Weak::upgrade)) {
-        (ConnSide::Acceptor, Some(queue)) => queue,
-        _ => {
-            stream::refuse(stream);
-            return;
-        }
-    };
-    let Some(slot) = state.acquire() else {
-        stream::refuse(stream);
-        return;
-    };
-    let channel = stream::channel(stream, &state.conn, state.side, state.drain_cap, slot);
-    queue.push(Arc::clone(state), state.entered(channel));
+    match (state.side, queue.and_then(Weak::upgrade)) {
+        (ConnSide::Acceptor, Some(queue)) => queue.take(state, stream),
+        _ => stream::refuse(stream),
+    }
 }
 
 #[cfg(test)]

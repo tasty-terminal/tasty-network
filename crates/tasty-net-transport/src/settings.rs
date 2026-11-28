@@ -1,11 +1,12 @@
-//! The settings of the connection table and the redialer: their keys, their defaults and how
-//! they are shown (docs/design/crates.md "설정값 규칙", docs/design/transport.md "보관 상한과
-//! 재연결 도우미").
+//! The settings of the connection table, the redialer and the P2P listener: their keys, their
+//! defaults and how they are shown (docs/design/crates.md "설정값 규칙", docs/design/transport.md
+//! "보관 상한과 재연결 도우미", "P2P 받는 쪽 대기 상한").
 //!
 //! [`DEFAULTS`] is the one source of the default values: the `Default` of
-//! [`ConnectionTableConfig`](crate::ConnectionTableConfig) and
-//! [`RedialerConfig`](crate::RedialerConfig) and every `settings()` read it, and a test
-//! compares it with the table of the design document.
+//! [`ConnectionTableConfig`](crate::ConnectionTableConfig),
+//! [`RedialerConfig`](crate::RedialerConfig) and
+//! [`P2pListenerConfig`](crate::P2pListenerConfig) and every `settings()` read it, and a test
+//! compares it with the tables of the design document.
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -28,6 +29,8 @@ pub const REDIAL_JITTER: &str = "redial.jitter";
 pub const REDIAL_GIVE_UP_AFTER: &str = "redial.give_up_after";
 /// `redial.max_attempts`: the most attempts (0: no bound).
 pub const REDIAL_MAX_ATTEMPTS: &str = "redial.max_attempts";
+/// `p2p.accept_queue_limit`: the channels a P2P listener keeps waiting for its `accept`.
+pub const P2P_ACCEPT_QUEUE_LIMIT: &str = "p2p.accept_queue_limit";
 
 /// The keys of [`LinkTimeouts`](crate::LinkTimeouts) as an entry's `applied` shows them.
 pub const LINK_READ_TIMEOUT: &str = "link.read_timeout";
@@ -121,8 +124,8 @@ pub struct DefaultSetting {
     pub value: SettingValue,
 }
 
-/// The defaults of the connection table and the redialer, the rows of the design table in
-/// its order. The keys are written out here (not as the key constants) so that the
+/// The defaults of the connection table, the redialer and the P2P listener, the rows of the
+/// design tables in their order. The keys are written out here (not as the key constants) so that the
 /// `no-hidden-constants` check can compare them with the design table; the
 /// `settings_list_matches_query` test keeps them equal to the constants.
 pub const DEFAULTS: &[DefaultSetting] = &[
@@ -144,6 +147,7 @@ pub const DEFAULTS: &[DefaultSetting] = &[
         SettingValue::Duration(Duration::from_secs(300)),
     ),
     entry("redial.max_attempts", SettingValue::Count(0)),
+    entry("p2p.accept_queue_limit", SettingValue::Count(64)),
 ];
 
 /// One row of [`DEFAULTS`].
@@ -259,6 +263,20 @@ impl fmt::Display for InvalidSetting {
 }
 
 impl std::error::Error for InvalidSetting {}
+
+/// The smallest `p2p.accept_queue_limit`: a listener keeps at least one channel waiting.
+pub(crate) const MIN_ACCEPT_QUEUE_LIMIT: u64 = 1;
+
+/// Checks `p2p.accept_queue_limit`: at least [`MIN_ACCEPT_QUEUE_LIMIT`].
+pub(crate) fn check_accept_queue_limit(limit: u64) -> Result<(), InvalidSetting> {
+    if limit < MIN_ACCEPT_QUEUE_LIMIT {
+        return Err(InvalidSetting {
+            key: P2P_ACCEPT_QUEUE_LIMIT,
+            reason: "must be at least 1",
+        });
+    }
+    Ok(())
+}
 
 /// The smallest multiplier: the waits never shrink.
 pub(crate) const MIN_MULTIPLIER: f64 = 1.0;

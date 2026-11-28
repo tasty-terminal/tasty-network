@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use tasty_net_identity::DeviceId;
-use tasty_net_p2p::{P2pCancel, P2pEndpoint, P2pError};
+use tasty_net_p2p::{P2pCancel, P2pEndpoint, P2pError, P2pStream};
 
 use crate::cancel::AttemptCancel;
 use crate::channel::RawChannel;
@@ -18,16 +18,23 @@ use crate::handshake::{AcceptConfig, Accepted, accept_p2p_handshake};
 use crate::lock::lock;
 use crate::reject::HandshakeError;
 use crate::role::Side;
+use crate::settings::{
+    P2P_ACCEPT_QUEUE_LIMIT, Setting, SettingValue, as_bound, check_accept_queue_limit,
+    default_count, shown,
+};
 use crate::transport::AcceptError;
 
 use super::conn::{ConnSide, ConnState, watch};
 use super::poll_interval;
+use super::stream;
 use super::table::{Followed, open_entry};
 
-/// The streams the connections' threads took, waiting for [`P2pListener::accept`].
+/// The streams the connections' threads took, waiting for [`P2pListener::accept`]: at most
+/// `limit` (`p2p.accept_queue_limit`).
 pub(crate) struct Queue {
     items: Mutex<QueueState>,
     changed: Condvar,
+    limit: usize,
 }
 
 #[derive(Default)]
@@ -42,12 +49,31 @@ struct QueueState {
 }
 
 impl Queue {
-    pub(crate) fn push(&self, conn: Arc<ConnState>, channel: RawChannel) {
+    /// Takes `stream`, which the dialer of `conn` opened, as a waiting channel. It is refused
+    /// (docs/design/transport.md "P2P 받는 쪽 대기 상한") when the queue holds its limit already,
+    /// the listener is gone, or the connection takes no more channel. The place in the queue
+    /// and on the connection is taken in one step, so two connections' threads never take more
+    /// than the limit between them.
+    pub(crate) fn take(&self, conn: &Arc<ConnState>, stream: P2pStream) {
         let mut items = lock(&self.items);
-        if items.ended {
+        let full = items.waiting.len() >= self.limit;
+        let slot = if items.ended || full {
+            None
+        } else {
+            conn.acquire()
+        };
+        let Some(slot) = slot else {
+            drop(items);
+            if full {
+                tracing::debug!(limit = self.limit, "the P2P listener's queue is full");
+            }
+            stream::refuse(stream);
             return;
-        }
-        items.waiting.push_back((conn, channel));
+        };
+        let channel = stream::channel(stream, &conn.conn, conn.side, conn.drain_cap, slot);
+        items
+            .waiting
+            .push_back((Arc::clone(conn), conn.entered(channel)));
         drop(items);
         self.changed.notify_all();
     }
@@ -83,6 +109,7 @@ impl Queue {
 pub struct P2pListener {
     queue: Arc<Queue>,
     config: AcceptConfig,
+    settings: P2pListenerConfig,
     /// Ends the accept thread's wait for a connection.
     stop: P2pCancel,
     accepting: Option<JoinHandle<()>>,
@@ -131,16 +158,66 @@ impl P2pInbound {
     }
 }
 
+/// The settings of a [`P2pListener`] (docs/design/transport.md "P2P 받는 쪽 대기 상한"): what is
+/// not given is the default of [`crate::settings::DEFAULTS`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct P2pListenerConfig {
+    queue_limit: Option<u64>,
+}
+
+impl P2pListenerConfig {
+    /// Every value at its default.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `p2p.accept_queue_limit`: the channels kept waiting for `accept`; a stream past them
+    /// is refused. At least 1.
+    pub fn with_queue_limit(mut self, limit: u64) -> Self {
+        self.queue_limit = Some(limit);
+        self
+    }
+
+    /// The `p2p.accept_queue_limit` in use.
+    pub fn queue_limit(&self) -> u64 {
+        self.queue_limit
+            .unwrap_or_else(|| default_count(P2P_ACCEPT_QUEUE_LIMIT))
+    }
+
+    /// Every value with its source.
+    pub fn settings(&self) -> Vec<Setting> {
+        vec![shown(
+            P2P_ACCEPT_QUEUE_LIMIT,
+            self.queue_limit.map(SettingValue::Count),
+        )]
+    }
+}
+
 impl P2pListener {
     /// Starts taking the connections `endpoint` accepts. `config` is the accepting end of
     /// every handshake on them; its drain cap is also how long an idle accepted connection
     /// waits for its dialer's close. With a table
     /// ([`AcceptConfig::with_connections`]) every accepted QUIC connection is one `p2p_udp`
-    /// entry in it, and its channels are on that entry.
+    /// entry in it, and its channels are on that entry. The listener's own settings are the
+    /// defaults ([`P2pListener::with_config`]).
     pub fn new(endpoint: P2pEndpoint, config: AcceptConfig) -> io::Result<Self> {
+        Self::with_config(endpoint, config, P2pListenerConfig::new())
+    }
+
+    /// [`P2pListener::new`] with `settings`. A value out of its range is refused with
+    /// `InvalidInput` (the error's source is the [`crate::settings::InvalidSetting`]).
+    pub fn with_config(
+        endpoint: P2pEndpoint,
+        config: AcceptConfig,
+        settings: P2pListenerConfig,
+    ) -> io::Result<Self> {
+        let limit = settings.queue_limit();
+        check_accept_queue_limit(limit)
+            .map_err(|invalid| io::Error::new(io::ErrorKind::InvalidInput, invalid))?;
         let queue = Arc::new(Queue {
             items: Mutex::new(QueueState::default()),
             changed: Condvar::new(),
+            limit: as_bound(limit),
         });
         let stop = P2pCancel::new();
         let accepting = {
@@ -154,9 +231,15 @@ impl P2pListener {
         Ok(Self {
             queue,
             config,
+            settings,
             stop,
             accepting: Some(accepting),
         })
+    }
+
+    /// The listener's settings with their sources.
+    pub fn settings(&self) -> Vec<Setting> {
+        self.settings.settings()
     }
 
     /// Waits for the next channel. Fails once the endpoint is closed or off.

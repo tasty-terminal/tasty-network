@@ -94,7 +94,7 @@ pub use heartbeat::HeartbeatPolicy;
 pub use link::{BulkChannel, Link, LinkTimeouts, PeerInfo};
 pub use link_id::LinkId;
 pub use memory::{MemoryListener, MemoryTransport, memory_channel_pair, memory_transport};
-pub use p2p::{P2pInbound, P2pListener, P2pTransport};
+pub use p2p::{P2pInbound, P2pListener, P2pListenerConfig, P2pTransport};
 pub use redial::{RedialError, Redialer, RedialerConfig};
 pub use reject::{HandshakeError, P2pCloseReason, RejectReason, TooOldEvidence};
 pub use request::{

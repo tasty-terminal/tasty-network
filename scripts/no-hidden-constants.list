@@ -195,6 +195,7 @@ target	crates/tasty-net-transport/src/redial.rs
 target	crates/tasty-net-transport/src/link_id.rs
 settings	crates/tasty-net-transport/src/settings.rs
 table	crates/tasty-net-transport/src/settings.rs	transport.md	보관 상한과 재연결 도우미
+table	crates/tasty-net-transport/src/settings.rs	transport.md	P2P 받는 쪽 대기 상한
 allow	crates/tasty-net-transport/src/connection_table/mod.rs	lagged > 0	버린 이벤트가 있는지(있으면 다음 읽기 첫머리에 Lagged)
 allow	crates/tasty-net-transport/src/connection_table/mod.rs	+= 1	세기·번호 매기기: 항목 번호(단조 증가 ID), 버린 이벤트 수, 열린 채널 수를 하나씩
 allow	crates/tasty-net-transport/src/connection_table/mod.rs	history_dropped: 0	새 항목: 버린 이력 수 0에서 시작

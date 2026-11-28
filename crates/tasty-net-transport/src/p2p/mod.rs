@@ -50,7 +50,7 @@ use crate::transport::{
     ConnectError, ConnectOptions, Connection, DialAuth, Endpoint, EndpointHandle, Transport,
 };
 
-pub use listener::{P2pInbound, P2pListener};
+pub use listener::{P2pInbound, P2pListener, P2pListenerConfig};
 
 use conn::{ChannelSlot, ConnSide, ConnState, OwnedConn, PunchCancel, watch};
 use table::{Followed, follow, open_entry, take_pending};
