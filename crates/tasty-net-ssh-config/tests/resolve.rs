@@ -422,7 +422,8 @@ fn a_distribution_keyword_in_an_included_crypto_policy_is_not_refused() {
         "openssh.config",
         "Ciphers aes256-gcm@openssh.com,aes128-ctr\n\
          GSSAPIKexAlgorithms gss-curve25519-sha256-,gss-group14-sha256-\n\
-         RequiredRSASize 2048\n",
+         RequiredRSASize 2048\n\
+         KexAlgorithms mlkem768x25519-sha256,mlkem1024nistp384-sha384,curve25519-sha256\n",
     );
     let top = write(
         &dir,
@@ -450,6 +451,11 @@ fn a_distribution_keyword_in_an_included_crypto_policy_is_not_refused() {
     assert_eq!(
         r.source_of("requiredrsasize").to_string(),
         format!("file:{}:3", policy.display())
+    );
+    // Fedora's key exchange name `mlkem1024nistp384-sha384` is accepted and left out.
+    assert_eq!(
+        r.options.kex_algorithms.as_deref(),
+        Some("mlkem768x25519-sha256,curve25519-sha256")
     );
 }
 

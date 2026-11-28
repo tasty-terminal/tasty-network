@@ -200,6 +200,12 @@ pub(crate) const KEX: &[&str] = &[
     "mlkem768x25519-sha256",
 ];
 
+/// Key exchange names that distribution patches add to `kexalgs[]`
+/// (docs/design/ssh-backends.md "배포판이 더한 지시어"): Fedora's crypto-policies files write
+/// `mlkem1024nistp384-sha384` in `KexAlgorithms`. A value may name them, and the list leaves
+/// them out like a name this build lacks ([`AlgList::all`] does not have them).
+const DISTRIBUTION_KEX: &[&str] = &["mlkem1024nistp384-sha384"];
+
 /// One entry of `keyimpls[]` of `sshkey.c`.
 /// `sigonly` is left out: every list this crate builds includes the signature-only names
 /// (`sshkey_alg_list(.., include_sigonly = 1, ..)` in `fill_default_options`).
@@ -348,13 +354,14 @@ fn names_valid(names: &str, known: impl Fn(&str) -> bool) -> bool {
     found
 }
 
-/// `kex_names_valid`: not empty and every name before the first empty one is known.
+/// `kex_names_valid`: not empty and every name before the first empty one is known, here
+/// or as a distribution name ([`DISTRIBUTION_KEX`]).
 fn kex_names_valid(names: &str) -> bool {
     !names.is_empty()
         && names
             .split(',')
             .take_while(|p| !p.is_empty())
-            .all(|p| KEX.contains(&p))
+            .all(|p| KEX.contains(&p) || DISTRIBUTION_KEX.contains(&p))
 }
 
 /// `sshkey_names_valid2(names, 1, plain_only)`: each name is a key type, or a pattern that
@@ -480,5 +487,27 @@ mod tests {
         assert!(!AlgList::PubkeyAccepted.valid("nope*x"));
         assert!(!AlgList::CaSignature.valid("ssh-rsa-cert-v01@openssh.com"));
         assert!(AlgList::Kex.valid("curve25519-sha256,"));
+    }
+
+    /// A distribution key exchange name is valid in a value and left out of the list.
+    #[test]
+    fn a_distribution_kex_name_is_valid_and_left_out() {
+        assert!(DISTRIBUTION_KEX.iter().all(|n| !KEX.contains(n)));
+        let fedora = "mlkem768x25519-sha256,mlkem1024nistp384-sha384,curve25519-sha256";
+        assert!(AlgList::Kex.valid(fedora));
+        assert!(!AlgList::Kex.valid("mlkem1024nistp384-sha385"));
+        let all = AlgList::Kex.all();
+        assert_eq!(
+            kex_assemble_names(Some(fedora), &AlgList::Kex.default_list(), &all).as_deref(),
+            Some("mlkem768x25519-sha256,curve25519-sha256")
+        );
+        assert_eq!(
+            kex_assemble_names(
+                Some("mlkem1024nistp384-sha384"),
+                &AlgList::Kex.default_list(),
+                &all
+            ),
+            None
+        );
     }
 }

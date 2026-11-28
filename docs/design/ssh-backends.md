@@ -569,6 +569,8 @@ OpenSSH 10.6p2의 `keywords[]`(`readconf.c:178`–`:325`)에는 132개 항목이
 | `ProtocolKeepAlives`, `SetupTimeOut` | Ubuntu 24.04 | `ServerAliveInterval`의 별칭(`ssh_config(5)`: Debian-specific) | 서버 생존 확인 메시지를 보내지 않을 뿐이다. `ServerAliveInterval`로 적으면 적용한다 |
 | `UseBlacklistedKeys` | Ubuntu 24.04 | 그 배포판에서도 버린 지시어(`ssh -v`가 `Deprecated option`을 낸다) | 그 배포판도 적용하지 않는다 |
 
+배포판이 더한 알고리즘 이름도 같다. Fedora 45의 crypto-policies 파일(`/usr/share/crypto-policies/`의 정책 다섯 개 중 DEFAULT·FIPS·FUTURE·LEGACY)은 `KexAlgorithms`에 기준판 `kexalgs[]`에 없는 `mlkem1024nistp384-sha384`를 적는다(그 배포판 `ssh -Q kex`에 있다). 업스트림 `ssh`는 이 값을 `Bad SSH2 KexAlgorithms`로 거부하지만, 내장 백엔드는 값 검증에서 이 이름을 받고, 목록을 만들 때 이 빌드에 없는 이름처럼 뺀다. 이 이름만 남는 값은 목록이 비어 거부한다. 같은 정책 파일의 다른 알고리즘 지시어(`Ciphers`, `MACs`, `PubkeyAcceptedAlgorithms`, `HostbasedAcceptedAlgorithms`, `CASignatureAlgorithms`)에는 기준판이 모르는 이름이 없다.
+
 ## 호스트 키 판정
 
 - 판정은 이식 크레이트의 `KnownHosts::check`가 한다. russh의 known_hosts 도우미(`check_known_hosts_path`)는 쓰지 않는다. 그 도우미는 `@revoked`를 무시하고 줄을 공백 하나로만 나눈다(근거 보고서).

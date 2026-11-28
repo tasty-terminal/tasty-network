@@ -212,8 +212,8 @@ fn an_unknown_keyword_in_a_file_refuses_like_openssh() {
 }
 
 /// A system configuration laid out as Fedora's: `ssh_config.d/50-*.conf` includes a
-/// crypto-policies file with the distribution keyword `GSSAPIKexAlgorithms` in a
-/// `Match final all` block. The embedded backend still connects, and shows the keyword at its
+/// crypto-policies file with the distribution keyword `GSSAPIKexAlgorithms` and Fedora's key
+/// exchange name `mlkem1024nistp384-sha384` in a `Match final all` block. The embedded backend still connects, and shows the keyword at its
 /// line (docs/design/ssh-backends.md "배포판이 더한 지시어"). Unix only: the Include names an
 /// absolute path.
 #[cfg(unix)]
@@ -239,7 +239,8 @@ fn a_distribution_keyword_in_the_system_file_still_connects() {
     let policy = dir.0.join("openssh.config");
     write(
         &policy,
-        "GSSAPIKexAlgorithms gss-curve25519-sha256-,gss-nistp256-sha256-\n",
+        "GSSAPIKexAlgorithms gss-curve25519-sha256-,gss-nistp256-sha256-\n\
+         KexAlgorithms mlkem768x25519-sha256,mlkem1024nistp384-sha384,curve25519-sha256\n",
     );
     write(
         &drop_in.join("50-vendor.conf"),
