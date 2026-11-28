@@ -16,7 +16,7 @@ use crate::discovery::{
 
 use super::resolve::{Purpose, load, resolve_chain};
 use super::session::{
-    ChannelTimer, OpenBound, OpenStop, Session, SessionChannel, close_channel,
+    ChannelTimer, OpenBound, OpenBy, OpenStop, Session, SessionChannel, close_channel,
     open_session_channel, open_within,
 };
 use super::{Bounded, Ctx, Paused, blocking, bounded, run_blocking};
@@ -275,10 +275,12 @@ async fn exec(
         std::sync::Arc::clone(&session.conn.handle),
         ChannelTimer::NONE,
         open_timeout,
-        deadline,
-        &paused,
-        cancel.as_ref(),
-        limits.poll_max,
+        OpenBy {
+            deadline,
+            paused: &paused,
+            cancel: cancel.as_ref(),
+            poll: limits.poll_max,
+        },
     )
     .await?;
     let SessionChannel { mut channel, timer } = match opened {

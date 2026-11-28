@@ -500,26 +500,27 @@ async fn connect_chain(
             None => connect_direct(&plan).await?,
             Some(jump) => {
                 let started = Instant::now();
-                let opened = tokio::time::timeout(
+                let opened = open_channel(
+                    Arc::clone(&jump.handle),
+                    ChannelKind::DirectTcpip {
+                        host: plan.host.clone(),
+                        port: u32::from(plan.port),
+                        originator_port: u32::from(u16::MIN),
+                    },
                     plan.channel_open_timeout,
-                    jump.handle.channel_open_direct_tcpip(
-                        plan.host.clone(),
-                        u32::from(plan.port),
-                        ORIGINATOR,
-                        u32::from(u16::MIN),
-                    ),
+                    None,
                 )
                 .await;
                 let channel = match opened {
-                    Ok(Ok(channel)) => channel,
-                    Ok(Err(e)) => {
+                    Opened::Channel(channel) => channel,
+                    Opened::Failed(e) => {
                         return Err(SshBackendError::Connect {
                             host: plan.host.clone(),
                             port: plan.port,
                             detail: format!("the jump host could not open the channel: {e}"),
                         });
                     }
-                    Err(_) => {
+                    Opened::TimedOut | Opened::Expired | Opened::Cancelled => {
                         return Err(SshBackendError::TimedOut {
                             host: plan.host.clone(),
                             waited: started.elapsed(),
@@ -1794,54 +1795,138 @@ pub(crate) struct SessionChannel {
     pub(crate) timer: ChannelTimer,
 }
 
-/// Opens a `session` channel on `handle` within `open_timeout`, `deadline` (prompt time in
-/// `paused` not counted) and `cancel` (looked at every `poll`). The open runs as its own task,
-/// so a confirmation that comes after this wait gave up still gets its channel closed
-/// ([`close_late`]): the session may stay open for a tunnel, and russh drops a late
-/// confirmation without a close.
+/// The kind of channel [`open_channel`] opens.
+pub(crate) enum ChannelKind {
+    /// A `session` channel (exec, port discovery).
+    Session,
+    /// A `direct-tcpip` channel to `host:port` (a tunnel's forwarded connection, a jump host's
+    /// next hop), from [`ORIGINATOR`] on `originator_port`.
+    DirectTcpip {
+        host: String,
+        port: u32,
+        originator_port: u32,
+    },
+}
+
+/// How [`open_channel`] ended.
+pub(crate) enum Opened {
+    Channel(russh::Channel<russh::client::Msg>),
+    /// The server refused the open, or the session ended first.
+    Failed(russh::Error),
+    /// No answer within the open timeout.
+    TimedOut,
+    /// The caller's deadline passed.
+    Expired,
+    /// The caller's cancel came.
+    Cancelled,
+}
+
+/// The caller's bound on a channel open besides the open timeout: its `deadline` (prompt time
+/// in `paused` not counted) and `cancel` (looked at every `poll`).
+pub(crate) struct OpenBy<'a> {
+    pub(crate) deadline: Instant,
+    pub(crate) paused: &'a Paused,
+    pub(crate) cancel: Option<&'a SshCancel>,
+    pub(crate) poll: Duration,
+}
+
+type OpenAnswer = Result<russh::Channel<russh::client::Msg>, russh::Error>;
+
+/// The record of one waiting channel open (docs/design/ssh-backends.md
+/// `embedded.channel_open_timeout`). The open runs as its own task that keeps waiting for the
+/// server's answer until the session ends, and hands the channel over through this record. A
+/// caller that stops waiting (the open timeout, its deadline or cancel, or its future dropped)
+/// closes the record: from then on the task closes a channel the server confirms, and one
+/// confirmed just before is closed here. russh 0.65.4 cannot close it from the confirmation
+/// callback, whose caller it cannot tell; the open task is the one place that receives it.
+struct WaitingOpen {
+    answer: tokio::sync::oneshot::Receiver<OpenAnswer>,
+    open_timeout: Duration,
+}
+
+impl Drop for WaitingOpen {
+    fn drop(&mut self) {
+        // After `close` the task can hand nothing over; a channel it handed over already is
+        // still here and closed.
+        self.answer.close();
+        if let Ok(Ok(channel)) = self.answer.try_recv()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            let open_timeout = self.open_timeout;
+            drop(rt.spawn(async move { close_channel(&channel, open_timeout).await }));
+        }
+    }
+}
+
+/// Opens a channel of `kind` on `handle`, within `open_timeout` and the caller's bound `by`.
+/// Every channel this backend opens goes through here, so a confirmation that comes after
+/// the wait gave up gets its channel closed ([`WaitingOpen`]). The task of an open the server
+/// never answers ends with the session.
+pub(crate) async fn open_channel(
+    handle: Arc<Handle<Client>>,
+    kind: ChannelKind,
+    open_timeout: Duration,
+    by: Option<OpenBy<'_>>,
+) -> Opened {
+    let (tell, answer) = tokio::sync::oneshot::channel::<OpenAnswer>();
+    let mut waiting = WaitingOpen {
+        answer,
+        open_timeout,
+    };
+    drop(tokio::spawn(async move {
+        let opened = match kind {
+            ChannelKind::Session => handle.channel_open_session().await,
+            ChannelKind::DirectTcpip {
+                host,
+                port,
+                originator_port,
+            } => {
+                handle
+                    .channel_open_direct_tcpip(host, port, ORIGINATOR, originator_port)
+                    .await
+            }
+        };
+        drop(handle);
+        // Nobody waits any more: the channel is closed rather than left open on a session
+        // that may stay open for a tunnel (russh sends no close when a channel drops).
+        if let Err(Ok(channel)) = tell.send(opened) {
+            close_channel(&channel, open_timeout).await;
+        }
+    }));
+    let wait = tokio::time::timeout(open_timeout, &mut waiting.answer);
+    let waited = match by {
+        None => Bounded::Done(wait.await),
+        Some(by) => bounded(wait, by.deadline, by.paused, by.cancel, by.poll).await,
+    };
+    match waited {
+        Bounded::Done(Ok(Ok(Ok(channel)))) => Opened::Channel(channel),
+        Bounded::Done(Ok(Ok(Err(e)))) => Opened::Failed(e),
+        // The task ended without an answer: only a runtime that stops does that.
+        Bounded::Done(Ok(Err(_))) => Opened::Failed(russh::Error::Disconnect),
+        Bounded::Done(Err(_)) => Opened::TimedOut,
+        Bounded::Expired => Opened::Expired,
+        Bounded::Cancelled => Opened::Cancelled,
+    }
+}
+
+/// Opens a `session` channel on `handle` with [`open_channel`], within `open_timeout` and the
+/// caller's bound `by`, and gives it with its `timer`.
 pub(crate) async fn open_session_channel(
     handle: Arc<Handle<Client>>,
     timer: ChannelTimer,
     open_timeout: Duration,
-    deadline: Instant,
-    paused: &Paused,
-    cancel: Option<&SshCancel>,
-    poll: Duration,
+    by: OpenBy<'_>,
 ) -> Result<Bounded<SessionChannel>, SshBackendError> {
-    let mut open = tokio::spawn(async move { handle.channel_open_session().await });
-    let opened = bounded(
-        tokio::time::timeout(open_timeout, &mut open),
-        deadline,
-        paused,
-        cancel,
-        poll,
-    )
-    .await;
-    let gave_up = |open: tokio::task::JoinHandle<_>| {
-        tokio::spawn(close_late(open, open_timeout));
-    };
-    match opened {
-        Bounded::Done(Ok(Ok(Ok(channel)))) => Ok(Bounded::Done(SessionChannel { channel, timer })),
-        Bounded::Done(Ok(Ok(Err(e)))) => Err(SshBackendError::Session {
+    match open_channel(handle, ChannelKind::Session, open_timeout, Some(by)).await {
+        Opened::Channel(channel) => Ok(Bounded::Done(SessionChannel { channel, timer })),
+        Opened::Failed(e) => Err(SshBackendError::Session {
             detail: format!("the exec channel did not open: {e}"),
         }),
-        Bounded::Done(Ok(Err(e))) => Err(SshBackendError::Session {
-            detail: format!("the exec channel open stopped: {e}"),
+        Opened::TimedOut => Err(SshBackendError::Session {
+            detail: format!("the exec channel did not open in {open_timeout:?}"),
         }),
-        Bounded::Done(Err(_)) => {
-            gave_up(open);
-            Err(SshBackendError::Session {
-                detail: format!("the exec channel did not open in {open_timeout:?}"),
-            })
-        }
-        Bounded::Expired => {
-            gave_up(open);
-            Ok(Bounded::Expired)
-        }
-        Bounded::Cancelled => {
-            gave_up(open);
-            Ok(Bounded::Cancelled)
-        }
+        Opened::Expired => Ok(Bounded::Expired),
+        Opened::Cancelled => Ok(Bounded::Cancelled),
     }
 }
 
@@ -1855,20 +1940,4 @@ pub(crate) async fn close_channel(
     let _closed = tokio::time::timeout(open_timeout, channel.close())
         .await
         .is_ok_and(|sent| sent.is_ok());
-}
-
-/// Waits for a channel open that [`open_session_channel`] gave up on and closes the channel if
-/// it opens. Both tasks end with the session at the latest, and an open the server never
-/// answers is given up once more `open_timeout` has gone by: its task is stopped, so
-/// unanswered opens do not pile up on a session a tunnel keeps open
-/// (docs/design/ssh-backends.md `embedded.channel_open_timeout`).
-async fn close_late(
-    mut open: tokio::task::JoinHandle<Result<russh::Channel<russh::client::Msg>, russh::Error>>,
-    open_timeout: Duration,
-) {
-    match tokio::time::timeout(open_timeout, &mut open).await {
-        Ok(Ok(Ok(channel))) => close_channel(&channel, open_timeout).await,
-        Ok(_) => {}
-        Err(_) => open.abort(),
-    }
 }

@@ -40,6 +40,8 @@ pub(crate) enum DirectReply {
     ByPort,
     /// Opens the channel and closes it at once.
     Open,
+    /// Confirms the open only after this long, then keeps the channel open and silent.
+    LateOpen(Duration),
 }
 
 impl DirectReply {
@@ -274,9 +276,17 @@ impl TestServer {
         });
     }
 
-    /// The `session` channels the server confirmed.
+    /// The channels (`session` and late `direct-tcpip`) the server confirmed.
     pub(crate) fn opened(&self) -> Vec<ChannelId> {
         self.opened.lock().expect("opened").clone()
+    }
+
+    /// Whether the server confirmed a channel and the client closed every channel it
+    /// confirmed: no channel stays open on the session.
+    pub(crate) fn all_confirmed_closed(&self) -> bool {
+        let opened = self.opened();
+        let events = self.events();
+        !opened.is_empty() && opened.iter().all(|c| events.contains(&Event::Close(*c)))
     }
 
     pub(crate) fn events(&self) -> Vec<Event> {
@@ -319,7 +329,7 @@ struct Handle {
     flip: bool,
     refusal_hook: Arc<Mutex<Option<RefusalHook>>>,
     events: Arc<Mutex<Vec<Event>>>,
-    /// The `session` channels the server confirmed, in order.
+    /// The channels the server confirmed, in order.
     opened: Arc<Mutex<Vec<ChannelId>>>,
 }
 
@@ -544,6 +554,16 @@ impl Handler for Handle {
     ) -> Result<(), Self::Error> {
         let code = match self.direct {
             DirectReply::Refuse(code) => code,
+            DirectReply::LateOpen(after) => {
+                let (id, opened) = (channel.id(), Arc::clone(&self.opened));
+                tokio::spawn(async move {
+                    tokio::time::sleep(after).await;
+                    reply.accept().await;
+                    opened.lock().expect("opened").push(id);
+                    drop(channel);
+                });
+                return Ok(());
+            }
             DirectReply::Open => {
                 reply.accept().await;
                 let _closed = channel.close().await.is_ok();

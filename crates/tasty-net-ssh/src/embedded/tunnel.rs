@@ -14,7 +14,7 @@ use crate::backend::SshBackendError;
 use crate::listener::{ChannelRefusal, ChannelSlot, ListenerVerdict, StderrMarks, VerdictTiming};
 use crate::settings::SshSettings;
 
-use super::session::{ORIGINATOR, Session};
+use super::session::{ChannelKind, ORIGINATOR, Opened, Session, open_channel};
 use super::{LOG_TARGET, run_blocking};
 
 /// A local loopback port forwarded over an embedded session.
@@ -172,7 +172,7 @@ async fn forward(
     relay(
         &mut stream,
         peer,
-        &handle,
+        handle,
         remote_port,
         open_timeout,
         &marks,
@@ -207,38 +207,41 @@ impl Drop for Held<'_> {
 async fn relay(
     stream: &mut tokio::net::TcpStream,
     peer: SocketAddr,
-    handle: &russh::client::Handle<super::hostkey::Client>,
+    handle: Arc<russh::client::Handle<super::hostkey::Client>>,
     remote_port: u16,
     open_timeout: Duration,
     marks: &StderrMarks,
     slot: &ChannelSlot,
 ) {
-    let opened = tokio::time::timeout(
+    // Through the session's channel open helper, so a confirmation that comes after this
+    // wait gave up still gets its channel closed.
+    let opened = open_channel(
+        handle,
+        ChannelKind::DirectTcpip {
+            host: ORIGINATOR.to_string(),
+            port: u32::from(remote_port),
+            originator_port: u32::from(peer.port()),
+        },
         open_timeout,
-        handle.channel_open_direct_tcpip(
-            ORIGINATOR,
-            u32::from(remote_port),
-            ORIGINATOR,
-            u32::from(peer.port()),
-        ),
+        None,
     )
     .await;
     let channel = match opened {
-        Ok(Ok(channel)) => channel,
-        Ok(Err(russh::Error::ChannelOpenFailure(ChannelOpenFailure::ConnectFailed))) => {
+        Opened::Channel(channel) => channel,
+        Opened::Failed(russh::Error::ChannelOpenFailure(ChannelOpenFailure::ConnectFailed)) => {
             slot.refuse(ChannelRefusal::ConnectFailed);
             marks.record_connect_failure();
             return;
         }
-        Ok(Err(russh::Error::ChannelOpenFailure(reason))) => {
+        Opened::Failed(russh::Error::ChannelOpenFailure(reason)) => {
             slot.refuse(ChannelRefusal::Other(reason.code()));
             return;
         }
-        Ok(Err(e)) => {
+        Opened::Failed(e) => {
             tracing::debug!(target: LOG_TARGET, "the tunnel channel did not open: {e}");
             return;
         }
-        Err(_) => {
+        Opened::TimedOut | Opened::Expired | Opened::Cancelled => {
             tracing::debug!(target: LOG_TARGET, "the tunnel channel did not open in {open_timeout:?}");
             return;
         }

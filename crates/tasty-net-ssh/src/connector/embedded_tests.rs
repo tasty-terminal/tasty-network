@@ -501,7 +501,7 @@ fn port_discovery_stops_at_a_cancel_while_the_session_opens() {
 }
 
 #[test]
-fn an_open_the_server_never_answers_leaves_no_task_on_the_session() {
+fn an_open_the_server_never_answers_ends_with_its_session() {
     use crate::embedded::test_server::ExecReply;
     let dir = Dir::new("never-open");
     let (_server, connector) = on_test_server(&dir, ExecReply::NeverOpen);
@@ -528,7 +528,6 @@ fn an_open_the_server_never_answers_leaves_no_task_on_the_session() {
         .expect("chain");
         crate::embedded::session::open(ctx, &chain).expect("session")
     };
-    let before = Arc::strong_count(&held.conn.handle);
     for _ in 0..3 {
         let error =
             discover_once(&connector, std::time::Duration::from_secs(2)).expect_err("no channel");
@@ -538,13 +537,106 @@ fn an_open_the_server_never_answers_leaves_no_task_on_the_session() {
             "{error}"
         );
     }
-    // Each open task held the session's handle; once the late wait gives up on it (one more
-    // open timeout) the task is gone.
+    // Each open task holds the session's handle while it waits for the answer, so a late
+    // confirmation still gets its channel closed; the tasks end with the session.
+    let handle = Arc::downgrade(&held.conn.handle);
+    drop(held);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while Arc::strong_count(&held.conn.handle) > before && std::time::Instant::now() < deadline {
+    while handle.strong_count() > 0 && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    assert_eq!(Arc::strong_count(&held.conn.handle), before);
+    assert_eq!(handle.strong_count(), 0);
+}
+
+/// `connector` with `embedded.channel_open_timeout` set to `open`.
+fn with_open_timeout(connector: &SshConnector, open: std::time::Duration) -> SshConnector {
+    let mut settings = connector.settings().clone();
+    settings
+        .set(
+            "embedded.channel_open_timeout",
+            crate::settings::Value::Duration(open),
+        )
+        .expect("channel_open_timeout");
+    SshConnector::new(settings)
+}
+
+/// How late the test server confirms the channel opens of the two tests below: past the open
+/// timeout (300 ms) at which the wait gives up, and past one more open timeout, the only time
+/// a given-up open was still waited for before every open kept its record (D15).
+const PAST_THE_OPEN_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
+
+#[test]
+fn a_session_channel_confirmed_long_after_its_open_was_given_up_is_closed() {
+    use crate::embedded::test_server::ExecReply;
+    let dir = Dir::new("late-session");
+    let (server, connector) = on_test_server(&dir, ExecReply::LateOpen(PAST_THE_OPEN_WAIT));
+    let connector = with_open_timeout(&connector, std::time::Duration::from_millis(300));
+    // A session of the tunnel purpose stays open, as a tunnel holds it, and the discovery
+    // shares it.
+    let held = {
+        use crate::embedded::resolve::{Purpose, load, resolve_chain};
+        let ctx = connector.embedded_ctx();
+        let set = load(ctx.settings).expect("load");
+        let chain = resolve_chain(
+            &set,
+            ctx.settings,
+            &SshTarget::parse("h.example"),
+            Purpose::Tunnel,
+            ctx.verify,
+        )
+        .expect("chain");
+        crate::embedded::session::open(ctx, &chain).expect("session")
+    };
+    let error =
+        discover_once(&connector, std::time::Duration::from_secs(5)).expect_err("no channel");
+    assert_ne!(
+        error.kind,
+        crate::discovery::PortDiscoveryFailureKind::TimedOut,
+        "the open timeout ends it, not the budget: {error}"
+    );
+    // No channel stays open on the session once the late confirmation came.
+    assert!(
+        server.wait_for(std::time::Duration::from_secs(10), |_| server
+            .all_confirmed_closed()),
+        "{:?} {:?}",
+        server.opened(),
+        server.events()
+    );
+    drop(held);
+}
+
+#[test]
+fn a_tunnel_channel_confirmed_long_after_its_open_was_given_up_is_closed() {
+    use crate::embedded::test_server::{DirectReply, ExecReply, TestServer};
+    use std::io::Read;
+    let dir = Dir::new("late-tunnel");
+    let key = dir.0.join("id_test");
+    let known = dir.0.join("known_hosts");
+    let server = TestServer::start(
+        &key,
+        ExecReply::Silent,
+        DirectReply::LateOpen(PAST_THE_OPEN_WAIT),
+    );
+    std::fs::write(&known, format!("{}\n", server.known_hosts_line())).expect("known_hosts");
+    let (connector, selected) = embedded_with(&dir, &server.config(&key, &known));
+    let connector = with_open_timeout(&connector, std::time::Duration::from_millis(300));
+    let tunnel = connector
+        .tunnel(&selected, &SshTarget::parse("h.example"), 4100, None)
+        .expect("tunnel");
+    let mut stream =
+        std::net::TcpStream::connect(("127.0.0.1", tunnel.local_port())).expect("connect");
+    // The forward gives up on the open and closes the local connection.
+    let mut buf = [0u8; 1];
+    let read = stream.read(&mut buf);
+    assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+    assert!(
+        server.wait_for(std::time::Duration::from_secs(10), |_| server
+            .all_confirmed_closed()),
+        "{:?} {:?}",
+        server.opened(),
+        server.events()
+    );
+    drop(tunnel);
 }
 
 /// A connector for `h.example` on the test server, with its key and known_hosts in `dir`.
