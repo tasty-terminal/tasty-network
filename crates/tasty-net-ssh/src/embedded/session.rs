@@ -26,7 +26,8 @@ use super::algorithms::{Proposal, proposal};
 use super::hostkey::{Client, GivenUp, HostCheck};
 use super::resolve::{Chain, RSA_MINIMUM_BITS, backend_note, refused};
 use super::{
-    Bounded, Ctx, LOG_TARGET, Paused, Runtime, SessionControl, ask, blocking, bounded, run_blocking,
+    Bounded, Ctx, LOG_TARGET, Paused, Runtime, SessionControl, ask, blocking, bounded,
+    run_blocking, within,
 };
 
 /// How long `ssh` waits between two `ConnectionAttempts` (`sleep(1)`, `sshconnect.c:503`).
@@ -133,7 +134,7 @@ pub(crate) fn open(ctx: Ctx<'_>, chain: &Chain) -> Result<Arc<Session>, SshBacke
 /// A bound on opening a new session: its deadline (prompt time not counted), and the cancel
 /// looked at every `poll`.
 pub(crate) struct OpenBound {
-    pub(crate) deadline: Instant,
+    pub(crate) deadline: Option<Instant>,
     pub(crate) cancel: Option<SshCancel>,
     pub(crate) poll: Duration,
 }
@@ -220,7 +221,7 @@ pub(crate) fn open_within(
             let out = run_blocking(&runtime, {
                 let paused = Arc::clone(&paused);
                 async move {
-                    Ok(bounded(
+                    Ok(within(
                         opening,
                         bound.deadline,
                         &paused,
@@ -242,7 +243,7 @@ pub(crate) fn open_within(
             if cancel.as_ref().is_some_and(SshCancel::is_cancelled) {
                 return Err(OpenStop::Cancelled);
             }
-            if Instant::now() >= deadline + paused.total() {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline + paused.total()) {
                 return Err(OpenStop::Expired);
             }
             conn.map_err(OpenStop::Failed)?
@@ -1773,6 +1774,11 @@ impl ChannelTimer {
     /// No timer.
     pub(crate) const NONE: Self = Self { idle: None };
 
+    /// How long the channel may go without a message (`None`: no limit).
+    pub(crate) fn idle(self) -> Option<Duration> {
+        self.idle
+    }
+
     /// The next message of `channel` (`Channel::wait`). With a timer, `None` also when no
     /// message came within it, as when the channel ends.
     pub(crate) async fn wait(
@@ -1822,9 +1828,9 @@ pub(crate) enum Opened {
 }
 
 /// The caller's bound on a channel open besides the open timeout: its `deadline` (prompt time
-/// in `paused` not counted) and `cancel` (looked at every `poll`).
+/// in `paused` not counted, `None` for none) and `cancel` (looked at every `poll`).
 pub(crate) struct OpenBy<'a> {
-    pub(crate) deadline: Instant,
+    pub(crate) deadline: Option<Instant>,
     pub(crate) paused: &'a Paused,
     pub(crate) cancel: Option<&'a SshCancel>,
     pub(crate) poll: Duration,
@@ -1896,7 +1902,7 @@ pub(crate) async fn open_channel(
     let wait = tokio::time::timeout(open_timeout, &mut waiting.answer);
     let waited = match by {
         None => Bounded::Done(wait.await),
-        Some(by) => bounded(wait, by.deadline, by.paused, by.cancel, by.poll).await,
+        Some(by) => within(wait, by.deadline, by.paused, by.cancel, by.poll).await,
     };
     match waited {
         Bounded::Done(Ok(Ok(Ok(channel)))) => Opened::Channel(channel),

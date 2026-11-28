@@ -20,6 +20,11 @@ path = "src/bin/demo-dialer.rs"
 name = "p2p-link"
 path = "src/bin/p2p-link.rs"
 
+# The remote command of the exec tests (docs/design/ssh-backends.md "exec·SFTP 시험 서버").
+[[bin]]
+name = "exec-probe"
+path = "src/bin/exec-probe.rs"
+
 [features]
 # The embedded russh backend for the `_embedded` attach tests (docs/design/ssh-backends.md
 # "시험 목록" 내장 백엔드 attach): both backends are built, and the dialer falls back to the

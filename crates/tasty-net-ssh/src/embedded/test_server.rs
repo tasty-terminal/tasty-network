@@ -28,6 +28,13 @@ pub(crate) enum ExecReply {
     NeverOpen,
     /// Accepts it, writes this as stdout, exits with status 0 and closes the channel.
     Answer(&'static str),
+    /// Opens the `session` channel and never answers the `exec` request (neither success nor
+    /// failure).
+    NoAnswer,
+    /// Holds the first `env` request of each channel until the next [`TestServer::release`],
+    /// reading nothing more from the client meanwhile; accepts the `exec` request as
+    /// [`Self::Silent`].
+    StallAtEnv,
 }
 
 /// How the server answers a `direct-tcpip` open.
@@ -83,6 +90,8 @@ pub(crate) enum AuthRule {
 pub(crate) enum Event {
     Exec(ChannelId),
     Close(ChannelId),
+    /// The client ended the channel's input.
+    Eof(ChannelId),
     /// A public key offered or signed with, by its algorithm name.
     Key(String),
     /// A certificate offered.
@@ -105,6 +114,8 @@ pub(crate) struct TestServer {
     opened: Arc<Mutex<Vec<ChannelId>>>,
     host_key: PublicKey,
     refusal_hook: Arc<Mutex<Option<RefusalHook>>>,
+    /// How many times [`Self::release`] was called.
+    released: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
 /// The client key the server lets in.
@@ -168,7 +179,10 @@ impl TestServer {
         let events = Arc::new(Mutex::new(Vec::new()));
         let opened = Arc::new(Mutex::new(Vec::new()));
         let refusal_hook = Arc::new(Mutex::new(None));
+        let released = Arc::new(tokio::sync::watch::Sender::new(0));
         let mut server = Handle {
+            released: Arc::clone(&released),
+            held: Vec::new(),
             refusal_hook: Arc::clone(&refusal_hook),
             opened: Arc::clone(&opened),
             allowed: Arc::new(client.public_key().clone()),
@@ -198,7 +212,13 @@ impl TestServer {
             opened,
             host_key,
             refusal_hook,
+            released,
         }
+    }
+
+    /// Lets every `env` request [`ExecReply::StallAtEnv`] holds go on.
+    pub(crate) fn release(&self) {
+        self.released.send_modify(|n| *n += 1);
     }
 
     /// Runs `hook` once, at the first key [`AuthRule::KeyAmidChangingLists`] refuses, before
@@ -331,6 +351,11 @@ struct Handle {
     events: Arc<Mutex<Vec<Event>>>,
     /// The channels the server confirmed, in order.
     opened: Arc<Mutex<Vec<ChannelId>>>,
+    /// [`TestServer::release`] calls so far.
+    released: Arc<tokio::sync::watch::Sender<u64>>,
+    /// The channels of this connection whose first `env` request [`ExecReply::StallAtEnv`]
+    /// held (each connection has its own: channel numbers repeat across connections).
+    held: Vec<ChannelId>,
 }
 
 impl Handle {
@@ -487,7 +512,11 @@ impl Handler for Handle {
         let opened = Arc::clone(&self.opened);
         let late = match self.exec {
             ExecReply::LateOpen(after) => after,
-            ExecReply::Silent | ExecReply::Flood(_) | ExecReply::Answer(_) => Duration::ZERO,
+            ExecReply::Silent
+            | ExecReply::Flood(_)
+            | ExecReply::Answer(_)
+            | ExecReply::NoAnswer
+            | ExecReply::StallAtEnv => Duration::ZERO,
             ExecReply::NeverOpen => {
                 // The answer is held, not dropped, so russh sends no refusal either.
                 tokio::spawn(async move {
@@ -514,6 +543,9 @@ impl Handler for Handle {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         self.note(Event::Exec(channel));
+        if let ExecReply::NoAnswer = self.exec {
+            return Ok(());
+        }
         session.channel_success(channel)?;
         if let ExecReply::Flood(n) = self.exec {
             let handle = session.handle();
@@ -530,6 +562,35 @@ impl Handler for Handle {
                 let _closed = handle.close(channel).await.is_ok();
             });
         }
+        Ok(())
+    }
+
+    async fn env_request(
+        &mut self,
+        channel: ChannelId,
+        _variable_name: &str,
+        _variable_value: &str,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let first = !self.held.contains(&channel);
+        if first {
+            self.held.push(channel);
+        }
+        if let (ExecReply::StallAtEnv, true) = (self.exec, first) {
+            // The session reads nothing from the client until the test releases it.
+            let mut released = self.released.subscribe();
+            let seen = *released.borrow_and_update();
+            let _released = released.wait_for(|n| *n > seen).await.is_ok();
+        }
+        Ok(())
+    }
+
+    async fn channel_eof(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.note(Event::Eof(channel));
         Ok(())
     }
 

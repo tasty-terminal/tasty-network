@@ -183,7 +183,7 @@ P2P에서 두 endpoint 사이의 QUIC 연결 하나를 그 위의 모든 링크�
 | `discovery.overflow_exit_grace` | 100 ms | 0 ms ~ 10 s | stdout이 상한을 넘은 자식이 스스로 끝나기를 기다리는 시간. 대개 막 닫힌 파이프에 쓰다 실패해 끝나고, 그 종료 코드(3 등)가 분류를 정한다 |
 | `discovery.stderr_grace` | 500 ms | 0 ms ~ 10 s | 실패한 명령의 stderr를 종료 뒤 기다리는 시간(마감 안). stderr는 진단용이라 후손이 열어 두어도 발견을 붙잡지 않는다 |
 | `discovery.poll_min` | 5 ms | 1 ms ~ 1 s | 발견 자식의 종료를 보는 폴링의 첫 간격. 두 배씩 `discovery.poll_max`까지 늘린다. 보통 경로(수백 ms)의 지연이 적고 긴 대기의 깨어남이 적다. 상한을 넘은 뒤 유예 동안의 폴링 간격이기도 하다 |
-| `discovery.poll_max` | 50 ms | 1 ms ~ 1 s | 그 폴링의 가장 긴 간격. 출력을 기다리는 동안 취소를 보는 간격이기도 하다 |
+| `discovery.poll_max` | 50 ms | 1 ms ~ 1 s | 그 폴링의 가장 긴 간격. 출력을 기다리는 동안 취소를 보는 간격이기도 하다. 내장 백엔드 exec(`ExecOptions.cancel`)가 취소를 보는 간격도 이 값이다 |
 | `tunnel.ready_timeout` | 5 s | 100 ms ~ 10 min | 터널의 로컬 끝이 연결을 받을 때까지 기다리는 시간. 준비 대기는 취소를 받지 않아, 새 터널 준비 중 취소도 이만큼 뒤에 돌아온다(위 "터널 수명과 재연결") |
 | `tunnel.ready_poll` | 50 ms | 1 ms ~ 1 s | 그 확인 간격 |
 | `tunnel.stderr_drain_limit` | 500 ms | 0 ms ~ 10 s | 준비 전에 끝난 ssh의 마지막 stderr(인증 거절 등)를 오류보다 먼저 넘기려고 기다리는 시간. ssh가 끝나면 파이프가 닫히지만 파이프를 물려받은 다른 프로세스(ProxyCommand 등)가 열어 둘 수 있어 상한을 둔다 |

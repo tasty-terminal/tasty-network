@@ -58,6 +58,7 @@ mod connector;
 mod discovery;
 #[cfg(feature = "embedded-ssh")]
 mod embedded;
+mod exec;
 mod inspect;
 mod listener;
 mod prompt;
@@ -79,6 +80,7 @@ pub use discovery::{
 };
 #[cfg(feature = "embedded-ssh")]
 pub use embedded::{SessionControl, SessionHook};
+pub use exec::{ExecError, ExecEvent, ExecOptions, ExecOutput, ExecStream, ExitStatus, SshExec};
 pub use inspect::{
     ConfigFileReport, ConfigFileState, ConfigNote, InspectedSetting, JumpHop, NoteAction,
     NoteClass, RefusalNote, ResolvedTarget, ResolverState, SshInspection, SshPurpose,

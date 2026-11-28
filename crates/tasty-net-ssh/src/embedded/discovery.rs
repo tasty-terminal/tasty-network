@@ -19,7 +19,7 @@ use super::session::{
     ChannelTimer, OpenBound, OpenBy, OpenStop, Session, SessionChannel, close_channel,
     open_session_channel, open_within,
 };
-use super::{Bounded, Ctx, Paused, blocking, bounded, run_blocking};
+use super::{Bounded, Ctx, LOG_TARGET, Paused, blocking, bounded, run_blocking};
 
 /// The embedded backend's [`RemoteRun`]: one `exec` channel per command.
 pub(crate) struct EmbeddedRun<'a> {
@@ -125,7 +125,7 @@ impl RemoteRun for EmbeddedRun<'_> {
         // Connecting, the host key check and authentication (agent answers included) stop at
         // the discovery budget and the cancel too.
         let bound = OpenBound {
-            deadline,
+            deadline: Some(deadline),
             cancel: cancel.clone(),
             poll,
         };
@@ -213,7 +213,8 @@ impl RemoteRun for EmbeddedRun<'_> {
 }
 
 /// The `env` requests of a channel: `SetEnv` values, then the local values `SendEnv` names.
-fn channel_env(res: &tasty_net_ssh_config::Resolution) -> Vec<(String, String)> {
+/// A local name or value that is not UTF-8 cannot go in an `env` request and is skipped.
+pub(crate) fn channel_env(res: &tasty_net_ssh_config::Resolution) -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = res
         .options
         .setenv
@@ -232,9 +233,19 @@ fn channel_env(res: &tasty_net_ssh_config::Resolution) -> Vec<(String, String)> 
             env.retain(|(k, _)| !glob(pattern, k));
             continue;
         }
-        for (k, v) in std::env::vars() {
-            if glob(pattern, &k) && !env.iter().any(|(e, _)| *e == k) {
-                env.push((k, v));
+        for (k, v) in std::env::vars_os() {
+            let (Some(name), Some(value)) = (k.to_str(), v.to_str()) else {
+                if glob(pattern, &k.to_string_lossy()) {
+                    tracing::debug!(
+                        target: LOG_TARGET,
+                        "SendEnv: {} is not UTF-8 and is not sent",
+                        k.to_string_lossy()
+                    );
+                }
+                continue;
+            };
+            if glob(pattern, name) && !env.iter().any(|(e, _)| e == name) {
+                env.push((name.to_string(), value.to_string()));
             }
         }
     }
@@ -242,7 +253,7 @@ fn channel_env(res: &tasty_net_ssh_config::Resolution) -> Vec<(String, String)> 
 }
 
 /// `match_pattern` of `*` and `?` (the `SendEnv` patterns).
-fn glob(pattern: &str, name: &str) -> bool {
+pub(crate) fn glob(pattern: &str, name: &str) -> bool {
     fn go(p: &[u8], n: &[u8]) -> bool {
         match (p.split_first(), n.split_first()) {
             (None, None) => true,
@@ -276,7 +287,7 @@ async fn exec(
         ChannelTimer::NONE,
         open_timeout,
         OpenBy {
-            deadline,
+            deadline: Some(deadline),
             paused: &paused,
             cancel: cancel.as_ref(),
             poll: limits.poll_max,

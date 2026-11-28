@@ -293,6 +293,9 @@ allow	crates/tasty-net-ssh/src/embedded/session.rs	rounds = u32::MIN	keyboard-in
 allow	crates/tasty-net-ssh/src/embedded/session.rs	+= 1	세기: keyboard-interactive 질문 회차 하나
 allow	crates/tasty-net-ssh/src/embedded/tunnel.rs	(Ipv4Addr::LOCALHOST, u16::MIN)	터널 리스너는 127.0.0.1의 포트 0(OS가 고른다)
 allow	crates/tasty-net-ssh/src/embedded/discovery.rs	c == 0	원격 명령 종료 코드 0은 성공
+allow	crates/tasty-net-ssh/src/embedded/exec.rs	const SSH_EXTENDED_DATA_STDERR: u32 = 1	와이어 형식: 확장 데이터 종류 1은 stderr(RFC 4254 5.2 SSH_EXTENDED_DATA_STDERR)
+allow	crates/tasty-net-ssh/src/exec.rs	Code(0)	원격 명령 종료 코드 0은 성공
+allow	crates/tasty-net-ssh/src/exec.rs	Ok(0)	Read 계약: 읽은 바이트 0은 스트림 끝
 allow	crates/tasty-net-ssh/src/embedded/discovery.rs	Some(0)	원격 명령 종료 코드 0은 성공
 # tasty-net-p2p
 target	crates/tasty-net-p2p/src/

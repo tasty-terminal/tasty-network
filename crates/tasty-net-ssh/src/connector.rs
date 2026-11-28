@@ -9,6 +9,7 @@ use std::sync::atomic::Ordering;
 
 use crate::backend::{EffectiveTarget, SelectedBackend, SshBackendError};
 use crate::discovery::{PortDiscoveryConfig, PortDiscoveryError, PortMode};
+use crate::exec::{ExecError, ExecOptions, SshExec};
 use crate::inspect::{
     ConfigNote, InspectedSetting, ResolvedTarget, ResolverState, SshInspection, SshPurpose,
 };
@@ -480,6 +481,35 @@ impl SshConnector {
                     searched: Vec::new(),
                 }))
             }
+        }
+    }
+
+    /// Starts `command` on the backend [`Self::select`] chooses for `target`, resolved for the
+    /// exec purpose (docs/design/ssh-backends.md "공개 API"). An empty command ends with
+    /// [`ExecError::EmptyCommand`] before anything is chosen or connected. The system backend
+    /// gives [`ExecError::Unsupported`] until its exec is built.
+    pub fn exec(
+        &self,
+        target: &SshTarget,
+        command: &str,
+        options: ExecOptions,
+    ) -> Result<SshExec, ExecError> {
+        if command.is_empty() {
+            return Err(ExecError::EmptyCommand);
+        }
+        let selected = self.select(target)?;
+        match selected.backend {
+            #[cfg(feature = "embedded-ssh")]
+            Some(SshBackendKind::Embedded) => {
+                crate::embedded::exec::exec(self.embedded_ctx(), target, command, options)
+            }
+            Some(backend) => {
+                let _ = options;
+                Err(ExecError::Unsupported { backend })
+            }
+            None => Err(ExecError::Backend(SshBackendError::NotFound {
+                searched: Vec::new(),
+            })),
         }
     }
 

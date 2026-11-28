@@ -226,7 +226,11 @@ fn local_context(settings: &SshSettings) -> ResolveContext {
             .map(|d| d.to_string_lossy().into_owned()),
         local_uid: local_uid(),
         local_hostname: local_hostname(),
-        env: std::env::vars().collect::<BTreeMap<_, _>>(),
+        // A name or a value that is not UTF-8 cannot be a `${NAME}` value: it is left out, as
+        // an unset variable, instead of panicking the resolution.
+        env: std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .collect::<BTreeMap<_, _>>(),
         command: None,
     }
 }

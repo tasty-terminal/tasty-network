@@ -640,6 +640,241 @@ fn a_tunnel_channel_confirmed_long_after_its_open_was_given_up_is_closed() {
 }
 
 /// A connector for `h.example` on the test server, with its key and known_hosts in `dir`.
+#[test]
+fn an_exec_request_the_server_never_answers_ends_within_the_open_timeout() {
+    use crate::embedded::test_server::ExecReply;
+    let dir = Dir::new("exec-no-answer");
+    let (server, connector) = on_test_server(&dir, ExecReply::NoAnswer);
+    let connector = with_open_timeout(&connector, std::time::Duration::from_millis(300));
+    let started = std::time::Instant::now();
+    // No deadline and no cancel: only the bound on the answer ends the wait.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let ended = connector
+            .exec(
+                &SshTarget::parse("h.example"),
+                "true",
+                crate::ExecOptions::default(),
+            )
+            .map(|_| ());
+        let _sent = tx.send(ended).is_ok();
+    });
+    let ended = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("exec returned while the server never answered its request");
+    match ended {
+        Err(crate::ExecError::Backend(SshBackendError::Session { detail })) => {
+            assert!(
+                detail.contains("did not answer the exec request"),
+                "{detail}"
+            );
+        }
+        other => panic!("expected a session error, got {other:?}"),
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    // The channel is closed, not left open on the session.
+    assert!(
+        server.wait_for(std::time::Duration::from_secs(10), |events| {
+            events
+                .iter()
+                .any(|e| matches!(e, crate::embedded::test_server::Event::Exec(_)))
+                && every_exec_closed(events)
+        }),
+        "{:?}",
+        server.events()
+    );
+}
+
+/// `env` values far past what the socket buffers hold: a server that reads none of them
+/// fills the session's outgoing queue.
+fn big_env() -> Vec<(String, String)> {
+    (0..1024)
+        .map(|i| (format!("TASTY_EXEC_{i}"), "x".repeat(32 * 1024)))
+        .collect()
+}
+
+/// `exec` of `true` on another thread, given back within `limit` or `None`.
+fn exec_within(
+    connector: &SshConnector,
+    options: crate::ExecOptions,
+    limit: std::time::Duration,
+) -> Option<Result<crate::SshExec, crate::ExecError>> {
+    let connector = connector.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let ended = connector.exec(&SshTarget::parse("h.example"), "true", options);
+        let _sent = tx.send(ended).is_ok();
+    });
+    rx.recv_timeout(limit).ok()
+}
+
+/// A session of the tunnel purpose for `h.example`, which the execs of a test share.
+fn held_session(connector: &SshConnector) -> Arc<crate::embedded::session::Session> {
+    use crate::embedded::resolve::{Purpose, load, resolve_chain};
+    let ctx = connector.embedded_ctx();
+    let set = load(ctx.settings).expect("load");
+    let chain = resolve_chain(
+        &set,
+        ctx.settings,
+        &SshTarget::parse("h.example"),
+        Purpose::Tunnel,
+        ctx.verify,
+    )
+    .expect("chain");
+    crate::embedded::session::open(ctx, &chain).expect("session")
+}
+
+#[test]
+fn an_exec_whose_requests_cannot_be_queued_ends_at_its_bounds() {
+    use crate::embedded::test_server::{Event, ExecReply};
+    use std::time::{Duration, Instant};
+    let dir = Dir::new("exec-stalled");
+    let (server, connector) = on_test_server(&dir, ExecReply::StallAtEnv);
+    let bound = Duration::from_secs(20);
+    // `embedded.channel_open_timeout` alone, on a session of its own.
+    let short = with_open_timeout(&connector, Duration::from_millis(300));
+    let held_short = held_session(&short);
+    let options = crate::ExecOptions {
+        env: big_env(),
+        ..crate::ExecOptions::default()
+    };
+    match exec_within(&short, options, bound).expect("exec returned") {
+        Err(crate::ExecError::Backend(SshBackendError::Session { detail })) => {
+            assert!(detail.contains("could not be sent"), "{detail}");
+        }
+        other => panic!("expected a session error, got {other:?}"),
+    }
+    server.release();
+    // The deadline and the cancel, on the session the last exec shares.
+    let held = held_session(&connector);
+    let options = crate::ExecOptions {
+        env: big_env(),
+        deadline: Some(Instant::now() + Duration::from_millis(300)),
+        ..crate::ExecOptions::default()
+    };
+    let ended = exec_within(&connector, options, bound).expect("exec returned");
+    assert_eq!(ended.err(), Some(crate::ExecError::TimedOut));
+    server.release();
+    let cancel = crate::SshCancel::new();
+    let later = cancel.clone();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        later.cancel();
+    });
+    let options = crate::ExecOptions {
+        env: big_env(),
+        cancel: Some(cancel),
+        ..crate::ExecOptions::default()
+    };
+    let ended = exec_within(&connector, options, bound).expect("exec returned");
+    stopper.join().expect("stopper");
+    assert_eq!(ended.err(), Some(crate::ExecError::Cancelled));
+    server.release();
+    // Once the server reads again, the next exec on the session is the only one it sees:
+    // none of the stopped ones was sent late.
+    let last = exec_within(&connector, crate::ExecOptions::default(), bound)
+        .expect("exec returned")
+        .expect("the last exec");
+    let execs = server
+        .events()
+        .iter()
+        .filter(|e| matches!(e, Event::Exec(_)))
+        .count();
+    assert_eq!(execs, 1, "{:?}", server.events());
+    drop((last, held, held_short));
+}
+
+#[cfg(unix)]
+#[test]
+fn send_env_skips_names_and_values_that_are_not_utf8() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+    // The test runs again in a child process whose environment has them, as this process
+    // cannot change its own environment safely.
+    const CHILD: &str = "TASTY_NET_SSH_TEST_ENV_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().expect("the test"))
+            .args([
+                "--exact",
+                "connector::embedded_tests::send_env_skips_names_and_values_that_are_not_utf8",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env("TASTY_ENV_OK", "yes")
+            .env("TASTY_ENV_BAD", OsStr::from_bytes(b"\xff"))
+            .env(OsStr::from_bytes(b"TASTY_ENV_\xff"), "x")
+            .status()
+            .expect("the child");
+        assert!(status.success(), "{status}");
+        return;
+    }
+    use crate::embedded::resolve::{Purpose, load, resolve_chain};
+    let dir = Dir::new("send-env");
+    let (connector, _) = embedded_with(&dir, "Host *\n  SendEnv TASTY_ENV_*\n");
+    let ctx = connector.embedded_ctx();
+    let set = load(ctx.settings).expect("load");
+    // Port discovery and exec build their `env` requests with this list.
+    let chain = resolve_chain(
+        &set,
+        ctx.settings,
+        &SshTarget::parse("h.example"),
+        Purpose::Exec("true"),
+        ctx.verify,
+    )
+    .expect("chain");
+    assert_eq!(
+        crate::embedded::discovery::channel_env(&chain.dest),
+        vec![("TASTY_ENV_OK".to_string(), "yes".to_string())]
+    );
+}
+
+#[test]
+fn a_close_stdin_that_failed_sends_its_eof_when_called_again() {
+    use crate::embedded::test_server::{Event, ExecReply};
+    use std::time::Duration;
+    let dir = Dir::new("eof-again");
+    let (server, connector) = on_test_server(&dir, ExecReply::StallAtEnv);
+    let connector = with_open_timeout(&connector, Duration::from_millis(300));
+    let held = held_session(&connector);
+    let bound = Duration::from_secs(20);
+    let mut exec = exec_within(&connector, crate::ExecOptions::default(), bound)
+        .expect("exec returned")
+        .expect("the exec");
+    let channel = server
+        .events()
+        .iter()
+        .find_map(|e| match e {
+            Event::Exec(c) => Some(*c),
+            _ => None,
+        })
+        .expect("its channel");
+    // Another exec stops the server at its first `env` request, and the session's outgoing
+    // queue fills: the EOF cannot be queued in time.
+    let options = crate::ExecOptions {
+        env: big_env(),
+        ..crate::ExecOptions::default()
+    };
+    assert!(
+        exec_within(&connector, options, bound)
+            .expect("exec returned")
+            .is_err()
+    );
+    assert!(exec.close_stdin().is_err());
+    server.release();
+    // The queue empties once the server reads again; each try waits up to the open timeout.
+    let end = std::time::Instant::now() + bound;
+    while exec.close_stdin().is_err() {
+        assert!(std::time::Instant::now() < end, "the EOF was never sent");
+    }
+    assert!(
+        server.wait_for(Duration::from_secs(10), |events| events
+            .contains(&Event::Eof(channel))),
+        "{:?}",
+        server.events()
+    );
+    drop((exec, held));
+}
+
 fn on_test_server(
     dir: &Dir,
     exec: crate::embedded::test_server::ExecReply,

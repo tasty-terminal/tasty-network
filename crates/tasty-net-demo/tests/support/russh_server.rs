@@ -4,14 +4,20 @@
 //! It runs on a tokio runtime inside the test process and listens on a free loopback port. It
 //! lets in one public key (written as an OpenSSH private key file for the system `ssh`), and
 //! takes two requests:
-//! - `exec`: runs the command with the OS shell (`sh -c`, Windows `cmd /C`) as the test user
-//!   and returns its stdout, stderr and exit code. Port discovery reads the record this way.
+//! - `exec`: runs the command with the OS shell (`sh -c`, Windows `cmd /C`) as the test user,
+//!   as sshd does: channel data goes to its stdin (`EOF` ends it), its stdout and stderr come
+//!   back as they are written, then its `exit-status`, or on Unix its `exit-signal` when a
+//!   signal ended it. `env` requests are taken for names starting with [`ACCEPT_ENV`] only
+//!   (as sshd `AcceptEnv TASTY_EXEC_*`) and others are dropped. Port discovery reads the
+//!   record this way.
 //! - `direct-tcpip` (`ssh -L`): connects to the requested address and carries bytes both
 //!   ways. A refused connect is answered with the SSH "connect failed" open failure, as
 //!   OpenSSH does.
 
+use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -19,6 +25,7 @@ use std::time::Duration;
 use russh::keys::ssh_key::LineEnding;
 use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData};
 use russh::keys::{PrivateKey, PublicKey};
+use russh::server::Handle;
 use russh::server::{
     Auth, ChannelOpenHandle, Config, Handler, Msg, PublicKeyOffer, RunningServerHandle, Server,
     Session, VerifiedPublicKey,
@@ -82,6 +89,7 @@ impl RusshServer {
         let (tx, rx) = mpsc::channel();
         let mut server = TestServer {
             allowed: Arc::new(client.public_key().clone()),
+            channels: HashMap::new(),
         };
         runtime.spawn(async move {
             let socket = match tokio::net::TcpListener::bind(("127.0.0.1", 0)).await {
@@ -125,9 +133,21 @@ impl RusshServer {
     }
 }
 
+/// The prefix of the `env` names the server takes (sshd `AcceptEnv TASTY_EXEC_*`).
+pub const ACCEPT_ENV: &str = "TASTY_EXEC_";
+
 #[derive(Clone)]
 struct TestServer {
     allowed: Arc<PublicKey>,
+    /// The `session` channels of one connection.
+    channels: HashMap<ChannelId, SessionIo>,
+}
+
+/// One `session` channel: the `env` it was given, then its command's stdin.
+#[derive(Clone, Default)]
+struct SessionIo {
+    env: Vec<(String, String)>,
+    stdin: Option<mpsc::Sender<Vec<u8>>>,
 }
 
 impl Server for TestServer {
@@ -148,33 +168,150 @@ impl TestServer {
     }
 }
 
-/// Runs `command` with the OS shell. Returns stdout, stderr and the exit code.
-fn run_shell(command: &str) -> (Vec<u8>, Vec<u8>, u32) {
+/// `command` with the OS shell.
+fn shell(command: &str) -> Command {
     #[cfg(windows)]
-    let mut shell = {
+    {
         // The command line goes to cmd as the client sent it, as Windows OpenSSH runs
         // `cmd.exe /c <command>`; quoting it as one argument would change its quotes.
         let mut c = Command::new("cmd");
         std::os::windows::process::CommandExt::raw_arg(c.arg("/C"), command);
         c
-    };
+    }
     #[cfg(not(windows))]
-    let mut shell = {
+    {
         let mut c = Command::new("sh");
         c.arg("-c").arg(command);
         c
-    };
-    match shell.stdin(std::process::Stdio::null()).output() {
-        Ok(out) => {
-            let code = out
-                .status
-                .code()
-                .and_then(|c| u32::try_from(c).ok())
-                .unwrap_or(255);
-            (out.stdout, out.stderr, code)
-        }
-        Err(e) => (Vec::new(), format!("{e}\n").into_bytes(), 127),
     }
+}
+
+/// Copies `from` to the channel with `send` as it comes, until it ends or the channel is gone.
+fn pump(mut from: impl Read, send: impl Fn(Vec<u8>) -> bool) {
+    let mut buf = [0u8; 8192];
+    loop {
+        match from.read(&mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => {
+                if !send(buf[..n].to_vec()) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// The `exit-signal` name of a Unix signal number.
+#[cfg(unix)]
+fn signal_of(number: i32) -> russh::Sig {
+    use russh::Sig;
+    match number {
+        1 => Sig::HUP,
+        2 => Sig::INT,
+        3 => Sig::QUIT,
+        6 => Sig::ABRT,
+        9 => Sig::KILL,
+        13 => Sig::PIPE,
+        15 => Sig::TERM,
+        other => Sig::Custom(other.to_string()),
+    }
+}
+
+/// Runs `command` on its own thread as the session child of `channel`: stdin from `input`,
+/// stdout and stderr to the channel as they come, then the end and `EOF` and `close`.
+fn run_child(
+    command: String,
+    env: Vec<(String, String)>,
+    input: mpsc::Receiver<Vec<u8>>,
+    handle: Handle,
+    channel: ChannelId,
+    rt: tokio::runtime::Handle,
+) {
+    let mut child = match shell(&command)
+        .envs(env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            rt.block_on(async {
+                let _err = handle
+                    .extended_data(channel, 1, format!("{e}\n").into_bytes())
+                    .await
+                    .is_ok();
+                let _status = handle.exit_status_request(channel, 127).await.is_ok();
+                let _eof = handle.eof(channel).await.is_ok();
+                let _closed = handle.close(channel).await.is_ok();
+            });
+            return;
+        }
+    };
+    // stdin: written until the client's `EOF` or `close` drops the sender. Not joined: a
+    // command that does not read its input ends without it.
+    if let Some(mut stdin) = child.stdin.take() {
+        std::thread::spawn(move || {
+            while let Ok(chunk) = input.recv() {
+                if stdin
+                    .write_all(&chunk)
+                    .and_then(|()| stdin.flush())
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+    }
+    let stdout = child.stdout.take().map(|out| {
+        let (handle, rt) = (handle.clone(), rt.clone());
+        std::thread::spawn(move || {
+            pump(out, |data| rt.block_on(handle.data(channel, data)).is_ok());
+        })
+    });
+    let stderr = child.stderr.take().map(|err| {
+        let (handle, rt) = (handle.clone(), rt.clone());
+        std::thread::spawn(move || {
+            pump(err, |data| {
+                rt.block_on(handle.extended_data(channel, 1, data)).is_ok()
+            });
+        })
+    });
+    for pumping in [stdout, stderr].into_iter().flatten() {
+        let _joined = pumping.join().is_ok();
+    }
+    let status = child.wait();
+    rt.block_on(async {
+        match status {
+            #[cfg(unix)]
+            Ok(status) if std::os::unix::process::ExitStatusExt::signal(&status).is_some() => {
+                let number = std::os::unix::process::ExitStatusExt::signal(&status).unwrap_or(0);
+                let core = std::os::unix::process::ExitStatusExt::core_dumped(&status);
+                let _signal = handle
+                    .exit_signal_request(
+                        channel,
+                        signal_of(number),
+                        core,
+                        String::new(),
+                        String::new(),
+                    )
+                    .await
+                    .is_ok();
+            }
+            Ok(status) => {
+                let code = status
+                    .code()
+                    .and_then(|c| u32::try_from(c).ok())
+                    .unwrap_or(255);
+                let _status = handle.exit_status_request(channel, code).await.is_ok();
+            }
+            Err(_) => {
+                let _status = handle.exit_status_request(channel, 255).await.is_ok();
+            }
+        }
+        let _eof = handle.eof(channel).await.is_ok();
+        let _closed = handle.close(channel).await.is_ok();
+    });
 }
 
 impl Handler for TestServer {
@@ -206,6 +343,23 @@ impl Handler for TestServer {
         Ok(())
     }
 
+    async fn env_request(
+        &mut self,
+        channel: ChannelId,
+        name: &str,
+        value: &str,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if name.starts_with(ACCEPT_ENV) {
+            self.channels
+                .entry(channel)
+                .or_default()
+                .env
+                .push((name.to_string(), value.to_string()));
+        }
+        Ok(())
+    }
+
     async fn exec_request(
         &mut self,
         channel: ChannelId,
@@ -213,18 +367,45 @@ impl Handler for TestServer {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let command = String::from_utf8_lossy(data).into_owned();
+        let io = self.channels.entry(channel).or_default();
+        let env = std::mem::take(&mut io.env);
+        let (tx, rx) = mpsc::channel();
+        io.stdin = Some(tx);
         session.channel_success(channel)?;
-        let handle = session.handle();
-        tokio::spawn(async move {
-            let (stdout, stderr, code) = tokio::task::spawn_blocking(move || run_shell(&command))
-                .await
-                .unwrap_or_else(|e| (Vec::new(), format!("{e}\n").into_bytes(), 255));
-            let _out = handle.data(channel, stdout).await.is_ok();
-            let _err = handle.extended_data(channel, 1, stderr).await.is_ok();
-            let _status = handle.exit_status_request(channel, code).await.is_ok();
-            let _eof = handle.eof(channel).await.is_ok();
-            let _closed = handle.close(channel).await.is_ok();
-        });
+        let (handle, rt) = (session.handle(), tokio::runtime::Handle::current());
+        std::thread::spawn(move || run_child(command, env, rx, handle, channel, rt));
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if let Some(stdin) = self.channels.get(&channel).and_then(|io| io.stdin.as_ref()) {
+            let _sent = stdin.send(data.to_vec()).is_ok();
+        }
+        Ok(())
+    }
+
+    async fn channel_eof(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if let Some(io) = self.channels.get_mut(&channel) {
+            io.stdin = None;
+        }
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.channels.remove(&channel);
         Ok(())
     }
 

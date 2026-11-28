@@ -12,6 +12,7 @@
 
 pub(crate) mod algorithms;
 pub(crate) mod discovery;
+pub(crate) mod exec;
 pub(crate) mod hostkey;
 pub(crate) mod resolve;
 pub(crate) mod session;
@@ -246,6 +247,32 @@ async fn cancelled(cancel: Option<&SshCancel>, poll: Duration) {
         }
         None => std::future::pending().await,
     }
+}
+
+/// [`bounded`] when there is a `deadline`; without one, waits for `fut` and stops only at
+/// `cancel` (looked at every `poll`).
+pub(crate) async fn within<F: Future>(
+    fut: F,
+    deadline: Option<Instant>,
+    paused: &Paused,
+    cancel: Option<&SshCancel>,
+    poll: Duration,
+) -> Bounded<F::Output> {
+    if let Some(deadline) = deadline {
+        return bounded(fut, deadline, paused, cancel, poll).await;
+    }
+    let mut fut = std::pin::pin!(fut);
+    let mut stop = std::pin::pin!(cancelled(cancel, poll));
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(out) = fut.as_mut().poll(cx) {
+            return Poll::Ready(Bounded::Done(out));
+        }
+        if stop.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Bounded::Cancelled);
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 /// How a bounded wait ended.
