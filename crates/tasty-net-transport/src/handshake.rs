@@ -33,7 +33,7 @@ use crate::link_id::LinkId;
 use crate::reject::{HandshakeError, RejectReason, TooOldEvidence};
 use crate::request::{RequestClient, RequestServer};
 use crate::role::{Holder, Side};
-use crate::secrets::Secrets;
+use crate::secrets::{Secrets, logged_io};
 use crate::transport::{Connection, DialAuth, TransportKind};
 use crate::wire::{
     Ack, Greeting, MAX_HANDSHAKE_LINE, OpenIn, OpenOut, PROTO, Path, Purpose, Reply, Signer,
@@ -580,6 +580,7 @@ impl Io<'_> {
                 return HandshakeError::TimedOut;
             }
             Err(error) => {
+                let error = logged_error(&error);
                 tracing::debug!(%error, %reason, "the refusing ACK could not be written");
             }
         }
@@ -587,11 +588,22 @@ impl Io<'_> {
     }
 }
 
+/// A handshake error as the refusal's debug events show it: an I/O error by [`logged_io`],
+/// the others by their fixed text.
+fn logged_error(error: &HandshakeError) -> String {
+    match error {
+        HandshakeError::Io(e) => format!("I/O error: {}", logged_io(e)),
+        other => other.to_string(),
+    }
+}
+
 /// Ends the sending direction, then reads and drops the peer's bytes until its EOF, at most
-/// `limit` long. Debug events mark the start and the end of the wait and why it ended.
+/// `limit` long. Debug events mark the start and the end of the wait and why it ended; they
+/// show an I/O error by its kind only ([`logged_io`]).
 fn linger_close(ch: &mut RawChannel, limit: Duration) {
     let control = ch.control();
     if let Err(error) = ch.finish_at_once() {
+        let error = logged_io(&error);
         tracing::debug!(%error, "ending the sending direction failed");
         return;
     }
@@ -607,7 +619,7 @@ fn linger_close(ch: &mut RawChannel, limit: Duration) {
             break "the drain cap passed".to_owned();
         }
         if let Err(error) = control.set_read_timeout(Some(deadline - now)) {
-            break format!("the read timeout could not be set: {error}");
+            break format!("the read timeout could not be set: {}", logged_io(&error));
         }
         match ch.read(&mut sink) {
             Ok(0) => break "EOF".to_owned(),
@@ -617,11 +629,7 @@ fn linger_close(ch: &mut RawChannel, limit: Duration) {
                 } else {
                     "read error"
                 };
-                break format!(
-                    "{what}: {:?} (os error {:?}): {error}",
-                    error.kind(),
-                    error.raw_os_error()
-                );
+                break format!("{what}: {}", logged_io(&error));
             }
             Ok(_) => {}
         }
@@ -1261,7 +1269,12 @@ fn accept_p2p(
             };
             return Err(io.refuse(RejectReason::Malformed, None, config.timeouts.drain_cap));
         }
-        Err(error) => return Err(first_line_failure(&channel, cancel, error)),
+        // A read error can carry the peer's words, and so the token this end expects: it
+        // is masked after the cancel and the close code are told apart.
+        Err(error) => {
+            let failure = first_line_failure(&channel, cancel, error);
+            return Err(Secrets::of_token(config.token.as_ref()).error(failure));
+        }
     };
     accept_on(
         channel,
@@ -1279,7 +1292,7 @@ fn accept_p2p(
 }
 
 /// Why reading the first line of a P2P stream failed: the attempt's cancel, then the code the
-/// peer closed the connection with, then the read error itself.
+/// peer closed the connection with, then the read error itself (unmasked; the caller masks).
 fn first_line_failure(
     channel: &RawChannel,
     cancel: &AttemptCancel,
@@ -1305,12 +1318,30 @@ enum RoleDecision {
     Refused,
 }
 
+/// The checks after the first line. The token this end expects, and on a bulk channel the
+/// credential message 1 shows, are masked in the error too: an I/O error of a P2P stream can
+/// carry the peer's words of a transport-level close (docs/design/transport.md "상대 글의 비밀
+/// 가림").
 fn accept_on(
+    ch: RawChannel,
+    line: &[u8],
+    path: Path,
+    config: &AcceptConfig,
+    started: Started<'_>,
+) -> Result<Accepted, HandshakeError> {
+    let mut secrets = Secrets::of_token(config.token.as_ref());
+    accept_checked(ch, line, path, config, started, &mut secrets).map_err(|e| secrets.error(e))
+}
+
+/// [`accept_on`] without the masking of its error; it adds to `secrets` the credential message 1
+/// shows on a bulk channel, and the new credential the success ACK of an attach sends.
+fn accept_checked(
     mut ch: RawChannel,
     line: &[u8],
     path: Path,
     config: &AcceptConfig,
     started: Started<'_>,
+    secrets: &mut Secrets,
 ) -> Result<Accepted, HandshakeError> {
     let cancel = started.cancel;
     let linger = config.timeouts.drain_cap;
@@ -1340,8 +1371,16 @@ fn accept_on(
         Ok(open) => open,
         Err(reason) => return Err(io.refuse(reason, None, linger)),
     };
+    // The token this end expects is masked in the texts of the dialer that leave this end
+    // (docs/design/transport.md "상대 글의 비밀 가림"): the shown peer and the shown `ext`. The
+    // checks below, the domain check and the consumer's values get the texts as sent.
     if open.purpose == Purpose::Bulk {
-        let (parent, guard, ext) = accept_bulk(&mut io, open, path, config)?;
+        let credential = open.bulk_credential.ok_or(HandshakeError::Protocol(
+            "a bulk channel without credential",
+        ))?;
+        *secrets = secrets.clone().with_credential(&credential);
+        let (parent, guard, ext, shown_ext) =
+            accept_bulk(&mut io, open, credential, path, config, secrets)?;
         let framed = ch
             .framed(&config.timeouts.channel(config.heartbeat))
             .map_err(|e| option_failed(cancel, &*control, e))?;
@@ -1366,8 +1405,8 @@ fn accept_on(
             writer: framed.writer,
             closer: framed.closer,
             peer: parent.peer,
-            shown_ext: ext.clone(),
             ext,
+            shown_ext,
             _guard: guard,
         }));
     }
@@ -1393,7 +1432,7 @@ fn accept_on(
             Err(other) => return Err(other),
         }
     }
-    let peer = PeerInfo {
+    let peer = secrets.peer(PeerInfo {
         device_id,
         instance_id: open.instance_id.clone(),
         holder: open.holder,
@@ -1401,7 +1440,8 @@ fn accept_on(
         transport: kind,
         local_side: Side::Acceptor,
         shown: None,
-    };
+    });
+    let shown_ext = secrets.opt(open.ext.clone());
     let greeting = Greeting {
         device_id: config.key.id(),
         instance_id: config.instance_id.clone(),
@@ -1486,6 +1526,7 @@ fn accept_on(
     let request = AttachRequest {
         peer: &peer,
         ext: open.ext.as_deref(),
+        shown_ext: shown_ext.as_deref(),
     };
     let accept: DomainAccept = match config.domain.accept_attach(&request) {
         Ok(accept) => accept,
@@ -1502,6 +1543,10 @@ fn accept_on(
             entry: started.entry.as_ref().map(EntryRef::id),
         })
         .map_err(HandshakeError::Io)?;
+    // The success ACK hands the new credential to the dialer: from its write on, a failure
+    // before the link is handed over can carry it back in the peer's words, so its texts mask
+    // it too (docs/design/transport.md "상대 글의 비밀 가림").
+    *secrets = secrets.clone().with_credential(&credential);
     let written = (|| {
         if p2p_scope.is_some() {
             io.write_control(&greeting.encode("hello"))?;
@@ -1558,8 +1603,8 @@ fn accept_on(
         control,
         peer,
         client_id: accept.client_id,
-        shown_ext: open.ext.clone(),
         ext: open.ext,
+        shown_ext,
         bulk: None,
         link_id,
         _guard: accept.guard,
@@ -1753,18 +1798,23 @@ fn peer_still_there(io: &mut Io<'_>, wait: Duration) -> Result<(), HandshakeErro
     }
 }
 
-/// Checks 8 and 9 of a bulk channel and writes its success ACK. Returns the parent, the
-/// consumer's guard (already held by the parent) and the request `ext`.
+/// What [`accept_bulk`] hands back: the parent, the consumer's guard, the `ext` as sent and
+/// its shown form.
+type AcceptedBulk = (BulkParent, Arc<GuardSlot>, Option<String>, Option<String>);
+
+/// Checks 8 and 9 of a bulk channel with the `credential` message 1 shows and writes its
+/// success ACK. Returns the parent, the consumer's guard (already held by the parent), the
+/// request `ext` as sent and that `ext` with `secrets` (the expected token and the credential)
+/// masked (its shown form).
 fn accept_bulk(
     io: &mut Io<'_>,
     open: OpenIn,
+    credential: [u8; 32],
     path: Path,
     config: &AcceptConfig,
-) -> Result<(BulkParent, Arc<GuardSlot>, Option<String>), HandshakeError> {
+    secrets: &Secrets,
+) -> Result<AcceptedBulk, HandshakeError> {
     let linger = config.timeouts.drain_cap;
-    let credential = open.bulk_credential.ok_or(HandshakeError::Protocol(
-        "a bulk channel without credential",
-    ))?;
     // 8. the credential names a live parent of the same path (and P2P connection).
     let parent = config.bulk.find(&credential).filter(|parent| match path {
         Path::Ssh => parent.scope.is_none(),
@@ -1781,10 +1831,12 @@ fn accept_bulk(
     }
     // 9. domain, only while the handshake is still in time.
     io.left()?;
+    let shown_ext = secrets.opt(open.ext.clone());
     let request = BulkRequest {
         parent: &parent.peer,
         grant: &parent.grant,
         ext: open.ext.as_deref(),
+        shown_ext: shown_ext.as_deref(),
     };
     let accept = match config.domain.accept_bulk(&request) {
         Ok(accept) => accept,
@@ -1803,7 +1855,7 @@ fn accept_bulk(
         ..Ack::default()
     };
     io.write_control(&ack.encode())?;
-    Ok((parent, guard, open.ext))
+    Ok((parent, guard, open.ext, shown_ext))
 }
 
 #[cfg(test)]

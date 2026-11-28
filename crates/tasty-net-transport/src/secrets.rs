@@ -6,6 +6,10 @@
 //! and unknown `reason` code, the `ext` of a success, its `instance_id` and capability names,
 //! a request's `error` value. A peer that puts a secret it received into one of them would get
 //! it into this end's errors, causes, events, peer values, connection list and `Debug` texts.
+//! The accepting end masks the same way the token it expects and, on a bulk channel, the
+//! credential shown: a dialer that knows them could put them into its instance ID, capability
+//! names or `ext`, which the accepting end shows in its links, its connection list and its
+//! `Debug` texts. Its domain check gets them as sent.
 //! Every such text goes through [`Secrets`] before it leaves the handshake or the request
 //! reader: each secret's hex form in any letter case, and its bytes themselves when they are
 //! valid UTF-8 (a peer can decode the hex and send the bytes as text), becomes a fixed mark.
@@ -19,6 +23,7 @@
 use std::io;
 
 use serde_json::Value;
+use tasty_net_identity::ConnectionToken;
 
 use crate::hex;
 use crate::link::{PeerInfo, ShownPeer};
@@ -72,8 +77,16 @@ impl std::fmt::Debug for Secrets {
 impl Secrets {
     /// The token of `auth`, when it is a token.
     pub(crate) fn of_auth(auth: &DialAuth) -> Self {
+        match auth {
+            DialAuth::Token(token) => Self::of_token(Some(token)),
+            DialAuth::P2p { .. } => Self::default(),
+        }
+    }
+
+    /// `token`: the one a dialer sends, or the one an accepting end expects.
+    pub(crate) fn of_token(token: Option<&ConnectionToken>) -> Self {
         let mut secrets = Self::default();
-        if let DialAuth::Token(token) = auth {
+        if let Some(token) = token {
             secrets.push(token.expose_hex().to_ascii_lowercase(), TOKEN_MASK);
         }
         secrets

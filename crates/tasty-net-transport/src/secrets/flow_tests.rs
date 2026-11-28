@@ -22,8 +22,8 @@ use crate::connection_table::{
 };
 use crate::domain::{AttachRequest, BulkRequest, DomainAccept, DomainPolicy, DomainReject};
 use crate::handshake::{
-    AcceptConfig, Accepted, DialConfig, accept_handshake, dial_handshake, dial_request,
-    read_first_line,
+    AcceptConfig, Accepted, DialConfig, accept_handshake, accept_p2p_handshake, dial_handshake,
+    dial_request, read_first_line,
 };
 use crate::link::{Link, LinkTimeouts};
 use crate::memory::{MemoryListener, MemoryTransport, memory_transport};
@@ -988,4 +988,1121 @@ fn the_bulk_credential_the_attach_ack_also_puts_elsewhere_is_masked() {
     assert_clean("link", &format!("{link:?}"), Some(&credential_hex));
     drop(link);
     peer.join().expect("peer");
+}
+
+/// The dialing side of a loopback TCP channel with the token of the accepting end.
+struct Loopback(std::net::SocketAddr);
+
+impl crate::transport::EndpointHandle for Loopback {
+    fn connect_more(
+        &self,
+        _cancel: &AttemptCancel,
+    ) -> Result<RawChannel, crate::transport::ConnectError> {
+        let stream =
+            std::net::TcpStream::connect(self.0).map_err(crate::transport::ConnectError::Io)?;
+        RawChannel::from_tcp(stream).map_err(crate::transport::ConnectError::Io)
+    }
+
+    fn auth(&self) -> Option<DialAuth> {
+        Some(DialAuth::Token(token()))
+    }
+}
+
+fn loopback_connection(addr: std::net::SocketAddr) -> Connection {
+    let handle = Loopback(addr);
+    let channel = crate::transport::EndpointHandle::connect_more(&handle, &AttemptCancel::new())
+        .expect("connect");
+    Connection {
+        channel,
+        endpoint: crate::transport::Endpoint::new(Arc::new(handle)),
+    }
+}
+
+/// Records what the accepting end's domain check is handed: the instance ID and `ext` as the
+/// dialer sent them, and apart from those the request's `Debug` and shown `ext`.
+#[derive(Default)]
+struct Records(std::sync::Mutex<Vec<String>>, std::sync::Mutex<Vec<String>>);
+
+impl Records {
+    fn push(&self, text: String) {
+        self.0.lock().expect("records").push(text);
+    }
+
+    fn shown(&self, debug: String, shown_ext: Option<&str>) {
+        let mut shown = self.1.lock().expect("shown records");
+        shown.push(debug);
+        shown.push(shown_ext.unwrap_or("").to_string());
+    }
+}
+
+impl DomainPolicy for Records {
+    fn accept_attach(&self, request: &AttachRequest<'_>) -> Result<DomainAccept, DomainReject> {
+        self.push(format!(
+            "attach {} {}",
+            request.peer().instance_id(),
+            request.ext().unwrap_or("")
+        ));
+        self.shown(format!("{request:?}"), request.shown_ext());
+        Ok(DomainAccept::default())
+    }
+
+    fn accept_bulk(&self, request: &BulkRequest<'_>) -> Result<DomainAccept, DomainReject> {
+        self.push(format!(
+            "bulk {} {}",
+            request.parent().instance_id(),
+            request.ext().unwrap_or("")
+        ));
+        self.shown(format!("{request:?}"), request.shown_ext());
+        Ok(DomainAccept::default())
+    }
+
+    fn accept_request(&self, peer: &crate::link::PeerInfo) -> Result<(), DomainReject> {
+        self.push(format!("request {}", peer.instance_id()));
+        Ok(())
+    }
+}
+
+/// A dialer that knows the accepting end's token and puts it into its instance ID (hex and
+/// bytes), a capability name and its `ext`, and the bulk credential into a bulk `ext`, does not
+/// get them into the accepting end's shown peer values, kept `ext`, `Debug` texts, connection
+/// list or events. The domain check and the peer's own values get the texts as sent.
+#[test]
+fn the_secrets_the_dialer_puts_into_its_texts_are_masked_on_the_accepting_end() {
+    for instance_id in [hex(), token_bytes()] {
+        accepting_end_masks(&instance_id);
+    }
+}
+
+fn accepting_end_masks(instance_id: &str) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let table = ConnectionTable::new(ConnectionTableConfig::new());
+    let records = Arc::new(Records::default());
+    let config = AcceptConfig::new(key(2), "acceptor-1", Some(token()), records.clone())
+        .with_timeouts(timeouts())
+        .with_connections(table.clone());
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<(String, String)>>();
+    let acceptor = std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        for _ in 0..3 {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut channel = RawChannel::from_tcp(stream).expect("channel");
+            let line = read_first_line(
+                &mut channel,
+                MAX_HANDSHAKE_LINE,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .expect("first line");
+            let accepted =
+                accept_handshake(channel, &line, Vec::new(), &config, &AttemptCancel::new())
+                    .expect("accepted");
+            let texts = match &accepted {
+                Accepted::Link(link) => vec![
+                    ("sent peer".into(), link.peer().instance_id().to_string()),
+                    ("sent caps".into(), link.peer().caps().join(" ")),
+                    (
+                        "link peer".into(),
+                        link.peer().shown_instance_id().to_string(),
+                    ),
+                    ("link caps".into(), link.peer().shown_caps().join(" ")),
+                    ("sent ext".into(), link.ext().unwrap_or("").to_string()),
+                    (
+                        "link ext".into(),
+                        link.shown_ext().unwrap_or("").to_string(),
+                    ),
+                    ("link debug".into(), format!("{link:?}")),
+                ],
+                Accepted::Bulk(bulk) => vec![
+                    ("sent bulk ext".into(), bulk.ext().unwrap_or("").to_string()),
+                    (
+                        "bulk ext".into(),
+                        bulk.shown_ext().unwrap_or("").to_string(),
+                    ),
+                    ("bulk debug".into(), format!("{bulk:?}")),
+                ],
+                Accepted::Request(server) => {
+                    vec![("request debug".into(), format!("{server:?}"))]
+                }
+            };
+            tx.send(texts).expect("texts");
+            kept.push(accepted);
+        }
+        // Each stays until the dialer ends it.
+        for accepted in kept {
+            match accepted {
+                Accepted::Link(mut link) => {
+                    if let Some((mut reader, _writer)) = link.take_ordered() {
+                        while reader.read_frame().is_ok() {}
+                    }
+                }
+                Accepted::Bulk(mut bulk) => while bulk.reader.read_frame().is_ok() {},
+                Accepted::Request(server) => drop(server),
+            }
+        }
+    });
+    let dial = DialConfig::new(key(1), instance_id)
+        .expect("instance ID")
+        .with_timeouts(timeouts())
+        .with_caps(vec![hex()])
+        .expect("the token's hex is a valid capability name");
+    let cancel = AttemptCancel::new();
+    let ext = format!(r#"{{"seen":"{}"}}"#, hex().to_uppercase());
+    let link = dial_handshake(
+        loopback_connection(addr),
+        &dial,
+        Holder::Dialer,
+        Some(&ext),
+        &cancel,
+    )
+    .expect("attach");
+    let mut texts = rx.recv().expect("link texts");
+    let credential = bulk_credential_of(&link);
+    let bulk = link
+        .open_bulk(Some(&format!("{} {}", credential.to_uppercase(), hex())))
+        .expect("bulk");
+    texts.extend(rx.recv().expect("bulk texts"));
+    let client = dial_request(loopback_connection(addr), &dial, &cancel).expect("request");
+    texts.extend(rx.recv().expect("request texts"));
+    let get = |what: &str| {
+        texts
+            .iter()
+            .find(|(w, _)| w == what)
+            .map(|(_, t)| t.clone())
+            .expect(what)
+    };
+    assert_eq!(get("sent peer"), instance_id);
+    assert_eq!(get("sent caps"), hex());
+    assert_eq!(get("sent ext"), ext);
+    assert_eq!(
+        get("sent bulk ext"),
+        format!("{} {}", credential.to_uppercase(), hex())
+    );
+    assert_eq!(get("link peer"), TOKEN_MASK);
+    assert_eq!(get("link caps"), TOKEN_MASK);
+    assert_eq!(get("link ext"), r#"{"seen":"[token]"}"#);
+    assert_eq!(get("bulk ext"), "[bulk_credential] [token]");
+    let infos = table.connections();
+    assert_eq!(infos.len(), 3, "{infos:?}");
+    for info in &infos {
+        assert_eq!(
+            info.peer.instance_id.as_deref(),
+            Some(TOKEN_MASK),
+            "{info:?}"
+        );
+    }
+    let events = table.events();
+    assert!(!events.is_empty());
+    let seen = records.0.lock().expect("records").clone();
+    assert_eq!(
+        seen,
+        [
+            format!("attach {instance_id} {ext}"),
+            format!("bulk {instance_id} {} {}", credential.to_uppercase(), hex()),
+            format!("request {instance_id}"),
+        ]
+    );
+    let shown = records.1.lock().expect("shown records").clone();
+    assert_eq!(shown.len(), 4, "{shown:?}");
+    assert_eq!(shown[1], r#"{"seen":"[token]"}"#);
+    assert_eq!(shown[3], "[bulk_credential] [token]");
+    texts.retain(|(what, _)| !what.starts_with("sent "));
+    for (n, text) in shown.into_iter().enumerate() {
+        texts.push((format!("domain request {n}"), text));
+    }
+    texts.push(("entries".into(), format!("{infos:?}")));
+    texts.push(("events".into(), format!("{events:?}")));
+    for (what, text) in &texts {
+        assert_clean(what, text, Some(&credential));
+    }
+    drop((bulk, client, link));
+    acceptor.join().expect("acceptor");
+}
+
+/// A writer that fails every write as a stream would on a transport that keeps the words the
+/// peer closed the connection with in its I/O error.
+struct ClosedWithWords(String);
+
+impl std::io::Write for ClosedWithWords {
+    fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other(format!("closed by peer: {}", self.0)))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Writes that fail with an I/O error whose inner error keeps `words` only in its `Debug`
+/// ([`CloseWords`]).
+struct ClosedWithInnerWords(String);
+
+impl std::io::Write for ClosedWithInnerWords {
+    fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other(CloseWords {
+            words: self.0.clone(),
+        }))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The accepting end's P2P stream for the next channel of `listener`: it reads message 1 of
+/// that channel, then writes go to `writer` (which fails them). It is on the control of the
+/// channel, in an entry of `table`, which it returns too. The channel itself is dropped, so
+/// the dialer sees it end.
+fn closing_stream(
+    listener: &MemoryListener,
+    table: &ConnectionTable,
+    writer: Box<dyn std::io::Write + Send>,
+) -> (RawChannel, EntryRef) {
+    let mut channel = listener.accept().expect("accept");
+    let mut line = read_first_line(
+        &mut channel,
+        MAX_HANDSHAKE_LINE,
+        Instant::now() + Duration::from_secs(5),
+    )
+    .expect("first line");
+    line.push(b'\n');
+    let entry = table.open(NewEntry {
+        previous: None,
+        parent: None,
+        peer: ConnectionPeer::default(),
+        path: PathKind::P2pUdp,
+        local_side: Side::Acceptor,
+        segments: Vec::new(),
+        via: Via::Loopback,
+        state: ConnectionState::Connecting,
+        phase: Some(Phase::Handshake),
+        held: false,
+        path_fixed: true,
+    });
+    let stream = RawChannel::new(
+        Box::new(std::io::Cursor::new(line)),
+        writer,
+        channel.control(),
+        channel.kind(),
+    )
+    .with_entry(entry.clone());
+    drop(channel);
+    (stream, entry)
+}
+
+/// A dialer that closes its P2P connection with the token the accepting end expects in its
+/// words, or on a bulk channel with the bulk credential it showed, while the accepting end
+/// writes its answer does not get them into the accepting end's error, its `Debug`, text or
+/// sources, the connection list or the events; also when only an inner error's `Debug` keeps
+/// the words.
+#[test]
+fn the_close_words_of_a_dialer_are_masked_on_the_accepting_end() {
+    let acceptor = key(2);
+    let dialer_id = key(1).id();
+    let table = ConnectionTable::new(ConnectionTableConfig::new());
+    let config = AcceptConfig::new(
+        key(2),
+        "acceptor-1",
+        Some(token()),
+        Arc::new(Records::default()),
+    )
+    .with_timeouts(timeouts())
+    .with_connections(table.clone());
+    let (transport, listener) = memory_transport();
+    let transport = transport.with_auth(DialAuth::P2p {
+        remote_id: acceptor.id(),
+    });
+    let (credentials, credential_rx) = std::sync::mpsc::channel::<String>();
+    let acceptor = {
+        let table = table.clone();
+        std::thread::spawn(move || {
+            let cancel = AttemptCancel::new();
+            let channel = listener.accept().expect("accept");
+            let parent = accept_p2p_handshake(channel, dialer_id, 7, &config, &cancel)
+                .expect("the parent link");
+            let words = format!("revoked {}", hex().to_uppercase());
+            let (stream, attach_entry) =
+                closing_stream(&listener, &table, Box::new(ClosedWithWords(words.clone())));
+            let attach = accept_p2p_handshake(stream, dialer_id, 7, &config, &cancel)
+                .expect_err("the writes fail");
+            let (stream, inner_entry) =
+                closing_stream(&listener, &table, Box::new(ClosedWithInnerWords(words)));
+            let inner = accept_p2p_handshake(stream, dialer_id, 7, &config, &cancel)
+                .expect_err("the writes fail");
+            let credential = credential_rx.recv().expect("credential");
+            let (stream, bulk_entry) = closing_stream(
+                &listener,
+                &table,
+                Box::new(ClosedWithWords(format!(
+                    "revoked {} {}",
+                    credential.to_uppercase(),
+                    hex()
+                ))),
+            );
+            let bulk = accept_p2p_handshake(stream, dialer_id, 7, &config, &cancel)
+                .expect_err("the writes fail");
+            (
+                parent,
+                [
+                    (attach, attach_entry),
+                    (inner, inner_entry),
+                    (bulk, bulk_entry),
+                ],
+            )
+        })
+    };
+    let cancel = AttemptCancel::new();
+    let link = dial_handshake(
+        transport.connect(&(), &cancel).expect("connect"),
+        &dialer(),
+        Holder::Dialer,
+        None,
+        &cancel,
+    )
+    .expect("attach");
+    let _ended = dial_handshake(
+        transport.connect(&(), &cancel).expect("connect"),
+        &dialer(),
+        Holder::Dialer,
+        None,
+        &cancel,
+    )
+    .expect_err("the accepting end failed");
+    let _ended = dial_handshake(
+        transport.connect(&(), &cancel).expect("connect"),
+        &dialer(),
+        Holder::Dialer,
+        None,
+        &cancel,
+    )
+    .expect_err("the accepting end failed");
+    let credential = bulk_credential_of(&link);
+    credentials.send(credential.clone()).expect("send");
+    let _ended = link.open_bulk(None).expect_err("the accepting end failed");
+    let (parent, failures) = acceptor.join().expect("acceptor");
+    let expected = [
+        format!("closed by peer: revoked {TOKEN_MASK}"),
+        "the connection was closed by the peer".to_string(),
+        format!("closed by peer: revoked {CREDENTIAL_MASK} {TOKEN_MASK}"),
+    ];
+    let mut texts = Vec::new();
+    for ((error, entry), expected) in failures.iter().zip(&expected) {
+        assert_chain_clean("error", error, &credential);
+        match error {
+            HandshakeError::Io(e) => assert_eq!(&e.to_string(), expected),
+            other => panic!("expected the write's error: {other:?}"),
+        }
+        let (_, cause) = entry.status().expect("an entry");
+        let cause = cause.expect("the noted cause");
+        assert_eq!(cause.to_string(), format!("connect_failed: {expected}"));
+        entry.end(cause);
+        texts.push(("error debug", format!("{error:?}")));
+        texts.push(("error text", error.to_string()));
+    }
+    texts.push(("entries", format!("{:?}", table.connections())));
+    texts.push(("events", format!("{:?}", table.events())));
+    for (what, text) in &texts {
+        assert_clean(what, text, Some(&credential));
+    }
+    drop((parent, link));
+}
+
+/// The events emitted where this subscriber is the default, each as the text of its fields.
+#[derive(Clone, Default)]
+struct Events(Arc<std::sync::Mutex<Vec<String>>>);
+
+/// Writes each field of an event as `name=value`.
+struct FieldText<'a>(&'a mut String);
+
+impl tracing::field::Visit for FieldText<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write as _;
+        let _written = write!(self.0, "{}={value:?} ", field.name());
+    }
+}
+
+impl tracing::Subscriber for Events {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut text = String::new();
+        event.record(&mut FieldText(&mut text));
+        self.0.lock().expect("events").push(text);
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+/// Which step after a refusal fails, with the peer's words.
+#[derive(Clone, Copy, Debug)]
+enum RefusalStep {
+    /// Writing the refusing ACK.
+    Ack,
+    /// Ending the sending direction.
+    Finish,
+    /// Setting the linger's read timeout.
+    ReadTimeout,
+    /// The linger's read: the peer resets the channel with its words.
+    Read,
+}
+
+/// The control of a refused channel whose `step` fails with `words`.
+struct RefusedControl {
+    step: RefusalStep,
+    words: String,
+}
+
+impl RefusedControl {
+    fn fail(&self, step: RefusalStep, kind: std::io::ErrorKind) -> std::io::Result<()> {
+        if std::mem::discriminant(&self.step) == std::mem::discriminant(&step) {
+            return Err(std::io::Error::new(
+                kind,
+                format!("closed by peer: {}", self.words),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl crate::channel::ChannelControl for RefusedControl {
+    fn set_read_timeout(&self, _timeout: Option<Duration>) -> std::io::Result<()> {
+        self.fail(RefusalStep::ReadTimeout, std::io::ErrorKind::Other)
+    }
+
+    fn set_write_timeout(&self, _timeout: Option<Duration>) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn shutdown_write(&self) -> std::io::Result<()> {
+        self.fail(RefusalStep::Finish, std::io::ErrorKind::Other)
+    }
+
+    fn shutdown_and_wake(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The halves of a refused channel: the write of the ACK and the linger's read fail with
+/// `words` at their `step`, else the write takes everything and the read sees EOF.
+struct RefusedHalf(Arc<RefusedControl>);
+
+impl std::io::Read for RefusedHalf {
+    fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0
+            .fail(RefusalStep::Read, std::io::ErrorKind::ConnectionReset)
+            .map(|()| 0)
+    }
+}
+
+impl std::io::Write for RefusedHalf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .fail(RefusalStep::Ack, std::io::ErrorKind::Other)
+            .map(|()| buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A dialer that answers this end's refusal with the token this end expects in its words,
+/// when the refusing ACK is written, the sending direction ended, the linger's read timeout
+/// set or its read made, does not get the token into this end's debug events.
+#[test]
+fn the_words_after_a_refusal_are_not_logged() {
+    let config = AcceptConfig::new(key(2), "acceptor-1", Some(token()), Arc::new(AcceptsAll))
+        .with_timeouts(timeouts());
+    let words = format!("revoked {} {}", hex().to_uppercase(), token_bytes());
+    for (step, marker) in [
+        (RefusalStep::Ack, "the refusing ACK could not be written"),
+        (RefusalStep::Finish, "ending the sending direction failed"),
+        (
+            RefusalStep::ReadTimeout,
+            "the read timeout could not be set",
+        ),
+        (RefusalStep::Read, "read error: ConnectionReset"),
+    ] {
+        let control = Arc::new(RefusedControl {
+            step,
+            words: words.clone(),
+        });
+        let channel = RawChannel::new(
+            Box::new(RefusedHalf(Arc::clone(&control))),
+            Box::new(RefusedHalf(Arc::clone(&control))),
+            control,
+            crate::transport::TransportKind::Tcp,
+        );
+        let events = Events::default();
+        let refused = tracing::subscriber::with_default(events.clone(), || {
+            accept_handshake(
+                channel,
+                b"not message 1",
+                Vec::new(),
+                &config,
+                &AttemptCancel::new(),
+            )
+        });
+        assert!(
+            matches!(refused, Err(HandshakeError::Refused(_))),
+            "{step:?}: {refused:?}"
+        );
+        let events = events.0.lock().expect("events").clone();
+        assert!(
+            events.iter().any(|e| e.contains(marker)),
+            "{step:?}: no event with {marker:?} in {events:?}"
+        );
+        for event in &events {
+            assert_clean(&format!("{step:?} event"), event, None);
+        }
+    }
+}
+
+/// Where the accepting end's clean-up before the end of a handshake starts.
+#[derive(Clone, Copy, Debug)]
+enum CleanupStep {
+    /// The domain callback cancels the attempt the handshake runs under.
+    DomainCancel,
+    /// Writing the success ACK fails.
+    SuccessAck,
+}
+
+/// A control that passes everything to `inner`, but whose closing both ways fails with the
+/// peer's `words`, as a transport that keeps the peer's close words in its errors would.
+struct WordsOnClose {
+    inner: Arc<dyn crate::channel::ChannelControl>,
+    words: String,
+}
+
+impl crate::channel::ChannelControl for WordsOnClose {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.inner.set_read_timeout(timeout)
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.inner.set_write_timeout(timeout)
+    }
+
+    fn shutdown_write(&self) -> std::io::Result<()> {
+        self.inner.shutdown_write()
+    }
+
+    fn shutdown_and_wake(&self) -> std::io::Result<()> {
+        let _closed = self.inner.shutdown_and_wake();
+        Err(std::io::Error::other(format!(
+            "closed by peer: {}",
+            self.words
+        )))
+    }
+}
+
+/// A half of a channel shared by its reader and its writer; the writes fail with `words`
+/// once `failing` is set.
+struct SharedHalf {
+    channel: Arc<std::sync::Mutex<RawChannel>>,
+    failing: Arc<std::sync::atomic::AtomicBool>,
+    words: String,
+}
+
+impl std::io::Read for SharedHalf {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.channel.lock().expect("channel").read(buf)
+    }
+}
+
+impl std::io::Write for SharedHalf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other(format!(
+                "closed by peer: {}",
+                self.words
+            )));
+        }
+        std::io::Write::write(&mut *self.channel.lock().expect("channel"), buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::Write::flush(&mut *self.channel.lock().expect("channel"))
+    }
+}
+
+/// Accepts the attach, after it cancels `cancel` or makes the channel's writes fail.
+struct CleanupPolicy {
+    step: CleanupStep,
+    cancel: AttemptCancel,
+    failing: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl DomainPolicy for CleanupPolicy {
+    fn accept_attach(&self, _request: &AttachRequest<'_>) -> Result<DomainAccept, DomainReject> {
+        match self.step {
+            CleanupStep::DomainCancel => self.cancel.cancel(),
+            CleanupStep::SuccessAck => self
+                .failing
+                .store(true, std::sync::atomic::Ordering::SeqCst),
+        }
+        Ok(DomainAccept::default())
+    }
+
+    fn accept_bulk(&self, _request: &BulkRequest<'_>) -> Result<DomainAccept, DomainReject> {
+        Ok(DomainAccept::default())
+    }
+}
+
+/// When the domain callback cancels the attempt, or the success ACK cannot be written, the
+/// accepting end closes the channel before it hands it over; a close that fails with the
+/// peer's words holding the token this end expects does not get the token into this end's
+/// debug events.
+#[test]
+fn the_words_of_a_close_before_the_handover_are_not_logged() {
+    let words = format!("revoked {} {}", hex().to_uppercase(), token_bytes());
+    for step in [CleanupStep::DomainCancel, CleanupStep::SuccessAck] {
+        let cancel = AttemptCancel::new();
+        let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let policy = CleanupPolicy {
+            step,
+            cancel: cancel.clone(),
+            failing: Arc::clone(&failing),
+        };
+        let config = AcceptConfig::new(key(2), "acceptor-1", Some(token()), Arc::new(policy))
+            .with_timeouts(timeouts());
+        let (transport, listener) = token_pair();
+        let dialing = std::thread::spawn(move || {
+            let cancel = AttemptCancel::new();
+            let conn = transport.connect(&(), &cancel).expect("connect");
+            dial_handshake(conn, &dialer(), Holder::Dialer, None, &cancel).map(drop)
+        });
+        let mut channel = listener.accept().expect("accept");
+        let line = read_first_line(
+            &mut channel,
+            MAX_HANDSHAKE_LINE,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .expect("first line");
+        let control = Arc::new(WordsOnClose {
+            inner: channel.control(),
+            words: words.clone(),
+        });
+        let kind = channel.kind();
+        let shared = Arc::new(std::sync::Mutex::new(channel));
+        let half = || SharedHalf {
+            channel: Arc::clone(&shared),
+            failing: Arc::clone(&failing),
+            words: words.clone(),
+        };
+        let stream = RawChannel::new(Box::new(half()), Box::new(half()), control, kind);
+        let events = Events::default();
+        let accepted = tracing::subscriber::with_default(events.clone(), || {
+            accept_handshake(stream, &line, Vec::new(), &config, &cancel)
+        });
+        assert!(accepted.is_err(), "{step:?}: {accepted:?}");
+        assert_clean(&format!("{step:?} error"), &format!("{accepted:?}"), None);
+        assert!(dialing.join().expect("dialer").is_err(), "{step:?}");
+        let events = events.0.lock().expect("events").clone();
+        let marker = "closing a channel both ways failed";
+        assert!(
+            events.iter().any(|e| e.contains(marker)),
+            "{step:?}: no event with {marker:?} in {events:?}"
+        );
+        for event in &events {
+            assert_clean(&format!("{step:?} event"), event, None);
+        }
+    }
+}
+
+/// A P2P stream whose first line breaks off with an I/O error holding the token this end
+/// expects in the peer's words does not get the token into the accepting end's error, the
+/// connection's cause or the events.
+#[test]
+fn a_first_line_that_fails_with_the_peers_words_is_masked() {
+    let table = ConnectionTable::new(ConnectionTableConfig::new());
+    let config = AcceptConfig::new(key(2), "acceptor-1", Some(token()), Arc::new(AcceptsAll))
+        .with_timeouts(timeouts())
+        .with_connections(table.clone());
+    let words = format!("revoked {} {}", hex().to_uppercase(), token_bytes());
+    let entry = table.open(NewEntry {
+        previous: None,
+        parent: None,
+        peer: ConnectionPeer::default(),
+        path: PathKind::P2pUdp,
+        local_side: Side::Acceptor,
+        segments: Vec::new(),
+        via: Via::Loopback,
+        state: ConnectionState::Connecting,
+        phase: Some(Phase::Handshake),
+        held: false,
+        path_fixed: true,
+    });
+    let reader = std::io::Read::chain(&b"{\"proto\":"[..], ReadsFail(words));
+    let stream = RawChannel::new(
+        Box::new(reader),
+        Box::new(std::io::sink()),
+        Arc::new(QuietControl),
+        crate::transport::TransportKind::P2p,
+    )
+    .with_entry(entry.clone());
+    let error = accept_p2p_handshake(stream, key(1).id(), 7, &config, &AttemptCancel::new())
+        .expect_err("the read fails");
+    assert!(matches!(error, HandshakeError::Io(_)), "{error:?}");
+    let mut texts = vec![
+        ("error", error.to_string()),
+        ("error Debug", format!("{error:?}")),
+    ];
+    let info = table
+        .connections()
+        .into_iter()
+        .find(|info| info.id == entry.id())
+        .expect("the entry");
+    texts.push(("entry", format!("{info:?}")));
+    texts.push(("events", format!("{:?}", table.events())));
+    assert!(
+        texts[2].1.contains(TOKEN_MASK),
+        "the cause shows the masked words: {}",
+        texts[2].1
+    );
+    for (what, text) in &texts {
+        assert_clean(what, text, None);
+    }
+    drop(entry);
+}
+
+/// Which step after the success ACK of an attach fails with the credential it sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfterAck {
+    /// The ACK's bytes are all written, its flush fails.
+    Flush,
+    /// The framing's read timeout cannot be set.
+    Framing,
+}
+
+/// A channel of the accepting end that reads the bulk credential out of the success ACK it
+/// writes, and then fails at `step` with the peer's words holding that credential.
+struct AckWatch {
+    step: AfterAck,
+    inner: Arc<dyn crate::channel::ChannelControl>,
+    credential: std::sync::Mutex<Option<String>>,
+}
+
+impl AckWatch {
+    fn fail(&self, step: AfterAck) -> std::io::Result<()> {
+        match self.credential.lock().expect("credential").as_ref() {
+            Some(credential) if self.step == step => Err(std::io::Error::other(format!(
+                "closed by peer: revoked {}",
+                credential.to_uppercase()
+            ))),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl crate::channel::ChannelControl for AckWatch {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.fail(AfterAck::Framing)?;
+        self.inner.set_read_timeout(timeout)
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.inner.set_write_timeout(timeout)
+    }
+
+    fn shutdown_write(&self) -> std::io::Result<()> {
+        self.inner.shutdown_write()
+    }
+
+    fn shutdown_and_wake(&self) -> std::io::Result<()> {
+        self.inner.shutdown_and_wake()
+    }
+}
+
+/// The halves of an [`AckWatch`] channel over a shared inner channel.
+struct AckHalf {
+    channel: Arc<std::sync::Mutex<RawChannel>>,
+    watch: Arc<AckWatch>,
+}
+
+impl std::io::Read for AckHalf {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.channel.lock().expect("channel").read(buf)
+    }
+}
+
+impl std::io::Write for AckHalf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let text = String::from_utf8_lossy(buf);
+        let key = "\"bulk_credential\":\"";
+        if let Some(at) = text.find(key) {
+            let start = at + key.len();
+            let credential = text.get(start..start + 64).expect("the credential's hex");
+            *self.watch.credential.lock().expect("credential") = Some(credential.to_string());
+        }
+        std::io::Write::write(&mut *self.channel.lock().expect("channel"), buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::Write::flush(&mut *self.channel.lock().expect("channel"))?;
+        self.watch.fail(AfterAck::Flush)
+    }
+}
+
+/// The accepting end sends a new bulk credential in the success ACK of an attach. When the
+/// ACK's flush or the framing after it fails with the peer's words holding that credential,
+/// the accepting end's error (`Display`, `Debug`, sources) and the connection's cause do not
+/// show it.
+#[test]
+fn the_credential_the_success_ack_sent_is_masked_in_a_later_failure() {
+    let acceptor = key(2);
+    for step in [AfterAck::Flush, AfterAck::Framing] {
+        let table = ConnectionTable::new(ConnectionTableConfig::new());
+        let config = AcceptConfig::new(key(2), "acceptor-1", Some(token()), Arc::new(AcceptsAll))
+            .with_timeouts(timeouts())
+            .with_connections(table.clone());
+        let (transport, listener) = memory_transport();
+        let transport = transport.with_auth(DialAuth::P2p {
+            remote_id: acceptor.id(),
+        });
+        let dialing = std::thread::spawn(move || {
+            let cancel = AttemptCancel::new();
+            let conn = transport.connect(&(), &cancel).expect("connect");
+            dial_handshake(conn, &dialer(), Holder::Dialer, None, &cancel).map(drop)
+        });
+        let channel = listener.accept().expect("accept");
+        let watch = Arc::new(AckWatch {
+            step,
+            inner: channel.control(),
+            credential: std::sync::Mutex::new(None),
+        });
+        let kind = channel.kind();
+        let shared = Arc::new(std::sync::Mutex::new(channel));
+        let half = || AckHalf {
+            channel: Arc::clone(&shared),
+            watch: Arc::clone(&watch),
+        };
+        let entry = table.open(NewEntry {
+            previous: None,
+            parent: None,
+            peer: ConnectionPeer::default(),
+            path: PathKind::P2pUdp,
+            local_side: Side::Acceptor,
+            segments: Vec::new(),
+            via: Via::Loopback,
+            state: ConnectionState::Connecting,
+            phase: Some(Phase::Handshake),
+            held: false,
+            path_fixed: true,
+        });
+        let stream = RawChannel::new(
+            Box::new(half()),
+            Box::new(half()),
+            Arc::clone(&watch) as Arc<dyn crate::channel::ChannelControl>,
+            kind,
+        )
+        .with_entry(entry.clone());
+        let error = accept_p2p_handshake(stream, key(1).id(), 7, &config, &AttemptCancel::new())
+            .expect_err("the step after the ACK fails");
+        let _dialed = dialing.join().expect("dialer");
+        let credential = watch
+            .credential
+            .lock()
+            .expect("credential")
+            .clone()
+            .expect("the ACK's credential");
+        let expected = format!("closed by peer: revoked {CREDENTIAL_MASK}");
+        match &error {
+            HandshakeError::Io(e) => assert_eq!(e.to_string(), expected, "{step:?}"),
+            other => panic!("{step:?}: expected the I/O error: {other:?}"),
+        }
+        assert_chain_clean(&format!("{step:?} error"), &error, &credential);
+        let (_, cause) = entry.status().expect("an entry");
+        let cause = cause.expect("the noted cause");
+        assert_eq!(
+            cause.to_string(),
+            format!("connect_failed: {expected}"),
+            "{step:?}"
+        );
+        for (what, text) in [
+            ("error text", error.to_string()),
+            ("error Debug", format!("{error:?}")),
+            ("cause", format!("{cause:?}")),
+            ("entries", format!("{:?}", table.connections())),
+            ("events", format!("{:?}", table.events())),
+        ] {
+            assert_clean(
+                &format!("{step:?} {what}"),
+                text.as_str(),
+                Some(&credential),
+            );
+        }
+        drop(entry);
+    }
+}
+
+/// Takes one attach link per instance ID, as a consumer that occupies a slot per instance does,
+/// and records the instance IDs it took.
+#[derive(Default)]
+struct OnePerInstance(std::sync::Mutex<Vec<String>>);
+
+impl DomainPolicy for OnePerInstance {
+    fn accept_attach(&self, request: &AttachRequest<'_>) -> Result<DomainAccept, DomainReject> {
+        let mut taken = self.0.lock().expect("taken");
+        let id = request.peer().instance_id().to_string();
+        if taken.contains(&id) {
+            return Err(DomainReject::new("occupied"));
+        }
+        taken.push(id);
+        Ok(DomainAccept::default())
+    }
+
+    fn accept_bulk(&self, _request: &BulkRequest<'_>) -> Result<DomainAccept, DomainReject> {
+        Ok(DomainAccept::default())
+    }
+}
+
+/// Two dialers of one device key with different instance IDs that read the same once the
+/// accepting end's token is masked (its hex and its bytes): the domain check and the links
+/// tell them apart by the IDs as sent, and only the list shows them masked.
+#[test]
+fn the_accepting_end_tells_peers_apart_by_the_ids_they_sent() {
+    // Loopback TCP: the accepting end lists only the channels it can name an address of.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let table = ConnectionTable::new(ConnectionTableConfig::new());
+    let policy = Arc::new(OnePerInstance::default());
+    let config = AcceptConfig::new(key(2), "acceptor-1", Some(token()), policy.clone())
+        .with_timeouts(timeouts())
+        .with_connections(table.clone());
+    let acceptor = std::thread::spawn(move || {
+        let mut links = Vec::new();
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut channel = RawChannel::from_tcp(stream).expect("channel");
+            let line = read_first_line(
+                &mut channel,
+                MAX_HANDSHAKE_LINE,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .expect("first line");
+            match accept_handshake(channel, &line, Vec::new(), &config, &AttemptCancel::new()) {
+                Ok(Accepted::Link(link)) => links.push(Ok(link)),
+                Ok(_) => panic!("an attach link"),
+                Err(e) => links.push(Err(e)),
+            }
+        }
+        // The links stay until the list is read: an ended link's entry may leave the list.
+        links
+    });
+    let cancel = AttemptCancel::new();
+    let mut dialed = Vec::new();
+    for instance_id in [hex(), token_bytes()] {
+        let dial = DialConfig::new(key(1), &instance_id)
+            .expect("instance ID")
+            .with_timeouts(timeouts());
+        dialed.push(dial_handshake(
+            loopback_connection(addr),
+            &dial,
+            Holder::Dialer,
+            None,
+            &cancel,
+        ));
+    }
+    let accepted = acceptor.join().expect("acceptor");
+    for result in &dialed {
+        assert!(result.is_ok(), "{result:?}");
+    }
+    let links: Vec<_> = accepted.into_iter().map(|r| r.expect("accepted")).collect();
+    let peers: Vec<_> = links.iter().map(|link| link.peer().clone()).collect();
+    assert_eq!(
+        peers.iter().map(|p| p.instance_id()).collect::<Vec<_>>(),
+        [hex(), token_bytes()]
+    );
+    assert_ne!(peers[0], peers[1]);
+    for peer in &peers {
+        assert_eq!(peer.shown_instance_id(), TOKEN_MASK);
+    }
+    assert_eq!(*policy.0.lock().expect("taken"), [hex(), token_bytes()]);
+    let infos = table.connections();
+    assert_eq!(infos.len(), 2, "{infos:?}");
+    for info in &infos {
+        assert_eq!(info.peer.instance_id.as_deref(), Some(TOKEN_MASK));
+    }
+    drop((links, dialed));
+}
+
+/// Refuses an attach whose `ext` names more than one target, as tasty does
+/// (docs/design/handshake.md: `target` and `target_workspace` exclude each other).
+struct OneTarget;
+
+impl DomainPolicy for OneTarget {
+    fn accept_attach(&self, request: &AttachRequest<'_>) -> Result<DomainAccept, DomainReject> {
+        let ext: Value = serde_json::from_str(request.ext().unwrap_or("{}"))
+            .map_err(|_| DomainReject::new("malformed_ext"))?;
+        let targets = ["target", "target_workspace", "bulk_workspace"]
+            .iter()
+            .filter(|key| ext.get(**key).is_some())
+            .count();
+        if targets > 1 {
+            return Err(DomainReject::new("conflicting_targets"));
+        }
+        Ok(DomainAccept::default())
+    }
+
+    fn accept_bulk(&self, _request: &BulkRequest<'_>) -> Result<DomainAccept, DomainReject> {
+        Ok(DomainAccept::default())
+    }
+}
+
+/// An `ext` that names two targets, where the token's bytes span one target and its
+/// neighbours: masked, it would name one target only. The domain check sees the `ext` as sent
+/// and refuses it.
+#[test]
+fn the_domain_check_judges_the_ext_as_sent() {
+    let bytes = format!(r#"x","target":1,"b":"{}"#, "y".repeat(13));
+    assert_eq!(bytes.len(), 32);
+    let secret = ConnectionToken::from_str(&crate::hex::encode(bytes.as_bytes())).expect("token");
+    let ext = format!(r#"{{"a":"{bytes}","target_workspace":2}}"#);
+    let sent: Value = serde_json::from_str(&ext).expect("the ext is JSON");
+    assert!(sent.get("target").is_some() && sent.get("target_workspace").is_some());
+    let masked: Value =
+        serde_json::from_str(&super::Secrets::of_token(Some(&secret)).text(&ext)).expect("JSON");
+    assert!(masked.get("target").is_none() && masked.get("target_workspace").is_some());
+    let (transport, listener) = memory_transport();
+    let transport = transport.with_auth(DialAuth::Token(secret.clone()));
+    let config = AcceptConfig::new(key(2), "acceptor-1", Some(secret), Arc::new(OneTarget))
+        .with_timeouts(timeouts());
+    let acceptor = std::thread::spawn(move || {
+        let mut channel = listener.accept().expect("accept");
+        let line = read_first_line(
+            &mut channel,
+            MAX_HANDSHAKE_LINE,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .expect("first line");
+        accept_handshake(channel, &line, Vec::new(), &config, &AttemptCancel::new()).map(drop)
+    });
+    let cancel = AttemptCancel::new();
+    let conn = transport.connect(&(), &cancel).expect("connect");
+    let error = dial_handshake(conn, &dialer(), Holder::Dialer, Some(&ext), &cancel)
+        .expect_err("two targets");
+    match &error {
+        HandshakeError::Rejected {
+            reason: RejectReason::Domain,
+            ext,
+            ..
+        } => assert_eq!(
+            ext.as_deref().and_then(crate::domain_code).as_deref(),
+            Some("conflicting_targets")
+        ),
+        other => panic!("expected the domain refusal: {other:?}"),
+    }
+    assert!(acceptor.join().expect("acceptor").is_err());
 }

@@ -26,11 +26,12 @@ pub trait DomainPolicy: Send + Sync {
     }
 }
 
-/// An authenticated attach request.
-#[derive(Debug)]
+/// An authenticated attach request. Its `Debug` shows the peer and the `ext` in their shown
+/// forms (docs/design/transport.md "상대 글의 비밀 가림").
 pub struct AttachRequest<'a> {
     pub(crate) peer: &'a PeerInfo,
     pub(crate) ext: Option<&'a str>,
+    pub(crate) shown_ext: Option<&'a str>,
 }
 
 impl AttachRequest<'_> {
@@ -39,18 +40,34 @@ impl AttachRequest<'_> {
         self.peer
     }
 
-    /// The consumer's JSON text the dialer sent, if any.
+    /// The consumer's JSON text the dialer sent, if any, as sent.
     pub fn ext(&self) -> Option<&str> {
         self.ext
     }
+
+    /// [`AttachRequest::ext`] with the token this end expects masked, for logs and texts that
+    /// leave this end.
+    pub fn shown_ext(&self) -> Option<&str> {
+        self.shown_ext
+    }
 }
 
-/// A bulk request whose credential names a live parent link.
-#[derive(Debug)]
+impl fmt::Debug for AttachRequest<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AttachRequest")
+            .field("peer", self.peer)
+            .field("ext", &self.shown_ext)
+            .finish()
+    }
+}
+
+/// A bulk request whose credential names a live parent link. Its `Debug` shows the parent and
+/// the `ext` in their shown forms (docs/design/transport.md "상대 글의 비밀 가림").
 pub struct BulkRequest<'a> {
     pub(crate) parent: &'a PeerInfo,
     pub(crate) grant: &'a [u8],
     pub(crate) ext: Option<&'a str>,
+    pub(crate) shown_ext: Option<&'a str>,
 }
 
 impl BulkRequest<'_> {
@@ -64,9 +81,25 @@ impl BulkRequest<'_> {
         self.grant
     }
 
-    /// The consumer's JSON text the dialer sent, if any.
+    /// The consumer's JSON text the dialer sent, if any, as sent.
     pub fn ext(&self) -> Option<&str> {
         self.ext
+    }
+
+    /// [`BulkRequest::ext`] with the token this end expects and the bulk credential the dialer
+    /// showed masked, for logs and texts that leave this end.
+    pub fn shown_ext(&self) -> Option<&str> {
+        self.shown_ext
+    }
+}
+
+impl fmt::Debug for BulkRequest<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BulkRequest")
+            .field("parent", self.parent)
+            .field("grant", &self.grant)
+            .field("ext", &self.shown_ext)
+            .finish()
     }
 }
 
