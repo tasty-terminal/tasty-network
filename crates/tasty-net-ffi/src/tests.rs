@@ -808,6 +808,30 @@ fn every_p2p_error() -> Vec<P2pError> {
     all
 }
 
+/// A connection cause of an unavailable P2P endpoint carries the core's kind, as the same
+/// error's handshake failure does; its code and retry rule stay the core's.
+#[test]
+fn an_unavailable_p2p_cause_carries_its_kind() {
+    use crate::records::{CauseKind, ConnectionCause};
+    for error in every_p2p_error() {
+        let cause = tasty_net_transport::Cause::P2pUnavailable {
+            kind: tasty_net_transport::P2pFailureKind::from(&error),
+            text: error.to_string(),
+        };
+        let record = ConnectionCause::from(&cause);
+        assert_eq!(
+            record.kind,
+            CauseKind::P2pUnavailable {
+                kind: crate::error::P2pFailureKind::from(&error)
+            },
+            "{error:?}"
+        );
+        assert_eq!(record.code, "p2p_unavailable");
+        assert_eq!(record.text, format!("p2p_unavailable: {error}"));
+        assert!(!record.retryable);
+    }
+}
+
 /// A P2P failure of the dial path shows the core sentence of `ConnectError::P2p`, whatever
 /// the P2P error, also inside `HandshakeError::Connect`; the kind and the core text stay in
 /// the fields.

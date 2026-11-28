@@ -15,8 +15,8 @@ use tasty_net_frame::ReadFailure;
 use tasty_net_identity::IdentityError;
 use tasty_net_p2p::{P2pCloseReason, P2pConnectError, P2pError, StopCause};
 use tasty_net_transport::{
-    ConnectError, HandshakeError, InvalidInstanceId, ReadError, RejectReason, RequestError,
-    TooOldEvidence,
+    ConnectError, HandshakeError, InvalidInstanceId, P2pFailureKind as CoreP2pFailureKind,
+    ReadError, RejectReason, RequestError, TooOldEvidence,
 };
 
 /// Why the receiving end refused a handshake (`RejectReason`).
@@ -244,17 +244,24 @@ pub enum P2pFailureKind {
 
 impl From<&P2pError> for P2pFailureKind {
     fn from(error: &P2pError) -> Self {
-        match error {
-            P2pError::Disabled => Self::Disabled,
-            P2pError::Connect(_) => Self::Connect,
-            P2pError::Settings(_) => Self::Settings,
-            P2pError::NoServer => Self::NoServer,
-            P2pError::EndpointInUse => Self::EndpointInUse,
-            P2pError::InAsyncContext => Self::InAsyncContext,
-            P2pError::Closed => Self::Closed,
-            P2pError::TimedOut => Self::TimedOut,
-            P2pError::Io(_) => Self::Io,
-            P2pError::Tls(_) => Self::Tls,
+        CoreP2pFailureKind::from(error).into()
+    }
+}
+
+/// The core kind a connection cause carries (`Cause::P2pUnavailable`).
+impl From<CoreP2pFailureKind> for P2pFailureKind {
+    fn from(kind: CoreP2pFailureKind) -> Self {
+        match kind {
+            CoreP2pFailureKind::Disabled => Self::Disabled,
+            CoreP2pFailureKind::Connect => Self::Connect,
+            CoreP2pFailureKind::Settings => Self::Settings,
+            CoreP2pFailureKind::NoServer => Self::NoServer,
+            CoreP2pFailureKind::EndpointInUse => Self::EndpointInUse,
+            CoreP2pFailureKind::InAsyncContext => Self::InAsyncContext,
+            CoreP2pFailureKind::Closed => Self::Closed,
+            CoreP2pFailureKind::TimedOut => Self::TimedOut,
+            CoreP2pFailureKind::Io => Self::Io,
+            CoreP2pFailureKind::Tls => Self::Tls,
         }
     }
 }

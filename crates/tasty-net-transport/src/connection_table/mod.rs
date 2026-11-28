@@ -16,8 +16,8 @@ use std::time::{Instant, SystemTime};
 pub use info::SshEntryInfo;
 pub use info::{
     Cause, ConnectionEvent, ConnectionId, ConnectionInfo, ConnectionPeer, ConnectionState,
-    Direction, EdgeTransport, HistoryEntry, LinkInfo, PathKind, Phase, RedialProgress, Segment,
-    Via,
+    Direction, EdgeTransport, HistoryEntry, LinkInfo, P2pFailureKind, PathKind, Phase,
+    RedialProgress, Segment, Via,
 };
 
 use crate::end::{ChildEnd, EndReason, LinkCloser};

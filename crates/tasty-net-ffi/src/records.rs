@@ -14,7 +14,7 @@ use tasty_net_transport::{
 
 use tasty_net_p2p::{AttemptInfo, NatInfo};
 
-use crate::error::{P2pClose, P2pConnectFailure, Rejection};
+use crate::error::{P2pClose, P2pConnectFailure, P2pFailureKind, Rejection};
 
 /// The wire name of a value the rendezvous protocol names in snake case (`NatMapping`,
 /// `PunchMode`): this crate reads it without depending on the rendezvous crate.
@@ -366,7 +366,10 @@ pub enum CauseKind {
         reason: P2pClose,
     },
     /// The P2P endpoint cannot make connections.
-    P2pUnavailable,
+    P2pUnavailable {
+        /// Which endpoint error it was.
+        kind: P2pFailureKind,
+    },
     /// A cause this version does not know.
     Other,
 }
@@ -416,7 +419,9 @@ impl From<&Cause> for ConnectionCause {
             Cause::P2pClosed(reason) => CauseKind::P2pClosed {
                 reason: (*reason).into(),
             },
-            Cause::P2pUnavailable(_) => CauseKind::P2pUnavailable,
+            Cause::P2pUnavailable { kind, .. } => CauseKind::P2pUnavailable {
+                kind: (*kind).into(),
+            },
             _ => CauseKind::Other,
         };
         Self {

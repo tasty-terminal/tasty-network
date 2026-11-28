@@ -5,7 +5,9 @@ use std::fmt;
 use std::time::{Duration, SystemTime};
 
 use tasty_net_identity::DeviceId;
-use tasty_net_p2p::{AttemptInfo, AttemptPhase, NatInfo, P2pCloseReason, P2pConnectError};
+use tasty_net_p2p::{
+    AttemptInfo, AttemptPhase, NatInfo, P2pCloseReason, P2pConnectError, P2pError,
+};
 use tasty_net_p2p::{RemoteKind, RendezvousServer};
 #[cfg(feature = "ssh")]
 use tasty_net_ssh::{ConfigNote, PortDiscoveryFailureKind, ResolvedTarget, SelectedBackend};
@@ -215,8 +217,56 @@ pub enum Cause {
     /// The P2P connection was closed by the peer, or by `tasty-net-p2p`, with this code.
     P2pClosed(P2pCloseReason),
     /// The P2P endpoint cannot make connections: it is off, closed, set up wrong or used by
-    /// another endpoint (the error's text). Connecting again does not change it.
-    P2pUnavailable(String),
+    /// another endpoint. Connecting again does not change it.
+    P2pUnavailable {
+        /// Which endpoint error it was.
+        kind: P2pFailureKind,
+        /// The error's text.
+        text: String,
+    },
+}
+
+/// What kind of P2P endpoint error (`tasty-net-p2p`'s `P2pError`) a cause came from, one
+/// value for each of its variants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum P2pFailureKind {
+    /// P2P is off on this device.
+    Disabled,
+    /// A connection attempt failed.
+    Connect,
+    /// The P2P settings are not valid.
+    Settings,
+    /// P2P is on but no rendezvous server is given.
+    NoServer,
+    /// Another P2P endpoint that is on uses this device key.
+    EndpointInUse,
+    /// The blocking API was called inside an async task.
+    InAsyncContext,
+    /// The endpoint is closed.
+    Closed,
+    /// No connection came within the given time.
+    TimedOut,
+    /// The socket, the runtime or the lock file failed.
+    Io,
+    /// The TLS configuration could not be made from the device key.
+    Tls,
+}
+
+impl From<&P2pError> for P2pFailureKind {
+    fn from(error: &P2pError) -> Self {
+        match error {
+            P2pError::Disabled => Self::Disabled,
+            P2pError::Connect(_) => Self::Connect,
+            P2pError::Settings(_) => Self::Settings,
+            P2pError::NoServer => Self::NoServer,
+            P2pError::EndpointInUse => Self::EndpointInUse,
+            P2pError::InAsyncContext => Self::InAsyncContext,
+            P2pError::Closed => Self::Closed,
+            P2pError::TimedOut => Self::TimedOut,
+            P2pError::Io(_) => Self::Io,
+            P2pError::Tls(_) => Self::Tls,
+        }
+    }
 }
 
 impl Cause {
@@ -248,7 +298,7 @@ impl Cause {
             Self::P2pConnect(_) => "p2p_connect_failed",
             Self::P2p(cause) => cause.name,
             Self::P2pClosed(_) => "p2p_closed",
-            Self::P2pUnavailable(_) => "p2p_unavailable",
+            Self::P2pUnavailable { .. } => "p2p_unavailable",
         }
     }
 
@@ -270,7 +320,7 @@ impl Cause {
             Self::PeerTooOld
             | Self::Refused(_)
             | Self::HandshakeFailed(_)
-            | Self::P2pUnavailable(_)
+            | Self::P2pUnavailable { .. }
             | Self::SshConfigRefused
             | Self::TargetMismatch
             | Self::Cancelled
@@ -322,7 +372,10 @@ impl Cause {
                 Some(attempt) => Self::P2pConnect(*attempt),
                 // A timeout or an I/O failure: connecting again can give another result.
                 None if error.is_retryable() => Self::ConnectFailed(e.to_string()),
-                None => Self::P2pUnavailable(e.to_string()),
+                None => Self::P2pUnavailable {
+                    kind: P2pFailureKind::from(e),
+                    text: e.to_string(),
+                },
             },
         }
     }
@@ -357,7 +410,7 @@ impl fmt::Display for Cause {
             Self::TunnelFailed(text)
             | Self::ConnectFailed(text)
             | Self::HandshakeFailed(text)
-            | Self::P2pUnavailable(text) => write!(f, "{}: {text}", self.as_str()),
+            | Self::P2pUnavailable { text, .. } => write!(f, "{}: {text}", self.as_str()),
             Self::Rejected(reason) | Self::Refused(reason) => {
                 write!(f, "{}: {reason}", self.as_str())
             }
@@ -616,4 +669,53 @@ pub enum ConnectionEvent {
         /// How many.
         dropped: u64,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A P2P endpoint error that is not an attempt's, not a timeout and not an I/O failure
+    /// keeps its kind in the cause; the code, the text and the retry rule stay those of
+    /// `p2p_unavailable`.
+    #[test]
+    fn an_unavailable_p2p_endpoint_keeps_its_kind() {
+        let errors = [
+            (P2pError::Disabled, P2pFailureKind::Disabled),
+            (
+                P2pError::Settings(tasty_net_p2p::settings::SettingsError::UnknownKey(
+                    "nope".into(),
+                )),
+                P2pFailureKind::Settings,
+            ),
+            (P2pError::NoServer, P2pFailureKind::NoServer),
+            (P2pError::EndpointInUse, P2pFailureKind::EndpointInUse),
+            (P2pError::InAsyncContext, P2pFailureKind::InAsyncContext),
+            (P2pError::Closed, P2pFailureKind::Closed),
+        ];
+        for (error, kind) in errors {
+            let text = error.to_string();
+            let cause = Cause::of_connect(&ConnectError::P2p(error));
+            assert_eq!(
+                cause,
+                Cause::P2pUnavailable {
+                    kind,
+                    text: text.clone()
+                }
+            );
+            assert_eq!(cause.as_str(), "p2p_unavailable");
+            assert_eq!(cause.to_string(), format!("p2p_unavailable: {text}"));
+            assert!(!cause.is_retryable(), "{kind:?}");
+        }
+        // A timeout and an I/O failure can give another result: they stay `connect_failed`.
+        let retried = [
+            (P2pError::TimedOut, P2pFailureKind::TimedOut),
+            (P2pError::Io(std::io::Error::other("x")), P2pFailureKind::Io),
+        ];
+        for (error, kind) in retried {
+            assert_eq!(P2pFailureKind::from(&error), kind);
+            let cause = Cause::of_connect(&ConnectError::P2p(error));
+            assert!(matches!(cause, Cause::ConnectFailed(_)), "{cause:?}");
+        }
+    }
 }
