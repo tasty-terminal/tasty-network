@@ -32,7 +32,6 @@ mod channel;
 mod error;
 mod net;
 mod records;
-mod secrets;
 mod settings;
 mod store;
 

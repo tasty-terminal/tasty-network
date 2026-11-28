@@ -28,7 +28,6 @@ use crate::channel::{AttachLink, FrameTag, RequestChannel};
 use crate::error::{HandshakeFailure, P2pConnectFailure, RequestFailure, TooOld};
 use crate::net::{AttachOptions, Dialer, EventStream, RequestOptions, TastyNet, TastyNetConfig};
 use crate::records::{ConnectionRecord, LinkHolder, NetEvent};
-use crate::secrets::Secrets;
 use crate::store::{PeerKeyStore, PeerStoreError, PinResult, reregister_with};
 
 pub(crate) fn key(n: u8) -> DeviceKey {
@@ -206,10 +205,29 @@ fn peer_as(
     instance_id: &str,
     handler: Arc<dyn RequestHandler>,
 ) -> Peer {
+    peer_offering(
+        table,
+        token,
+        policy,
+        instance_id,
+        vec!["net.request".into()],
+        handler,
+    )
+}
+
+/// A peer that answers with `instance_id` as its instance ID and offers `caps`.
+fn peer_offering(
+    table: ConnectionTable,
+    token: ConnectionToken,
+    policy: Arc<dyn DomainPolicy>,
+    instance_id: &str,
+    caps: Vec<String>,
+    handler: Arc<dyn RequestHandler>,
+) -> Peer {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");
     let config = AcceptConfig::new(key(2), instance_id, Some(token), policy)
-        .with_caps(vec!["net.request".into()])
+        .with_caps(caps)
         .expect("caps")
         .with_connections(table.clone());
     let (tx, results) = mpsc::channel();
@@ -295,7 +313,6 @@ fn dialer(store: Option<Arc<dyn PeerKeyStore>>) -> Dialer {
     Dialer {
         config: DialConfig::new(key(1), "dialer-1"),
         store,
-        secrets: Secrets::default(),
     }
 }
 
@@ -1053,7 +1070,7 @@ fn an_unexpected_callback_error_becomes_a_store_failure() {
 }
 
 fn stream(table: &ConnectionTable, poll: Duration) -> EventStream {
-    EventStream::new(table.clone(), poll, Secrets::default())
+    EventStream::new(table.clone(), poll)
 }
 
 /// The accepting end's table reports through the stream; an empty stream waits out the
@@ -1394,15 +1411,18 @@ fn refuse_with_the_token(stream: TcpStream) {
     let _rest = io::Read::read_to_end(&mut reader, &mut Vec::new());
 }
 
+/// What the core puts in place of the dialer's token in a peer's text
+/// (docs/design/transport.md "상대 글의 비밀 가림").
+const MASK: &str = "[token]";
+
 /// A peer that sends the dialer's token back, in a refusal or in the `ext` of a success, does
-/// not get it into an error, its `Display`, a link's `ext`, a cause or an event.
+/// not get it into an error, its `Display` or a link's `ext`. The core masks it before the
+/// error and the connection table have it; its causes and events are the core's tests.
 #[test]
 fn a_token_the_peer_sends_back_is_masked() {
-    let secrets = Secrets::default();
     let dialer = Dialer {
         config: DialConfig::new(key(1), "dialer-1"),
         store: None,
-        secrets: secrets.clone(),
     };
     let refusing_peer = refuses_with_the_token();
     let refusing = Loopback {
@@ -1441,28 +1461,12 @@ fn a_token_the_peer_sends_back_is_masked() {
     assert_eq!(link.ext().as_deref(), Some(r#"{"seen":"[token]"}"#));
     let bulk = link.open_bulk(None).expect_err("bulk refused");
 
-    let cause = crate::records::ConnectionCause::from(&tasty_net_transport::Cause::Rejected(
-        RejectReason::Unknown(format!("bad_{}", token().expose_hex())),
-    ))
-    .scrubbed(&secrets);
-    let transition = crate::records::Transition::from(&tasty_net_transport::HistoryEntry {
-        at: std::time::SystemTime::now(),
-        state: tasty_net_transport::ConnectionState::Disconnected,
-        phase: None,
-        cause: Some(tasty_net_transport::Cause::Rejected(RejectReason::Unknown(
-            token().expose_hex().to_string(),
-        ))),
-    })
-    .scrubbed(&secrets);
-
     let texts = [
         ("refusal debug", format!("{refused:?}")),
         ("refusal text", refused.to_string()),
         ("link", format!("{link:?}")),
         ("bulk refusal debug", format!("{bulk:?}")),
         ("bulk refusal text", bulk.to_string()),
-        ("cause", format!("{cause:?}")),
-        ("event", format!("{transition:?}")),
     ];
     for (what, text) in &texts {
         assert_no_token(what, text);
@@ -1471,8 +1475,9 @@ fn a_token_the_peer_sends_back_is_masked() {
 }
 
 /// A peer that proves its key in a successful handshake but gives the dialer's token as its
-/// instance ID, in hex or as the token's bytes, does not get it into a peer record, a
-/// connection record or a `Debug` text.
+/// instance ID, in hex or as the token's bytes, does not get it into a peer record or a
+/// `Debug` text. The connection list copies the instance ID the core masked; that is the
+/// core's test.
 #[test]
 fn a_token_the_peer_gives_as_its_instance_id_is_masked() {
     for instance_id in [token().expose_hex().to_string(), token_bytes()] {
@@ -1481,11 +1486,9 @@ fn a_token_the_peer_gives_as_its_instance_id_is_masked() {
 }
 
 fn peer_instance_id_is_masked(instance_id: &str) {
-    let secrets = Secrets::default();
     let dialer = Dialer {
         config: DialConfig::new(key(1), "dialer-1"),
         store: None,
-        secrets: secrets.clone(),
     };
     let peer = peer_as(
         ConnectionTable::new(ConnectionTableConfig::new()),
@@ -1496,29 +1499,13 @@ fn peer_instance_id_is_masked(instance_id: &str) {
     );
     let link = attach(&dialer, &peer, token(), "desk").expect("attach");
     assert_eq!(peer.result(), Ok(()));
-    assert_eq!(link.peer().instance_id, Secrets::MASK);
+    assert_eq!(link.peer().instance_id, MASK);
     let bulk = link.open_bulk(None).expect("bulk");
     assert_eq!(peer.result(), Ok(()));
-    assert_eq!(bulk.peer().instance_id, Secrets::MASK);
+    assert_eq!(bulk.peer().instance_id, MASK);
     let request = request(&dialer, &peer);
     assert_eq!(peer.result(), Ok(()));
-    assert_eq!(request.peer().instance_id, Secrets::MASK);
-
-    // The connection list copies the instance ID the handshake gave; the record of a
-    // `TastyNet` goes through the same scrub.
-    let info = peer
-        .table
-        .connections()
-        .into_iter()
-        .next()
-        .expect("an entry");
-    let mut record = ConnectionRecord::from(&info);
-    record.peer.instance_id = Some(format!(
-        "{instance_id} {}",
-        token().expose_hex().to_uppercase()
-    ));
-    let record = record.scrubbed(&secrets);
-    assert_eq!(record.peer.instance_id.as_deref(), Some("[token] [token]"));
+    assert_eq!(request.peer().instance_id, MASK);
 
     let texts = [
         ("link", format!("{link:?}")),
@@ -1526,12 +1513,87 @@ fn peer_instance_id_is_masked(instance_id: &str) {
         ("bulk", format!("{bulk:?}")),
         ("bulk channel", format!("{:?}", bulk.channel())),
         ("request", format!("{request:?}")),
-        ("record", format!("{record:?}")),
     ];
     for (what, text) in &texts {
         assert_no_token(what, text);
         assert_no_token(what, &text.to_lowercase());
     }
+}
+
+/// A peer that names the dialer's token (loopback TCP path) or the bulk credential of its
+/// attach ACK (P2P path) as a capability does not get it into the peer record or the link's
+/// `Debug`; `has_cap` still sees the names as sent.
+#[test]
+fn a_secret_the_peer_names_as_a_capability_is_not_in_the_link_debug() {
+    let token_hex = token().expose_hex().to_string();
+    let peer = peer_offering(
+        ConnectionTable::new(ConnectionTableConfig::new()),
+        token(),
+        Arc::new(Open),
+        "acceptor-1",
+        vec![token_hex.clone(), "net.request".into()],
+        Arc::new(Echo),
+    );
+    let link = attach(&dialer(None), &peer, token(), "desk").expect("attach");
+    assert_eq!(peer.result(), Ok(()));
+    assert!(link.has_cap(token_hex));
+    assert_eq!(link.peer().caps, [MASK, "net.request"]);
+    let text = format!("{link:?}");
+    assert_no_token("link", &text);
+    assert_no_token("link", &text.to_lowercase());
+    drop(link);
+
+    let credential_hex = "ab".repeat(32);
+    let link = p2p_link_offering(&credential_hex);
+    assert!(link.has_cap(credential_hex.clone()));
+    assert_eq!(link.peer().caps, ["[bulk_credential]"]);
+    let text = format!("{link:?}").to_lowercase();
+    assert!(
+        !text.contains(&credential_hex),
+        "link shows the bulk credential: {text}"
+    );
+}
+
+/// An attach link from a P2P peer over a memory channel that gives `credential_hex` as its
+/// bulk credential and as its one capability name. The peer thread ends with the link.
+fn p2p_link_offering(credential_hex: &str) -> AttachLink {
+    let acceptor = key(2);
+    let (transport, listener) = tasty_net_transport::memory_transport();
+    let transport = transport.with_auth(DialAuth::P2p {
+        remote_id: acceptor.id(),
+    });
+    let credential_hex = credential_hex.to_string();
+    std::thread::spawn(move || {
+        let mut channel = tasty_net_transport::Listener::accept(&listener).expect("accept");
+        read_first_line(&mut channel, MAX_HANDSHAKE_LINE, Instant::now() + PATIENCE)
+            .expect("first line");
+        let hello = json!({ "hello": {
+            "device_id": acceptor.id().to_string(),
+            "instance_id": "acceptor-1",
+            "caps": [credential_hex],
+        }});
+        let ack = json!({ "ok": true, "proto": 2, "bulk_credential": credential_hex });
+        for message in [hello, ack] {
+            tasty_net_frame::write_frame(
+                &mut channel,
+                tasty_net_frame::StreamTag::Control,
+                message.to_string().as_bytes(),
+            )
+            .expect("write");
+        }
+        // Drains until the dialer's link closes the channel.
+        let _rest = io::Read::read_to_end(&mut channel, &mut Vec::new());
+    });
+    let cancel = AttemptCancel::new();
+    let core = tasty_net_transport::dial_handshake(
+        transport.connect(&(), &cancel).expect("connect"),
+        &dialer(None).config,
+        tasty_net_transport::Holder::Dialer,
+        None,
+        &cancel,
+    )
+    .expect("attach");
+    AttachLink::new(core).expect("link")
 }
 
 static DIRS: AtomicU64 = AtomicU64::new(0);

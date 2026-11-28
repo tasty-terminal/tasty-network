@@ -18,8 +18,6 @@ use tasty_net_transport::{
     ConnectError, HandshakeError, ReadError, RejectReason, RequestError, TooOldEvidence,
 };
 
-use crate::secrets::Secrets;
-
 /// Why the receiving end refused a handshake (`RejectReason`).
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum Rejection {
@@ -75,16 +73,6 @@ impl From<&RejectReason> for Rejection {
 }
 
 impl Rejection {
-    /// The reason with its peer-made code scrubbed of this end's tokens.
-    pub(crate) fn scrubbed(self, secrets: &Secrets) -> Self {
-        match self {
-            Self::Unknown { code } => Self::Unknown {
-                code: secrets.scrub(&code),
-            },
-            other => other,
-        }
-    }
-
     /// The core value, for the core's rules (`is_retryable`) and texts.
     fn core(&self) -> RejectReason {
         match self {
@@ -598,33 +586,6 @@ pub(crate) fn store_text(error: &tasty_net_identity::StoreError) -> String {
     }
 }
 
-impl HandshakeFailure {
-    /// The failure with every text a peer can fill scrubbed of this end's tokens.
-    pub(crate) fn scrubbed(self, secrets: &Secrets) -> Self {
-        match self {
-            Self::Rejected {
-                reason,
-                peer_text,
-                ext,
-            } => Self::Rejected {
-                reason: reason.scrubbed(secrets),
-                peer_text: secrets.scrub(&peer_text),
-                ext: secrets.scrub_opt(ext),
-            },
-            Self::Refused { reason } => Self::Refused {
-                reason: reason.scrubbed(secrets),
-            },
-            Self::Protocol { detail } => Self::Protocol {
-                detail: secrets.scrub(&detail),
-            },
-            Self::Other { detail } => Self::Other {
-                detail: secrets.scrub(&detail),
-            },
-            other => other,
-        }
-    }
-}
-
 #[uniffi::export]
 impl HandshakeFailure {
     /// Whether connecting again can give another result, as the core's `is_retryable` says
@@ -842,24 +803,6 @@ impl From<&RequestError> for RequestFailure {
             other => Self::Other {
                 detail: other.to_string(),
             },
-        }
-    }
-}
-
-impl RequestFailure {
-    /// The failure with the peer's `error` value and texts scrubbed of this end's tokens.
-    pub(crate) fn scrubbed(self, secrets: &Secrets) -> Self {
-        match self {
-            Self::Remote { error_json } => Self::Remote {
-                error_json: secrets.scrub(&error_json),
-            },
-            Self::Protocol { detail } => Self::Protocol {
-                detail: secrets.scrub(&detail),
-            },
-            Self::Other { detail } => Self::Other {
-                detail: secrets.scrub(&detail),
-            },
-            other => other,
         }
     }
 }

@@ -17,7 +17,6 @@ use tasty_net_transport::{
 use crate::channel::{AttachLink, CancelHandle, RequestChannel};
 use crate::error::{HandshakeFailure, SetupFailure};
 use crate::records::{ConnectionRecord, LinkHolder, NetEvent, SettingEntry};
-use crate::secrets::Secrets;
 use crate::settings::{FfiSettings, show};
 use crate::store::{AppStore, PeerKeyStore, PeerStoreError, reregister_with};
 
@@ -89,16 +88,14 @@ pub struct EventStream {
     table: ConnectionTable,
     queue: Mutex<VecDeque<ConnectionEvent>>,
     poll: Duration,
-    secrets: Secrets,
 }
 
 impl EventStream {
-    pub(crate) fn new(table: ConnectionTable, poll: Duration, secrets: Secrets) -> Self {
+    pub(crate) fn new(table: ConnectionTable, poll: Duration) -> Self {
         Self {
             table,
             queue: Mutex::new(VecDeque::new()),
             poll,
-            secrets,
         }
     }
 }
@@ -125,7 +122,7 @@ impl EventStream {
                     queue.extend(self.table.events());
                 }
                 if let Some(event) = queue.pop_front() {
-                    return Some(NetEvent::from(&event).scrubbed(&self.secrets));
+                    return Some(NetEvent::from(&event));
                 }
             }
             let left = timeout.saturating_sub(clock.elapsed());
@@ -158,12 +155,10 @@ impl Clock for SystemClock {
     }
 }
 
-/// What dials: the device key, the handshake settings, the app's trust store and the tokens
-/// the dialer showed (scrubbed out of the peer's answers).
+/// What dials: the device key, the handshake settings and the app's trust store.
 pub(crate) struct Dialer {
     pub(crate) config: DialConfig,
     pub(crate) store: Option<Arc<dyn PeerKeyStore>>,
-    pub(crate) secrets: Secrets,
 }
 
 impl Dialer {
@@ -193,12 +188,11 @@ impl Dialer {
         }
         let conn = transport
             .connect_with(target, cancel, &connect)
-            .map_err(|e| HandshakeFailure::from(&e).scrubbed(&self.secrets))?;
-        self.secrets.remember(conn.endpoint.auth().as_ref());
+            .map_err(|e| HandshakeFailure::from(&e))?;
         let config = self.config_for(peer_name);
         let link = dial_handshake(conn, &config, holder, options.ext.as_deref(), cancel)
-            .map_err(|e| HandshakeFailure::from(e).scrubbed(&self.secrets))?;
-        AttachLink::new(link, self.secrets.clone())
+            .map_err(HandshakeFailure::from)?;
+        AttachLink::new(link)
     }
 
     /// Opens a channel to `target` and runs handshake v2 for a request channel.
@@ -216,12 +210,10 @@ impl Dialer {
         }
         let conn = transport
             .connect_with(target, cancel, &connect)
-            .map_err(|e| HandshakeFailure::from(&e).scrubbed(&self.secrets))?;
-        self.secrets.remember(conn.endpoint.auth().as_ref());
+            .map_err(|e| HandshakeFailure::from(&e))?;
         let config = self.config_for(peer_name);
-        let client = dial_request(conn, &config, cancel)
-            .map_err(|e| HandshakeFailure::from(e).scrubbed(&self.secrets))?;
-        Ok(RequestChannel::new(client, self.secrets.clone()))
+        let client = dial_request(conn, &config, cancel).map_err(HandshakeFailure::from)?;
+        Ok(RequestChannel::new(client))
     }
 }
 
@@ -314,18 +306,12 @@ impl TastyNet {
             ),
             None => None,
         };
-        let secrets = Secrets::default();
-        let events = Arc::new(EventStream::new(
-            table.clone(),
-            settings.poll_interval(),
-            secrets.clone(),
-        ));
+        let events = Arc::new(EventStream::new(table.clone(), settings.poll_interval()));
         Ok(Arc::new(Self {
             device_id: key.id(),
             dialer: Dialer {
                 config: dial,
                 store: peer_store,
-                secrets,
             },
             table,
             p2p,
@@ -344,7 +330,7 @@ impl TastyNet {
         self.table
             .connections()
             .iter()
-            .map(|info| ConnectionRecord::from(info).scrubbed(&self.dialer.secrets))
+            .map(ConnectionRecord::from)
             .collect()
     }
 
@@ -354,7 +340,7 @@ impl TastyNet {
             .connections()
             .iter()
             .find(|info| info.id.get() == id)
-            .map(|info| ConnectionRecord::from(info).scrubbed(&self.dialer.secrets))
+            .map(ConnectionRecord::from)
     }
 
     /// The event stream of the connection table. Every call returns the same stream; events

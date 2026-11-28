@@ -15,7 +15,6 @@ use tasty_net_transport::{
 use tasty_net_p2p::{AttemptInfo, NatInfo};
 
 use crate::error::{P2pClose, P2pConnectFailure, Rejection};
-use crate::secrets::Secrets;
 
 /// The wire name of a value the rendezvous protocol names in snake case (`NatMapping`,
 /// `PunchMode`): this crate reads it without depending on the rendezvous crate.
@@ -385,27 +384,6 @@ pub struct ConnectionCause {
     pub retryable: bool,
 }
 
-impl ConnectionCause {
-    /// The cause with its peer-made reason code and text scrubbed of this end's tokens.
-    pub(crate) fn scrubbed(self, secrets: &Secrets) -> Self {
-        let kind = match self.kind {
-            CauseKind::Rejected { reason } => CauseKind::Rejected {
-                reason: reason.scrubbed(secrets),
-            },
-            CauseKind::Refused { reason } => CauseKind::Refused {
-                reason: reason.scrubbed(secrets),
-            },
-            other => other,
-        };
-        Self {
-            kind,
-            code: secrets.scrub(&self.code),
-            text: secrets.scrub(&self.text),
-            retryable: self.retryable,
-        }
-    }
-}
-
 impl From<&Cause> for ConnectionCause {
     fn from(cause: &Cause) -> Self {
         let kind = match cause {
@@ -551,16 +529,6 @@ pub struct Transition {
     pub cause: Option<ConnectionCause>,
 }
 
-impl Transition {
-    /// The transition with its cause scrubbed of this end's tokens.
-    pub(crate) fn scrubbed(self, secrets: &Secrets) -> Self {
-        Self {
-            cause: self.cause.map(|c| c.scrubbed(secrets)),
-            ..self
-        }
-    }
-}
-
 impl From<&HistoryEntry> for Transition {
     fn from(entry: &HistoryEntry) -> Self {
         Self {
@@ -687,25 +655,6 @@ pub struct ConnectionRecord {
     pub attempt: Option<AttemptRecord>,
 }
 
-impl ConnectionRecord {
-    /// The record with the peer's instance ID and its causes scrubbed of this end's tokens.
-    pub(crate) fn scrubbed(self, secrets: &Secrets) -> Self {
-        Self {
-            peer: ConnectionPeerInfo {
-                instance_id: secrets.scrub_opt(self.peer.instance_id),
-                ..self.peer
-            },
-            last_cause: self.last_cause.map(|c| c.scrubbed(secrets)),
-            history: self
-                .history
-                .into_iter()
-                .map(|t| t.scrubbed(secrets))
-                .collect(),
-            ..self
-        }
-    }
-}
-
 impl From<&ConnectionInfo> for ConnectionRecord {
     fn from(info: &ConnectionInfo) -> Self {
         Self {
@@ -768,19 +717,6 @@ pub enum NetEvent {
     },
     /// An event this version does not know. Read the connection list again.
     Other,
-}
-
-impl NetEvent {
-    /// The event with its cause scrubbed of this end's tokens.
-    pub(crate) fn scrubbed(self, secrets: &Secrets) -> Self {
-        match self {
-            Self::Changed { id, transition } => Self::Changed {
-                id,
-                transition: transition.scrubbed(secrets),
-            },
-            other => other,
-        }
-    }
 }
 
 impl From<&ConnectionEvent> for NetEvent {

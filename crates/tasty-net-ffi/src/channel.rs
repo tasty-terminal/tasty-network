@@ -24,7 +24,6 @@ use tasty_net_transport::{
 
 use crate::error::{ChannelFailure, HandshakeFailure, ReadEnd, RequestFailure};
 use crate::records::{ChannelTransport, LinkHolder, LocalSide};
-use crate::secrets::Secrets;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -111,26 +110,15 @@ pub struct PeerRecord {
     pub local_holds: bool,
 }
 
-impl PeerRecord {
-    /// The record with the texts the peer chose (its instance ID and capability names)
-    /// scrubbed of this end's tokens. A peer that took the token from the dialer's first
-    /// message could put it there and still prove its key.
-    pub(crate) fn scrubbed(self, secrets: &Secrets) -> Self {
-        Self {
-            instance_id: secrets.scrub(&self.instance_id),
-            caps: self.caps.iter().map(|c| secrets.scrub(c)).collect(),
-            ..self
-        }
-    }
-}
-
 impl From<&PeerInfo> for PeerRecord {
+    /// The shown instance ID and capability names, with this end's secrets masked (a record
+    /// leaves the core, docs/design/transport.md "상대 글의 비밀 가림").
     fn from(peer: &PeerInfo) -> Self {
         Self {
             device_id: peer.device_id().to_string(),
-            instance_id: peer.instance_id().to_string(),
+            instance_id: peer.shown_instance_id().to_string(),
             holder: peer.holder().map(LinkHolder::from),
-            caps: peer.caps().to_vec(),
+            caps: peer.shown_caps().to_vec(),
             transport: peer.transport().into(),
             local_side: peer.local_side().into(),
             local_holds: peer.local_holds(),
@@ -168,8 +156,7 @@ impl CancelHandle {
 /// the core link, which closes every channel of it that did not end normally.
 pub(crate) struct LinkOwner(Mutex<Link>);
 
-/// Shows nothing of the core link: its `Debug` carries the peer as the handshake gave it,
-/// before the token scrub.
+/// Shows nothing of the core link; the FFI objects show the peer record themselves.
 impl std::fmt::Debug for LinkOwner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LinkOwner").finish_non_exhaustive()
@@ -273,28 +260,44 @@ impl FrameChannel {
 
 /// An attach link: handshake v2 succeeded and the ordered channel is open. Its channels keep
 /// the link alive on their own (see the module documentation).
-#[derive(Debug, uniffi::Object)]
+#[derive(uniffi::Object)]
 pub struct AttachLink {
     /// Held for opening bulk channels; the values below are copied out of it.
     link: Arc<LinkOwner>,
     closer: LinkCloser,
     ordered: Arc<FrameChannel>,
     peer: PeerRecord,
+    /// The capability names as the peer sent them, for [`AttachLink::has_cap`].
+    caps: Vec<String>,
     link_id: String,
     client_id: Option<u32>,
     ext: Option<String>,
-    secrets: Secrets,
+}
+
+/// Shows the peer record and the state, not the core link or the capability names as sent.
+impl std::fmt::Debug for AttachLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttachLink")
+            .field("peer", &self.peer)
+            .field("link_id", &self.link_id)
+            .field("client_id", &self.client_id)
+            .field("ext", &self.ext)
+            .field("closer", &self.closer)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AttachLink {
-    /// The FFI link over `link`; the peer's texts are scrubbed of the tokens in `secrets`.
-    pub(crate) fn new(mut link: Link, secrets: Secrets) -> Result<Self, HandshakeFailure> {
+    /// The FFI link over `link`. The peer record and the `ext` take the core's shown forms
+    /// (docs/design/transport.md "상대 글의 비밀 가림"); `has_cap` checks the names as sent.
+    pub(crate) fn new(mut link: Link) -> Result<Self, HandshakeFailure> {
         let (reader, writer) = link.take_ordered().ok_or(HandshakeFailure::AlreadyClosed)?;
         let closer = link.closer();
-        let peer = PeerRecord::from(link.peer()).scrubbed(&secrets);
+        let peer = PeerRecord::from(link.peer());
+        let caps = link.peer().caps().to_vec();
         let link_id = link.link_id().to_hex();
         let client_id = link.client_id();
-        let ext = secrets.scrub_opt(link.ext().map(str::to_string));
+        let ext = link.shown_ext().map(str::to_string);
         let owner = Arc::new(LinkOwner(Mutex::new(link)));
         let ordered = Arc::new(FrameChannel::new(
             reader,
@@ -304,13 +307,13 @@ impl AttachLink {
         ));
         Ok(Self {
             peer,
+            caps,
             link_id,
             client_id,
             ext,
             link: owner,
             closer,
             ordered,
-            secrets,
         })
     }
 }
@@ -329,7 +332,7 @@ impl AttachLink {
 
     /// Whether the peer offered capability `name`.
     pub fn has_cap(&self, name: String) -> bool {
-        self.peer.caps.contains(&name)
+        self.caps.contains(&name)
     }
 
     /// The link ID in hex, the same on both ends.
@@ -342,7 +345,8 @@ impl AttachLink {
         self.client_id
     }
 
-    /// The domain `ext` of the accepting end's answer.
+    /// The domain `ext` of the accepting end's answer, with this end's secrets masked (the
+    /// core's `shown_ext`).
     pub fn ext(&self) -> Option<String> {
         self.ext.clone()
     }
@@ -352,12 +356,8 @@ impl AttachLink {
     pub fn open_bulk(&self, ext: Option<String>) -> Result<Arc<BulkChannel>, HandshakeFailure> {
         let bulk = lock(&self.link.0)
             .open_bulk(ext.as_deref())
-            .map_err(|e| HandshakeFailure::from(e).scrubbed(&self.secrets))?;
-        Ok(Arc::new(BulkChannel::new(
-            bulk,
-            Arc::clone(&self.link),
-            &self.secrets,
-        )))
+            .map_err(HandshakeFailure::from)?;
+        Ok(Arc::new(BulkChannel::new(bulk, Arc::clone(&self.link))))
     }
 
     /// Closes the link both ways at once.
@@ -376,9 +376,9 @@ pub struct BulkChannel {
 }
 
 impl BulkChannel {
-    fn new(bulk: CoreBulk, parent: Arc<LinkOwner>, secrets: &Secrets) -> Self {
-        let peer = PeerRecord::from(bulk.peer()).scrubbed(secrets);
-        let ext = secrets.scrub_opt(bulk.ext().map(str::to_string));
+    fn new(bulk: CoreBulk, parent: Arc<LinkOwner>) -> Self {
+        let peer = PeerRecord::from(bulk.peer());
+        let ext = bulk.shown_ext().map(str::to_string);
         Self {
             channel: Arc::new(FrameChannel::new(
                 bulk.reader,
@@ -404,7 +404,8 @@ impl BulkChannel {
         self.peer.clone()
     }
 
-    /// The domain `ext` of the accepting end's answer.
+    /// The domain `ext` of the accepting end's answer, with this end's secrets masked (the
+    /// core's `shown_ext`).
     pub fn ext(&self) -> Option<String> {
         self.ext.clone()
     }
@@ -420,14 +421,14 @@ pub struct RequestChannel {
     client: Mutex<Option<Arc<RequestClient>>>,
     closer: LinkCloser,
     peer: PeerRecord,
-    secrets: Secrets,
+    /// The capability names as the peer sent them, for [`RequestChannel::has_cap`].
+    caps: Vec<String>,
     /// Set by [`RequestChannel::finish`] before it closes the channel, so that a call it
     /// woke in the middle of writing returns `Closed` and not `Io`.
     finished: AtomicBool,
 }
 
-/// Shows the scrubbed peer, not the core client: its `Debug` carries the peer as the
-/// handshake gave it.
+/// Shows the peer record and the state, not the core client.
 impl std::fmt::Debug for RequestChannel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RequestChannel")
@@ -439,16 +440,17 @@ impl std::fmt::Debug for RequestChannel {
 }
 
 impl RequestChannel {
-    /// The FFI channel over `client`; the peer's error values are scrubbed of the tokens in
-    /// `secrets`.
-    pub(crate) fn new(client: RequestClient, secrets: Secrets) -> Self {
-        let peer = PeerRecord::from(client.peer()).scrubbed(&secrets);
+    /// The FFI channel over `client`. The peer record takes the core's shown forms, and the
+    /// core masked this end's secrets in the error values; `has_cap` checks the names as sent.
+    pub(crate) fn new(client: RequestClient) -> Self {
+        let peer = PeerRecord::from(client.peer());
+        let caps = client.peer().caps().to_vec();
         let closer = client.closer();
         Self {
             client: Mutex::new(Some(Arc::new(client))),
             closer,
             peer,
-            secrets,
+            caps,
             finished: AtomicBool::new(false),
         }
     }
@@ -457,7 +459,7 @@ impl RequestChannel {
     /// end of the channel: the call returns `Closed`, as a call woken while waiting for its
     /// answer does.
     fn failure(&self, error: &RequestError) -> RequestFailure {
-        let failure = RequestFailure::from(error).scrubbed(&self.secrets);
+        let failure = RequestFailure::from(error);
         if self.finished.load(Ordering::SeqCst) && matches!(failure, RequestFailure::Io { .. }) {
             return RequestFailure::Closed {
                 end: ReadEnd::Other,
@@ -510,7 +512,7 @@ impl RequestChannel {
 
     /// Whether the peer offered capability `name`.
     pub fn has_cap(&self, name: String) -> bool {
-        self.peer.caps.contains(&name)
+        self.caps.contains(&name)
     }
 
     /// Ends the request channel. Calls that start after it fail with `AlreadyClosed`.
