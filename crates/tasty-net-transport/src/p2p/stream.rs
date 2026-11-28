@@ -384,7 +384,7 @@ pub(crate) fn start_open(
     conn: &P2pConnection,
     cancel: &AttemptCancel,
 ) -> Result<PendingOpen, ConnectError> {
-    if in_async_task(conn) {
+    if tasty_net_p2p::in_async_context() {
         // Refused as `tasty-net-p2p` refuses its own blocking calls (docs/design/transport.md
         // "동기·비동기 경계"), before the attempt's cancel holds anything of it.
         return Err(ConnectError::P2p(P2pError::InAsyncContext));
@@ -420,13 +420,6 @@ impl PendingOpen {
         }
         opened.map_err(ConnectError::Io)
     }
-}
-
-/// Whether the caller runs an async task, judged as `tasty-net-p2p` judges its blocking calls:
-/// a zero wait for the end of `conn` is one of them. A connection that already ended answers
-/// that wait without the judgement; a stream open on it fails at once anyway.
-pub(crate) fn in_async_task(conn: &P2pConnection) -> bool {
-    matches!(conn.wait_closed(Duration::ZERO), Err(error) if is_in_async_context(&error))
 }
 
 /// Whether `error` is the refusal of a blocking call of `tasty-net-p2p` in an async task.

@@ -1049,7 +1049,8 @@ fn a_failed_channel_on_a_live_shared_connection_is_the_connects_error() {
 }
 
 /// A listener asked for a channel in an async task hands out none and keeps the waiting one:
-/// the refusal of its connection check there is no end of the connection.
+/// the refusal there is no end of the connection. With no channel waiting it is refused the
+/// same, without a wait.
 #[test]
 fn a_waiting_channel_stays_when_an_async_task_asks_for_it() {
     let server = Rendezvous::start();
@@ -1069,6 +1070,25 @@ fn a_waiting_channel_stays_when_an_async_task_asks_for_it() {
         Err(error) => assert!(in_async_context(&error), "{error:?}"),
         Ok(inbound) => panic!("a channel was handed out in an async task: {inbound:?}"),
     }
+    // With none waiting it is refused the same, at once: it waits for no channel.
+    let other = P2pListener::new(
+        a.clone(),
+        AcceptConfig::new(key(88), "acceptor-88", None, Arc::new(Policy::default()))
+            .with_timeouts(timeouts()),
+    )
+    .expect("a listener with nothing waiting");
+    let asked = Instant::now();
+    let refused = runtime.block_on(async { other.accept_timeout(Some(PATIENCE)) });
+    match refused {
+        Err(error) => assert!(in_async_context(&error), "{error:?}"),
+        Ok(inbound) => panic!("a channel was handed out in an async task: {inbound:?}"),
+    }
+    assert!(
+        asked.elapsed() < PATIENCE / 2,
+        "refused after {:?}: it waited",
+        asked.elapsed()
+    );
+    drop(other);
     let inbound = listener
         .accept_timeout(Some(Duration::from_millis(500)))
         .expect("the channel that waited");
