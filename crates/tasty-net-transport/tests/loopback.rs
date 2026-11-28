@@ -549,10 +549,18 @@ fn a_cancel_ends_the_p2p_first_line_wait() {
 }
 
 /// Collects this crate's tracing events of the current thread as lines with the time since
-/// the recorder was made, for a failure message to show the steps of a slow path.
-struct Recorder {
-    started: Instant,
-    lines: Arc<std::sync::Mutex<Vec<String>>>,
+/// recording started, for a failure message to show the steps of a slow path.
+///
+/// It is the process's global subscriber, not one scoped to the recording thread: a call site
+/// first reached on another thread asks only that thread's subscriber whether it is wanted,
+/// and while a scoped recorder is the only subscriber that answer (none) is cached as "never"
+/// for every thread, so the recording thread would miss the step.
+struct Recorder;
+
+thread_local! {
+    /// The lines of the recording on this thread, with the time it started.
+    static RECORDING: std::cell::RefCell<Option<(Instant, Vec<String>)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 struct Fields<'a>(&'a mut String);
@@ -577,13 +585,14 @@ impl tracing::Subscriber for Recorder {
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
 
     fn event(&self, event: &tracing::Event<'_>) {
-        let mut line = format!(
-            "+{:?} {}:",
-            self.started.elapsed(),
-            event.metadata().target()
-        );
-        event.record(&mut Fields(&mut line));
-        self.lines.lock().expect("lines").push(line);
+        RECORDING.with_borrow_mut(|recording| {
+            let Some((started, lines)) = recording else {
+                return;
+            };
+            let mut line = format!("+{:?} {}:", started.elapsed(), event.metadata().target());
+            event.record(&mut Fields(&mut line));
+            lines.push(line);
+        });
     }
 
     fn enter(&self, _: &tracing::span::Id) {}
@@ -594,14 +603,29 @@ impl tracing::Subscriber for Recorder {
 /// Runs `f` with this thread's tracing events recorded, and returns its result with the
 /// recorded lines.
 fn traced<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
-    let lines: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
-    let recorder = Recorder {
-        started: Instant::now(),
-        lines: Arc::clone(&lines),
-    };
-    let result = tracing::subscriber::with_default(recorder, f);
-    let lines = std::mem::take(&mut *lines.lock().expect("lines"));
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        tracing::subscriber::set_global_default(Recorder).expect("no other global subscriber");
+    });
+    RECORDING.set(Some((Instant::now(), Vec::new())));
+    let result = f();
+    let lines = RECORDING.take().map(|(_, lines)| lines).unwrap_or_default();
     (result, lines)
+}
+
+/// A step whose call site another thread reaches first, while this thread records, is still
+/// recorded on this thread.
+#[test]
+fn a_step_first_reached_on_another_thread_is_recorded() {
+    fn step() {
+        tracing::debug!(target: "tasty_net_transport::recorder", "a step");
+    }
+    let ((), steps) = traced(|| {
+        std::thread::spawn(step).join().expect("other thread");
+        step();
+    });
+    assert_eq!(steps.len(), 1, "steps: {steps:?}");
+    assert!(steps[0].contains("a step"), "steps: {steps:?}");
 }
 
 /// The concurrent-handshake limit is checked before the first line: a stream over the limit
