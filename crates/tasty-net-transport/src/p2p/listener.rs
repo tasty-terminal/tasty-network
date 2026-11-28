@@ -4,13 +4,12 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use tasty_net_identity::DeviceId;
-use tasty_net_p2p::{P2pEndpoint, P2pError};
+use tasty_net_p2p::{P2pCancel, P2pEndpoint, P2pError};
 
 use crate::cancel::AttemptCancel;
 use crate::channel::RawChannel;
@@ -37,6 +36,10 @@ struct QueueState {
     waiting: VecDeque<(Arc<ConnState>, RawChannel)>,
     /// The endpoint stopped taking connections, or the listener is dropped.
     ended: bool,
+    /// The calls of the accept thread for the endpoint's next connection that began
+    /// ([`P2pListener::wait_accepting`]).
+    #[cfg(test)]
+    accepts: u64,
 }
 
 impl Queue {
@@ -81,7 +84,8 @@ impl Queue {
 pub struct P2pListener {
     queue: Arc<Queue>,
     config: AcceptConfig,
-    stop: Arc<AtomicBool>,
+    /// Ends the accept thread's wait for a connection.
+    stop: P2pCancel,
     accepting: Option<JoinHandle<()>>,
 }
 
@@ -139,10 +143,10 @@ impl P2pListener {
             items: Mutex::new(QueueState::default()),
             changed: Condvar::new(),
         });
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = P2pCancel::new();
         let accepting = {
             let queue = Arc::clone(&queue);
-            let stop = Arc::clone(&stop);
+            let stop = stop.clone();
             let config = config.clone();
             std::thread::Builder::new()
                 .name("p2p-listener".into())
@@ -225,8 +229,10 @@ impl P2pListener {
 }
 
 impl Drop for P2pListener {
+    /// Wakes the accept thread from its wait for a connection and joins it: the drop takes no
+    /// longer than the thread's step at hand, not a whole `path.poll_interval`.
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.stop.cancel();
         self.queue.end();
         if let Some(accepting) = self.accepting.take()
             && accepting.join().is_err()
@@ -236,19 +242,48 @@ impl Drop for P2pListener {
     }
 }
 
+/// Test hooks that let a test act only once the accept thread waits for a connection.
+#[cfg(test)]
+impl Queue {
+    /// The accept thread is about to wait for the endpoint's next connection.
+    fn accepting(&self) {
+        lock(&self.items).accepts += 1;
+        self.changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+impl P2pListener {
+    /// Waits up to `limit` until the accept thread began its call for a connection, after the
+    /// listener's signal was checked last; whether it did.
+    pub(crate) fn wait_accepting(&self, limit: Duration) -> bool {
+        let items = lock(&self.queue.items);
+        let (items, _) = self
+            .queue
+            .changed
+            .wait_timeout_while(items, limit, |items| items.accepts == 0)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        items.accepts > 0
+    }
+}
+
 /// Takes the endpoint's connections until the endpoint ends or the listener is dropped. Each
 /// connection gets the thread that takes its streams.
 fn accept_connections(
     endpoint: &P2pEndpoint,
     config: &AcceptConfig,
     queue: &Arc<Queue>,
-    stop: &AtomicBool,
+    stop: &P2pCancel,
 ) {
     let poll = poll_interval(endpoint);
     let drain_cap = config.timeouts().drain_cap;
-    while !stop.load(Ordering::SeqCst) {
-        match endpoint.accept_timeout(Some(poll)) {
-            Ok(conn) => {
+    loop {
+        #[cfg(test)]
+        queue.accepting();
+        match endpoint.accept_with_cancel(None, stop) {
+            // The listener is dropped.
+            Ok(None) => break,
+            Ok(Some(conn)) => {
                 let entry = config.connections().map(|table| {
                     let peer = ConnectionPeer {
                         device_id: Some(conn.remote_device_id()),
@@ -265,7 +300,6 @@ fn accept_connections(
                 );
                 watch(state, Some(Arc::downgrade(queue)), poll);
             }
-            Err(P2pError::TimedOut) => {}
             Err(error) => {
                 tracing::debug!(%error, "the P2P endpoint stopped taking connections");
                 break;

@@ -24,6 +24,8 @@ mod conn;
 mod listener;
 mod stream;
 mod table;
+#[cfg(test)]
+mod wait_tests;
 
 use std::collections::HashMap;
 use std::fmt;
