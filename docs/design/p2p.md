@@ -208,7 +208,7 @@ A                         서버                          B
 
 ## 상태 기계
 
-endpoint(서버 등록)와 연결 시도·연결이 각각 상태 기계다. 전이마다 이벤트 `{from, to, cause, at, nat}`를 하나 낸다. `nat`(`Option<NatInfo>`)은 연결 시도가 `Closed`로 가는 전이에만 실리는 그 시도의 끝 기록이다: 그 시도 펀칭의 NAT 조합(두 기기의 `NatMapping`과 `mode`)이고, `punch_go`를 받기 전에 끝났으면 없다. 다른 전이에는 늘 없다. 시도는 `Closed`에서 연결 목록을 떠나므로, 실패한 시도의 조합은 이 기록으로 시도 번호(`subject`)에 묶어 얻는다(`punch_probe`가 이렇게 한다). `cause`는 아래 표의 원인 값이고, 오류가 원인이면 그 오류 값(`P2pConnectError`, QUIC 종료 코드, io 분류)을 함께 싣는다. 호출자는 `status()`로 지금 상태를, `events()`로 전이 이력을 본다. 이벤트 큐 상한은 `events.queue_limit`(기본 256)이고, 넘치면 가장 오래된 것을 버리고 `Lagged{dropped}` 이벤트 하나를 남긴다. 블로킹 대기 `next_event`는 endpoint의 끝도 받는다: 끝난 뒤에도 큐에 남은 이벤트(`Off` 포함)를 먼저 돌려주고, 큐가 비었으면 기다리지 않고 `P2pError::Closed`를 돌려준다. 기다리던 호출자는 끝에서 모두 깨어난다.
+endpoint(서버 등록)와 연결 시도·연결이 각각 상태 기계다. 전이마다 이벤트 `{from, to, cause, at, nat}`를 하나 낸다. `nat`(`Option<NatInfo>`)은 연결 시도가 `Closed`로 가는 전이에만 실리는 그 시도의 끝 기록이다: 그 시도 펀칭의 NAT 조합(두 기기의 `NatMapping`과 `mode`)이고, `punch_go`를 받기 전에 끝났으면 없다. 다른 전이에는 늘 없다. 시도는 `Closed`에서 연결 목록을 떠난다. 목록에서 먼저 빠지고 그 뒤에 `Closed` 이벤트가 나가므로, `Closed` 이벤트를 받은 호출자가 `connections()`를 읽으면 그 시도는 없다. 그래서 실패한 시도의 조합은 이 기록으로 시도 번호(`subject`)에 묶어 얻는다(`punch_probe`가 이렇게 한다). `cause`는 아래 표의 원인 값이고, 오류가 원인이면 그 오류 값(`P2pConnectError`, QUIC 종료 코드, io 분류)을 함께 싣는다. 호출자는 `status()`로 지금 상태를, `events()`로 전이 이력을 본다. 이벤트 큐 상한은 `events.queue_limit`(기본 256)이고, 넘치면 가장 오래된 것을 버리고 `Lagged{dropped}` 이벤트 하나를 남긴다. 블로킹 대기 `next_event`는 endpoint의 끝도 받는다: 끝난 뒤에도 큐에 남은 이벤트(`Off` 포함)를 먼저 돌려주고, 큐가 비었으면 기다리지 않고 `P2pError::Closed`를 돌려준다. 기다리던 호출자는 끝에서 모두 깨어난다.
 
 ### endpoint
 
@@ -263,7 +263,7 @@ endpoint(서버 등록)와 연결 시도·연결이 각각 상태 기계다. 전
 | `RetryWait` → `Requesting` | `retry_elapsed` |
 | `Connected` → `Connected` | `remote_address_observed_change`(B에서만, 아래) |
 | `Connected` → `Closed` | `closed_by_local(code)`, `closed_by_peer(code)`, `idle_timeout`, `endpoint_off` |
-| 어느 상태든 → `Closed` | `cancelled`, `disabled`, `endpoint_off`(endpoint가 끝남. 끝날 때 진행 중인 시도는 모두 취소되고 이 전이를 남긴 뒤 연결 목록에서 빠진다) |
+| 어느 상태든 → `Closed` | `cancelled`, `disabled`, `endpoint_off`(endpoint가 끝남. 끝날 때 진행 중인 시도는 모두 취소되고, 연결 목록에서 빠진 뒤 이 전이를 남긴다. 이 전이는 endpoint의 `Off`보다 먼저 나온다. 그때 다른 원인으로 닫히던 시도의 `Closed`도 같다) |
 
 - `Connected`에서 끊긴 연결을 다시 맺는 일은 연결 목록을 가진 transport 쪽이 한다([전송 추상화](transport.md#연결-목록)). P2P 크레이트는 새 연결 시도(새 펀칭)로 받는다. 중계로 넘어가지 않는다.
 - transport 연결 목록의 네 상태와의 대응: `Requesting`·`Offered`·`Scheduled`·`Punching`·`Handshaking`·`RetryWait`는 `connecting`(재연결로 만든 항목이면 `reconnecting`), `Connected`는 `connected`, `Closed`는 `disconnected`다. 세부 상태는 항목의 `phase`에 그대로 보인다.
