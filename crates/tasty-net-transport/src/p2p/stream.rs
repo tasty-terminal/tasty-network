@@ -49,6 +49,9 @@ pub(crate) struct Stream {
     /// The channel's place on its connection, until the channel is closed
     /// ([`Stream::release_slot`]).
     slot: Mutex<Option<ChannelSlot>>,
+    /// The place's drop ended ([`Stream::released`]).
+    #[cfg(test)]
+    released: std::sync::atomic::AtomicBool,
 }
 
 /// Where the sending side is.
@@ -208,7 +211,16 @@ impl Stream {
     /// Gives the channel's place on the connection back, once.
     fn release_slot(&self) {
         let slot = lock(&self.slot).take();
+        #[cfg(test)]
+        let conn = slot.as_ref().map(|slot| Arc::clone(slot.conn()));
         drop(slot);
+        // After the place's drop, which may have closed the connection and ended its entry.
+        #[cfg(test)]
+        if let Some(conn) = conn {
+            self.released
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            conn.slot_dropped();
+        }
     }
 
     /// Both halves were dropped without a forced close: the sending side ends, and the place
@@ -219,6 +231,19 @@ impl Stream {
     /// after its application read this side's last frames (docs/design/transport.md "연결을
     /// 닫는 때").
     fn halves_dropped(self: &Arc<Self>) {
+        #[cfg(test)]
+        let conn = lock(&self.slot)
+            .as_ref()
+            .map(|slot| Arc::clone(slot.conn()));
+        self.end_dropped();
+        #[cfg(test)]
+        if let Some(conn) = conn {
+            after_halves_dropped(self, &conn);
+        }
+    }
+
+    /// [`Stream::halves_dropped`]: the sending side's end and the place's release.
+    fn end_dropped(self: &Arc<Self>) {
         let (aborted, eof_read) = {
             let end = lock(&self.end);
             (end.aborted, end.eof_read)
@@ -271,6 +296,33 @@ impl Stream {
                 }
             }
         }
+    }
+}
+
+/// A hook given a stream whose halves were dropped, and its connection.
+#[cfg(test)]
+pub(crate) type DroppedHook = Box<dyn FnOnce(&Arc<Stream>, &Arc<super::conn::ConnState>)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once on this thread right after a stream's halves were dropped on it, with the
+    /// stream and its connection.
+    pub(crate) static AFTER_HALVES_DROPPED: std::cell::RefCell<Option<DroppedHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn after_halves_dropped(stream: &Arc<Stream>, conn: &Arc<super::conn::ConnState>) {
+    if let Some(hook) = AFTER_HALVES_DROPPED.with(|hook| hook.borrow_mut().take()) {
+        hook(stream, conn);
+    }
+}
+
+#[cfg(test)]
+impl Stream {
+    /// Whether the channel gave its place on the connection back and that place's drop ended.
+    pub(crate) fn released(&self) -> bool {
+        self.released.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -376,6 +428,8 @@ pub(crate) fn channel(
         end: Mutex::new(EndState::default()),
         end_changed: Condvar::new(),
         slot: Mutex::new(Some(slot)),
+        #[cfg(test)]
+        released: std::sync::atomic::AtomicBool::new(false),
     });
     let control: Arc<dyn ChannelControl> = Arc::new(StreamControl {
         stream: Arc::clone(&shared),

@@ -78,6 +78,12 @@ struct Channels {
     ended: bool,
     /// The streams whose finish waits for the peer's end, woken when the connection ends.
     finishing: Vec<Weak<stream::Stream>>,
+    /// The rounds the connection's thread began ([`ConnState::wait_watched_after_release`]).
+    #[cfg(test)]
+    rounds: u64,
+    /// The connection's thread is done: the connection ended and its entry was ended.
+    #[cfg(test)]
+    watched_out: bool,
 }
 
 impl Channels {
@@ -370,6 +376,55 @@ impl Drop for ChannelSlot {
     }
 }
 
+/// Test hooks that order the connection's thread against a channel's release
+/// (docs/design/transport.md "연결 공유의 시작": a failed first handshake notes its cause before
+/// the connection's end can end the entry).
+#[cfg(test)]
+impl ConnState {
+    /// A stream's place was dropped ([`super::stream::Stream::released`]): wakes the waiters.
+    pub(crate) fn slot_dropped(&self) {
+        self.watched(|_| {});
+    }
+
+    /// Changes what the connection's thread shows of its progress, and wakes the waiters.
+    fn watched(&self, change: impl FnOnce(&mut Channels)) {
+        change(&mut lock(&self.channels));
+        self.channels_changed.notify_all();
+    }
+
+    /// Waits until `released` holds (a channel gave its place back), and then until the
+    /// connection's thread began two more rounds (so one whole round saw the release) or was
+    /// done with the ended connection, whose entry it then ended. Whether that came within
+    /// `limit`.
+    pub(crate) fn wait_watched_after_release(
+        &self,
+        released: impl Fn() -> bool,
+        limit: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + limit;
+        let mut channels = lock(&self.channels);
+        let mut after = None;
+        loop {
+            if after.is_none() && released() {
+                after = Some(channels.rounds);
+            }
+            if let Some(after) = after
+                && (channels.watched_out || channels.rounds >= after + 2)
+            {
+                return true;
+            }
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            channels = self
+                .channels_changed
+                .wait_timeout(channels, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
 /// A connection the attempt that opened it still owns: its cancel closes it.
 pub(crate) struct OwnedConn(pub(crate) Arc<ConnState>);
 
@@ -416,10 +471,14 @@ fn run(state: &Arc<ConnState>, queue: Option<&Weak<Queue>>, poll: Duration) {
         queue.remove(state);
     }
     state.end_entry();
+    #[cfg(test)]
+    state.watched(|channels| channels.watched_out = true);
 }
 
 fn serve(state: &Arc<ConnState>, queue: Option<&Weak<Queue>>, poll: Duration) {
     loop {
+        #[cfg(test)]
+        state.watched(|channels| channels.rounds += 1);
         state.follow();
         if state.is_closed() {
             return;

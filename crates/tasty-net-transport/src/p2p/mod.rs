@@ -22,6 +22,8 @@
 
 mod conn;
 mod listener;
+#[cfg(test)]
+mod race;
 mod stream;
 mod table;
 #[cfg(test)]
