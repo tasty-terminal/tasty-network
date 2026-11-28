@@ -1493,3 +1493,74 @@ fn a_connect_reports_the_number_of_its_attempt() {
     }
     d.ep.close();
 }
+
+/// A stream open that waits while the peer allows no more streams ends at its limit
+/// (`TimedOut`) or at a signal set before the call (`ConnectionAborted`); the ended waits open
+/// nothing, and once the peer allows a stream again the next open gets it (docs/design/p2p.md
+/// "스트림과 연결 (어댑터와의 경계)"). A signal set while the open waits is the crate's unit test
+/// `wait_tests::a_signal_set_while_a_stream_open_waits_ends_it`, whose hook holds the signal
+/// until the open waits.
+#[test]
+fn a_stream_open_ends_at_its_limit_or_its_signal() {
+    use std::io::{Read, Write};
+    let w = World::new();
+    let s = w.server(1, server_settings());
+    let (n1, n2) = (w.net.nat(1, NatSpec::eim()), w.net.nat(2, NatSpec::eim()));
+    let a = device(&n1, 2, 1, &s, settings(&[]));
+    // `a` may open one stream at a time to `b`.
+    let b = device(
+        &n2,
+        2,
+        2,
+        &s,
+        settings(&[("quic.max_bidi_streams", Value::Count(1))]),
+    );
+    let (ca, cb) = connected(&a, &b);
+    let mut first = ca.open_bi().expect("the one stream");
+    first.set_write_timeout(Some(LONG));
+    first.write_all(b"one").expect("bytes that open the stream");
+    let mut taken = cb.accept_bi(Some(LONG)).expect("the stream at b");
+
+    let limit = Duration::from_millis(300);
+    let started = Instant::now();
+    let r = ca.open_bi_with_cancel(Some(limit), &tasty_net_p2p::P2pCancel::new());
+    assert!(
+        matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::TimedOut),
+        "{r:?}"
+    );
+    assert!(started.elapsed() >= limit, "{:?}", started.elapsed());
+
+    let set = tasty_net_p2p::P2pCancel::new();
+    set.cancel();
+    let r = ca.open_bi_with_cancel(None, &set);
+    assert!(
+        matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted),
+        "{r:?}"
+    );
+
+    // Both ends of the one stream end: `b` gives the stream back.
+    first.finish().expect("a's end");
+    taken.set_read_timeout(Some(LONG));
+    let mut got = Vec::new();
+    taken.read_to_end(&mut got).expect("a's bytes and end");
+    assert_eq!(got, b"one");
+    taken.finish().expect("b's end");
+    first.set_read_timeout(Some(LONG));
+    let mut rest = Vec::new();
+    first.read_to_end(&mut rest).expect("b's end");
+    drop((first, taken));
+    let mut next = ca
+        .open_bi_with_cancel(Some(LONG), &tasty_net_p2p::P2pCancel::new())
+        .expect("the stream the peer allows again");
+    next.set_write_timeout(Some(LONG));
+    next.write_all(b"two").expect("bytes that open the stream");
+    let mut second = cb.accept_bi(Some(LONG)).expect("the next stream at b");
+    second.set_read_timeout(Some(LONG));
+    let mut got = [0u8; 3];
+    second
+        .read_exact(&mut got)
+        .expect("the next stream's bytes");
+    assert_eq!(&got, b"two", "the ended waits opened no stream before it");
+    a.ep.close();
+    b.ep.close();
+}

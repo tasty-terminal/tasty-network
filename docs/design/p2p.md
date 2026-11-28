@@ -493,6 +493,7 @@ quinn-proto와 rustls가 노출하지 않는 값이다. 바꿀 수 없으므로 
 | `P2pEndpoint::connect(device_id)`·`accept()` → `P2pConnection` | `Transport`·`Listener` 구현, `AttemptCancel` 등록, 연결 공유 목록 |
 | `P2pCancel::attempt()`: `connect_with_cancel`이 그 신호로 시작한 시도의 번호(`P2pConnectionInfo::id`) | 연결 목록 항목이 펀칭 동안 자기 시도만 따른다. 같은 endpoint를 다른 transport나 직접 `connect`가 같이 써도 남의 시도를 따르지 않는다 |
 | `P2pConnection::open_bi()`·`accept_bi()` → `P2pStream`(동기 읽기·쓰기, 읽기·쓰기 시간 제한, `finish`, `reset`·`stop`, 막힌 호출 깨우기) | `RawChannel`로 감싸기, 프레임 읽기·쓰기, handshake v2 |
+| `P2pConnection::open_bi_with_cancel(limit, &P2pCancel)`: 상대가 스트림을 더 허용하지 않는 동안의 열기 대기를 기한(`TimedOut`)이나 신호(`ConnectionAborted`)로 끝낸다. 끝난 대기는 스트림을 열지 않는다 | 채널을 여는 시도의 `AttemptCancel`이 열기 대기를 끝낸다. 열기마다 따로 스레드를 두지 않는다 |
 | `P2pConnection::close(P2pCloseReason)`, `close_reason()`, `remote_device_id()`, `rtt()` | 링크·채널 닫기 범위, 마지막 채널 뒤 연결 닫기, 토폴로지 엣지의 `rtt_ms` |
 | QUIC 오류 → `std::io::ErrorKind` 분류 | `ReadFailure` 분류(전송과 무관한 같은 표) |
 | `P2pCloseReason`과 QUIC 종료 코드 표의 정의 | handshake 오류와 링크에 그 값을 싣는다 |

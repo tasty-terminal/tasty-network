@@ -35,6 +35,9 @@ struct CancelState {
     notify: Notify,
     /// The number of the latest connection attempt started with this signal.
     attempt: Mutex<Option<u64>>,
+    /// The waits with this signal that began (their first poll was pending).
+    #[cfg(test)]
+    waits: (Mutex<u64>, std::sync::Condvar),
 }
 
 impl P2pCancel {
@@ -87,6 +90,42 @@ impl P2pCancel {
             }
             notified.await;
         }
+    }
+}
+
+/// Test hooks that let a test set a signal only once a call waits with it.
+#[cfg(test)]
+impl P2pCancel {
+    /// `fut`, which waits with this signal: its first pending poll counts a wait.
+    pub(crate) fn noting_wait<'a, F>(
+        &'a self,
+        fut: F,
+    ) -> impl std::future::Future<Output = F::Output> + 'a
+    where
+        F: std::future::Future + 'a,
+    {
+        let mut fut = Box::pin(fut);
+        let mut noted = false;
+        std::future::poll_fn(move |cx| {
+            let polled = fut.as_mut().poll(cx);
+            if polled.is_pending() && !noted {
+                noted = true;
+                let (waits, changed) = &self.0.waits;
+                *waits.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+                changed.notify_all();
+            }
+            polled
+        })
+    }
+
+    /// Waits up to `limit` until `n` waits with this signal began; whether they did.
+    pub(crate) fn wait_for_waits(&self, n: u64, limit: Duration) -> bool {
+        let (waits, changed) = &self.0.waits;
+        let waits = waits.lock().unwrap_or_else(PoisonError::into_inner);
+        let (waits, _) = changed
+            .wait_timeout_while(waits, limit, |waits| *waits < n)
+            .unwrap_or_else(PoisonError::into_inner);
+        *waits >= n
     }
 }
 
@@ -155,10 +194,15 @@ async fn bounded<T>(
             None => fut.await,
         }
     };
-    tokio::select! {
-        r = limited => r,
-        () = cancel.cancelled() => Err(aborted()),
-    }
+    let raced = async {
+        tokio::select! {
+            r = limited => r,
+            () = cancel.cancelled() => Err(aborted()),
+        }
+    };
+    #[cfg(test)]
+    let raced = cancel.noting_wait(raced);
+    raced.await
 }
 
 /// A device-to-device QUIC connection. Clones share the connection. It and its streams keep
@@ -272,15 +316,37 @@ impl P2pConnection {
     }
 
     /// Open a bidirectional stream. Only the side that opened the connection opens streams
-    /// (docs/design/transport.md "P2P의 닫기 범위").
+    /// (docs/design/transport.md "P2P의 닫기 범위"). While the peer allows no more streams
+    /// (`quic.max_bidi_streams`) it waits until it does or the connection ends;
+    /// [`P2pConnection::open_bi_with_cancel`] bounds that wait.
     pub fn open_bi(&self) -> io::Result<P2pStream> {
-        let (send, recv) = self.block(async {
-            self.inner
-                .conn
-                .open_bi()
-                .await
-                .map_err(|e| io::Error::new(connection_error_kind(&e), e))
-        })?;
+        self.open_bi_with_cancel(None, &P2pCancel::new())
+    }
+
+    /// [`P2pConnection::open_bi`] waiting at most `limit` (past it the error's kind is
+    /// `TimedOut`), and ended early by `cancel` (`ConnectionAborted`, also when the signal is
+    /// set before the call). A wait that ends opens no stream. A stream that opens as the signal
+    /// is set may still be returned: a caller that no longer takes it checks the signal after
+    /// the call.
+    pub fn open_bi_with_cancel(
+        &self,
+        limit: Option<Duration>,
+        cancel: &P2pCancel,
+    ) -> io::Result<P2pStream> {
+        if cancel.is_cancelled() {
+            return Err(aborted());
+        }
+        let (send, recv) = self.block(bounded(
+            async {
+                self.inner
+                    .conn
+                    .open_bi()
+                    .await
+                    .map_err(|e| io::Error::new(connection_error_kind(&e), e))
+            },
+            limit,
+            cancel,
+        ))?;
         Ok(self.stream(send, recv))
     }
 

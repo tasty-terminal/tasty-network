@@ -28,6 +28,8 @@ mod runtime;
 mod server;
 pub mod settings;
 mod socket;
+#[cfg(test)]
+mod wait_tests;
 
 pub use close::P2pCloseReason;
 pub use conn::{P2pCancel, P2pConnection, P2pRecvStream, P2pSendStream, P2pStream};
