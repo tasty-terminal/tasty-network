@@ -1607,3 +1607,77 @@ fn an_accept_ends_at_its_signal() {
     a.ep.close();
     b.ep.close();
 }
+
+/// The judgement that refuses a blocking call in an async task is public and has no effect of
+/// its own: true in a task and in `Runtime::block_on`, false on a plain thread and in
+/// `spawn_blocking`, and many judgements in a task leave its budget as they found it, also a
+/// budget that ran out (docs/design/p2p.md "스트림과 연결 (어댑터와의 경계)"). That it defers
+/// no waker is not visible here: the judgement asks tokio for a unit only while one is left
+/// (`runtime.rs` `in_async_task`), and only a unit asked for with none left defers one.
+#[test]
+fn the_async_context_judgement_takes_nothing() {
+    use std::task::{Context, Poll, Waker};
+    use tokio::task::coop::{has_budget_remaining, poll_proceed};
+    /// The budget units left to this task, counted by taking them while one is left and giving
+    /// them back.
+    fn left() -> usize {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut taken = Vec::new();
+        while has_budget_remaining() && taken.len() <= usize::from(u8::MAX) {
+            let Poll::Ready(unit) = poll_proceed(&mut cx) else {
+                break;
+            };
+            taken.push(unit);
+        }
+        let n = taken.len();
+        while let Some(unit) = taken.pop() {
+            drop(unit);
+        }
+        n
+    }
+    assert!(!tasty_net_p2p::in_async_context(), "a plain thread");
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    rt.block_on(async {
+        assert!(tasty_net_p2p::in_async_context(), "Runtime::block_on");
+        let in_task = tokio::spawn(async {
+            let judged = (0..1000).all(|_| tasty_net_p2p::in_async_context());
+            (judged, tokio::task::coop::has_budget_remaining())
+        })
+        .await
+        .expect("task");
+        assert_eq!(in_task, (true, true), "(judged in the task, budget left)");
+        let kept = tokio::spawn(async {
+            let mut cx = Context::from_waker(Waker::noop());
+            // Some of the budget spent, as a task that made progress has.
+            for _ in 0..5 {
+                if let Poll::Ready(unit) = poll_proceed(&mut cx) {
+                    unit.made_progress();
+                }
+            }
+            let before = left();
+            let judged = (0..1000).all(|_| tasty_net_p2p::in_async_context());
+            let after = left();
+            // All of it spent: the judgement still sees a task and takes nothing.
+            for _ in 0..=u8::MAX {
+                if !has_budget_remaining() {
+                    break;
+                }
+                if let Poll::Ready(unit) = poll_proceed(&mut cx) {
+                    unit.made_progress();
+                }
+            }
+            let out = tasty_net_p2p::in_async_context();
+            (before, judged, after, out, has_budget_remaining())
+        })
+        .await
+        .expect("task");
+        let (before, judged, after, out, left_after_out) = kept;
+        assert!(before > 0, "a budget is left: {kept:?}");
+        assert_eq!((judged, after), (true, before), "{kept:?}");
+        assert_eq!((out, left_after_out), (true, false), "{kept:?}");
+        let blocking = tokio::task::spawn_blocking(tasty_net_p2p::in_async_context)
+            .await
+            .expect("blocking");
+        assert!(!blocking, "spawn_blocking");
+    });
+}

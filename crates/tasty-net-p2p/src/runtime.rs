@@ -23,9 +23,17 @@ const BUDGET_PROBE: usize = u8::MAX as usize;
 /// tokio has no public call for it. A thread outside the runtime has no current runtime. On a
 /// thread of the runtime, tokio gives the poll of a task (and `Runtime::block_on`) a
 /// cooperative budget, and runs `spawn_blocking`, `block_in_place` and threads that only
-/// entered the runtime without one. So the probe takes budget units until tokio says the
-/// budget ran out (a task) or more than any budget were taken (no task), and gives every unit
-/// back. Nothing panics.
+/// entered the runtime without one. tokio's one read-only budget call,
+/// `coop::has_budget_remaining`, is true both with budget left and with no budget, so it cannot
+/// tell them apart alone. The probe takes budget units while one is left, and stops when
+/// `has_budget_remaining` says the budget ran out (a task) or more than any budget were taken
+/// (no task), and gives every unit back. It never asks for a unit when none is left, so tokio
+/// never answers `Pending`: no waker is deferred to the scheduler. Nothing panics.
+///
+/// What stays (tokio 1.54.1 `task/coop/mod.rs` `poll_proceed`): in a build with
+/// `tokio_unstable` and runtime metrics, the unit that brings the budget to zero counts one
+/// `budget_forced_yield_count`, though the task does not yield. No public read-only call shows
+/// whether a task has a budget.
 ///
 /// The limit: a task wrapped in `tokio::task::coop::unconstrained` has no budget either, and
 /// tokio's public API cannot tell it from `spawn_blocking` or `block_in_place` without a panic
@@ -38,17 +46,23 @@ pub(crate) fn in_async_task() -> bool {
     if Handle::try_current().is_err() {
         return false;
     }
+    if !tokio::task::coop::has_budget_remaining() {
+        // A budget that ran out: only a task has one.
+        return true;
+    }
     let mut cx = Context::from_waker(Waker::noop());
     let mut taken = Vec::new();
     let budgeted = loop {
-        match tokio::task::coop::poll_proceed(&mut cx) {
-            Poll::Ready(unit) => {
-                taken.push(unit);
-                if taken.len() > BUDGET_PROBE {
-                    break false;
-                }
-            }
-            Poll::Pending => break true,
+        // A unit is left (checked before each take), so this is `Ready`.
+        let Poll::Ready(unit) = tokio::task::coop::poll_proceed(&mut cx) else {
+            break true;
+        };
+        taken.push(unit);
+        if !tokio::task::coop::has_budget_remaining() {
+            break true;
+        }
+        if taken.len() > BUDGET_PROBE {
+            break false;
         }
     };
     // Each unit puts back the budget it found, so the first one taken goes back last.

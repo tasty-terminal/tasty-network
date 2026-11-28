@@ -12,6 +12,7 @@
 //! - [`settings`]: every time, count and limit, with defaults and sources.
 //! - [`P2pStatus`], [`P2pConnectionInfo`], [`P2pEvent`]: state, connection info and events.
 //! - [`P2pCloseReason`]: the QUIC application close codes.
+//! - [`in_async_context`]: the judgement that refuses a blocking call in an async task.
 #![deny(unsafe_code)]
 
 mod attempt;
@@ -43,3 +44,16 @@ pub use info::{
 pub use nat::{NatJudgement, StunAnswer, judge};
 pub use pairing::{PairingAccept, PairingError, PairingList, PairingOffer, PairingStore};
 pub use socket::{RemoteCandidate, RemoteKind, StunCounters};
+
+/// Whether this thread runs an async task now, so that a blocking call of this crate made here
+/// is refused with [`P2pError::InAsyncContext`] (docs/design/transport.md "동기·비동기 경계").
+/// It is the judgement every blocking call makes first: it enters no runtime, waits for
+/// nothing, leaves the task's budget as it found it and defers no waker to the scheduler, so a
+/// caller can refuse its own blocking work the same way before it waits on anything of this
+/// crate. In a task, a build with `tokio_unstable` runtime metrics counts one
+/// `budget_forced_yield_count` for it (tokio has no read-only call that shows a budget). A
+/// task wrapped in `tokio::task::coop::unconstrained` is judged as no task (the limit of that
+/// section).
+pub fn in_async_context() -> bool {
+    runtime::in_async_task()
+}
