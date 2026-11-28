@@ -34,8 +34,7 @@ use std::time::Duration;
 use tasty_net_identity::DeviceId;
 use tasty_net_p2p::settings::{DEFAULTS, Value};
 use tasty_net_p2p::{
-    AttemptPhase, P2pCancel, P2pConnectError, P2pConnection, P2pConnectionInfo, P2pEndpoint,
-    P2pError,
+    P2pCancel, P2pConnectError, P2pConnection, P2pConnectionInfo, P2pEndpoint, P2pError,
 };
 
 use crate::cancel::{AttemptCancel, Cancelled, Registration};
@@ -97,8 +96,6 @@ type Shared = Arc<Mutex<HashMap<DeviceId, Weak<ConnState>>>>;
 pub struct P2pTransport {
     endpoint: P2pEndpoint,
     shared: Shared,
-    /// The punches of this transport in progress, by peer device.
-    punching: Mutex<HashMap<DeviceId, usize>>,
     poll: Duration,
     connections: Option<ConnectionTable>,
 }
@@ -119,7 +116,6 @@ impl P2pTransport {
         Self {
             endpoint,
             shared: Arc::default(),
-            punching: Mutex::default(),
             poll,
             connections: None,
         }
@@ -210,12 +206,7 @@ impl P2pTransport {
         let followed = Mutex::new(Followed::default());
         let connected = match &entry {
             Some(entry) => self.punch_followed(peer, &punch, entry, &followed),
-            None => {
-                // Counted too: the entry of another punch of this transport to `peer` must not
-                // take this attempt for its own.
-                let _punching = Punching::start(self, peer);
-                self.endpoint.connect_with_cancel(peer, &punch)
-            }
+            None => self.endpoint.connect_with_cancel(peer, &punch),
         };
         drop(punching);
         let conn = connected.map_err(|e| connect_error(e, cancel))?;
@@ -232,7 +223,8 @@ impl P2pTransport {
     }
 
     /// Punches to `peer` while a thread copies the attempt into `entry` at every poll
-    /// interval.
+    /// interval: the attempt `punch` started, by its number ([`P2pCancel::attempt`]), and
+    /// never another attempt of the same endpoint to `peer`.
     fn punch_followed(
         &self,
         peer: DeviceId,
@@ -241,8 +233,6 @@ impl P2pTransport {
         followed: &Mutex<Followed>,
     ) -> Result<P2pConnection, P2pError> {
         let done = (Mutex::new(false), Condvar::new());
-        // `before`: the attempts to `peer` before this one; this attempt is none of them.
-        let (_punching, before) = Punching::start(self, peer);
         std::thread::scope(|scope| {
             let follower = std::thread::Builder::new()
                 .name("p2p-punch".into())
@@ -258,7 +248,7 @@ impl P2pTransport {
                             break;
                         }
                         let mut followed = lock(followed);
-                        if let Some(info) = self.attempt_of(peer, followed.id(), &before) {
+                        if let Some(info) = self.attempt_of(punch) {
                             follow(entry, &info, &mut followed, None);
                         }
                     }
@@ -274,82 +264,13 @@ impl P2pTransport {
         })
     }
 
-    /// The attempt an entry follows: the one it followed already, or else this attempt once it
-    /// is the only one it can be. `tasty-net-p2p` does not say which attempt a dial is, so
-    /// while this transport punches to `peer` more than once (with an entry or without), or
-    /// more than one new attempt to `peer` is in progress, the entry waits; the connection's
-    /// history is copied whole once it stands. The count and the attempts are read under the
-    /// lock a punch of this transport starts under ([`Punching::start`]), so no punch of it
-    /// starts between the two.
-    fn attempt_of(
-        &self,
-        peer: DeviceId,
-        id: Option<u64>,
-        before: &[u64],
-    ) -> Option<P2pConnectionInfo> {
-        if let Some(id) = id {
-            return self
-                .endpoint
-                .connections()
-                .into_iter()
-                .find(|info| info.id == id);
-        }
-        let punching = lock(&self.punching);
-        if punching.get(&peer).copied() != Some(1) {
-            return None;
-        }
-        let mut new = self
-            .attempts_to(peer)
-            .filter(|info| !before.contains(&info.id));
-        let attempt = new.next()?;
-        let only = new.next().is_none().then_some(attempt);
-        drop(punching);
-        only
-    }
-
-    /// The attempts this device dials to `peer` that are in progress.
-    fn attempts_to(&self, peer: DeviceId) -> impl Iterator<Item = P2pConnectionInfo> {
-        self.endpoint.connections().into_iter().filter(move |info| {
-            info.peer == peer
-                && info.side == tasty_net_p2p::Side::Dialer
-                && !matches!(info.state, AttemptPhase::Connected | AttemptPhase::Closed)
-        })
-    }
-}
-
-/// One punch of a transport to a peer, counted while it runs.
-struct Punching<'a> {
-    punching: &'a Mutex<HashMap<DeviceId, usize>>,
-    peer: DeviceId,
-}
-
-impl<'a> Punching<'a> {
-    /// Counts a punch of `transport` to `peer` from here on; with it, the numbers of the
-    /// attempts to `peer` in progress before it, read in the same step.
-    fn start(transport: &'a P2pTransport, peer: DeviceId) -> (Self, Vec<u64>) {
-        let mut punching = lock(&transport.punching);
-        let before = transport.attempts_to(peer).map(|info| info.id).collect();
-        *punching.entry(peer).or_default() += 1;
-        drop(punching);
-        (
-            Self {
-                punching: &transport.punching,
-                peer,
-            },
-            before,
-        )
-    }
-}
-
-impl Drop for Punching<'_> {
-    fn drop(&mut self) {
-        let mut punching = lock(self.punching);
-        if let Some(count) = punching.get_mut(&self.peer) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                punching.remove(&self.peer);
-            }
-        }
+    /// The attempt `punch` started, while the endpoint lists it.
+    fn attempt_of(&self, punch: &P2pCancel) -> Option<P2pConnectionInfo> {
+        let id = punch.attempt()?;
+        self.endpoint
+            .connections()
+            .into_iter()
+            .find(|info| info.id == id)
     }
 }
 

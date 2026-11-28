@@ -81,13 +81,6 @@ pub(crate) struct Followed {
     seen: u64,
 }
 
-impl Followed {
-    /// The P2P connection followed, once one was seen.
-    pub(crate) fn id(&self) -> Option<u64> {
-        self.id
-    }
-}
-
 /// Copies `info` into `entry`: the address segment, the server and candidate, the RTT, the
 /// attempt and the applied values, and every transition after the ones `followed` copied
 /// already. A new P2P connection (another ID) starts its history from its first entry. With

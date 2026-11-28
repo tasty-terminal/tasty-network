@@ -832,11 +832,12 @@ fn concurrent_attempts_to_one_peer_keep_their_own_entries() {
         .expect("the second attempt's end");
 }
 
-/// A punch with an entry (the redialer's) and one without (a transport without a table) of
-/// the same transport to the same peer: the entry does not take the other punch's attempt,
-/// and waits while both run; once the other ends, it follows its own.
+/// A punch with an entry (the redialer's) next to two more punches to the same peer on the
+/// same endpoint: one of a transport without a table, one straight on `tasty-net-p2p`. The entry
+/// follows its own attempt, by the number its punch's signal reports, while the others run, and
+/// never theirs.
 #[test]
-fn a_punch_without_an_entry_is_counted_among_the_transports_punches() {
+fn an_entry_follows_its_own_attempt_among_other_punches_on_the_endpoint() {
     let (pair, gate) = Pair::start_with(84, Mode::Echo, true);
     let gate = gate.expect("gate");
     // `b` is registered once a link stood; the link's end closes its connection.
@@ -867,8 +868,13 @@ fn a_punch_without_an_entry_is_counted_among_the_transports_punches() {
         let (plain, cancel) = (Arc::clone(&plain), cancel_plain.clone());
         std::thread::spawn(move || plain.connect(&peer, &cancel).map(|_| ()))
     };
-    wait_until("the plain attempt", || attempts(&pair.a).len() == 1);
-    let other = attempts(&pair.a)[0];
+    let raw = tasty_net_p2p::P2pCancel::new();
+    let raw_done = {
+        let (a, raw) = (pair.a.clone(), raw.clone());
+        std::thread::spawn(move || a.connect_with_cancel(peer, &raw).map(drop))
+    };
+    wait_until("the other attempts", || attempts(&pair.a).len() == 2);
+    let others = attempts(&pair.a);
     let table = ConnectionTable::default();
     let cancel_redial = AttemptCancel::new();
     let redial_done = {
@@ -887,29 +893,38 @@ fn a_punch_without_an_entry_is_counted_among_the_transports_punches() {
             })
         })
     };
-    wait_until("the redialer's attempt", || attempts(&pair.a).len() == 2);
+    wait_until("the redialer's attempt", || attempts(&pair.a).len() == 3);
     let own = attempts(&pair.a)
         .into_iter()
-        .find(|id| *id != other)
+        .find(|id| !others.contains(id))
         .expect("the redialer's attempt");
     let pending = || table.connections().into_iter().next().expect("the entry");
-    // Several polls while both punch (within the server's offer timeout): the entry follows
-    // neither attempt.
-    let watch_until = Instant::now() + Duration::from_millis(500);
-    while Instant::now() < watch_until {
+    // While all three punch (within the server's offer timeout) the entry takes its own
+    // attempt, and never shows another.
+    wait_until("the entry on its own attempt", || {
         let shown = pending().p2p_id;
-        assert_eq!(
-            shown, None,
-            "the entry follows attempt {shown:?} (own {own}, other {other})"
+        assert!(
+            shown.is_none() || shown == Some(own),
+            "the entry follows attempt {shown:?} (own {own}, others {others:?})"
         );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+        shown == Some(own)
+    });
     cancel_plain.cancel();
+    raw.cancel();
     let ended = plain_done.join().expect("the plain attempt");
     assert!(matches!(ended, Err(ConnectError::Cancelled)), "{ended:?}");
-    wait_until("the entry on its own attempt", || {
-        pending().p2p_id == Some(own)
-    });
+    let ended = raw_done.join().expect("the attempt on the endpoint");
+    assert!(
+        matches!(
+            ended
+                .as_ref()
+                .err()
+                .and_then(tasty_net_p2p::P2pError::connect_error),
+            Some(P2pConnectError::Cancelled)
+        ),
+        "{ended:?}"
+    );
+    assert_eq!(pending().p2p_id, Some(own));
     cancel_redial.cancel();
     let _ended = redial_done.join().expect("the redialer");
 }
