@@ -926,7 +926,9 @@ impl EntryRef {
     fn peer_up(&self, peer: &PeerInfo, timeouts: &LinkTimeouts) {
         self.update(|info| {
             info.peer.device_id = Some(peer.device_id);
-            info.peer.instance_id = Some(peer.instance_id.clone());
+            // The shown form: the list leaves this end (docs/design/transport.md "상대 글의
+            // 비밀 가림").
+            info.peer.instance_id = Some(peer.shown_instance_id().to_string());
             info.peer.instance_verified = true;
             // The first channel's values stay: a later link or channel on the same tunnel
             // shows its own on its link row, without changing what the others run with.

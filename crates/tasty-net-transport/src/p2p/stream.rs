@@ -142,7 +142,7 @@ impl Stream {
                     if end.conn_ended {
                         drop(end);
                         if let Err(error) = stream.finish_now() {
-                            tracing::debug!(%error, "finishing a P2P stream at its connection's end failed");
+                            tracing::debug!(error = %crate::secrets::logged_io(&error), "finishing a P2P stream at its connection's end failed");
                         }
                         return;
                     }
@@ -152,7 +152,7 @@ impl Stream {
                     else {
                         drop(end);
                         if let Err(error) = stream.finish_now() {
-                            tracing::debug!(%error, "finishing a P2P stream at the drain cap failed");
+                            tracing::debug!(error = %crate::secrets::logged_io(&error), "finishing a P2P stream at the drain cap failed");
                         }
                         return;
                     };
@@ -165,9 +165,9 @@ impl Stream {
             });
         if let Err(error) = spawned {
             // Without the timer the finish goes out at once rather than never.
-            tracing::debug!(%error, "no thread for the P2P finish timer");
+            tracing::debug!(error = %crate::secrets::logged_io(&error), "no thread for the P2P finish timer");
             if let Err(error) = self.finish_now() {
-                tracing::debug!(%error, "finishing a P2P stream failed");
+                tracing::debug!(error = %crate::secrets::logged_io(&error), "finishing a P2P stream failed");
             }
         }
     }
@@ -181,7 +181,7 @@ impl Stream {
         };
         self.end_changed.notify_all();
         if wanted && let Err(error) = self.finish_now() {
-            tracing::debug!(%error, "finishing a P2P stream after the peer's end failed");
+            tracing::debug!(error = %crate::secrets::logged_io(&error), "finishing a P2P stream after the peer's end failed");
         }
     }
 
@@ -199,10 +199,10 @@ impl Stream {
         self.end_changed.notify_all();
         // The cancel made blocked calls return, so the locks come free.
         if let Err(error) = lock(&self.send).reset(STREAM_CLOSE_CODE) {
-            tracing::debug!(%error, "resetting a P2P stream failed");
+            tracing::debug!(error = %crate::secrets::logged_io(&error), "resetting a P2P stream failed");
         }
         if let Err(error) = lock(&self.recv).stop(STREAM_CLOSE_CODE) {
-            tracing::debug!(%error, "stopping a P2P stream failed");
+            tracing::debug!(error = %crate::secrets::logged_io(&error), "stopping a P2P stream failed");
         }
         // Closed: it no longer counts on the connection, whoever still holds its handles.
         self.release_slot();
@@ -256,7 +256,7 @@ impl Stream {
             ConnSide::Acceptor => self.request_finish(),
         };
         if let Err(error) = finished {
-            tracing::debug!(%error, "ending a dropped P2P stream failed");
+            tracing::debug!(error = %crate::secrets::logged_io(&error), "ending a dropped P2P stream failed");
         }
         if self.side == ConnSide::Acceptor || eof_read {
             self.release_slot();
@@ -270,7 +270,7 @@ impl Stream {
                 stream.release_slot();
             });
         if let Err(error) = spawned {
-            tracing::debug!(%error, "no thread to read a dropped P2P stream to its end");
+            tracing::debug!(error = %crate::secrets::logged_io(&error), "no thread to read a dropped P2P stream to its end");
             self.release_slot();
         }
     }
@@ -291,7 +291,7 @@ impl Stream {
                 Ok(0) => return,
                 Ok(_) => {}
                 Err(error) => {
-                    tracing::debug!(%error, "reading a dropped P2P stream to its end failed");
+                    tracing::debug!(error = %crate::secrets::logged_io(&error), "reading a dropped P2P stream to its end failed");
                     return;
                 }
             }
@@ -586,9 +586,9 @@ impl ChannelControl for ClosedControl {
 pub(crate) fn refuse(stream: P2pStream) {
     let (mut send, mut recv) = stream.split();
     if let Err(error) = send.reset(STREAM_CLOSE_CODE) {
-        tracing::debug!(%error, "resetting a refused P2P stream failed");
+        tracing::debug!(error = %crate::secrets::logged_io(&error), "resetting a refused P2P stream failed");
     }
     if let Err(error) = recv.stop(STREAM_CLOSE_CODE) {
-        tracing::debug!(%error, "stopping a refused P2P stream failed");
+        tracing::debug!(error = %crate::secrets::logged_io(&error), "stopping a refused P2P stream failed");
     }
 }

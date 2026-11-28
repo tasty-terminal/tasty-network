@@ -16,7 +16,7 @@ pub(crate) fn shutdown_both_and_wake(stream: &TcpStream) -> io::Result<()> {
     let shut = stream.shutdown(Shutdown::Both);
     #[cfg(windows)]
     if let Err(error) = cancel_pending_io(stream) {
-        tracing::debug!(%error, "cancelling pending socket I/O after shutdown failed");
+        tracing::debug!(error = %crate::secrets::logged_io(&error), "cancelling pending socket I/O after shutdown failed");
     }
     shut
 }

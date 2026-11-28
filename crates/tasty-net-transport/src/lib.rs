@@ -61,6 +61,7 @@ mod redial;
 mod reject;
 mod request;
 mod role;
+mod secrets;
 pub mod settings;
 #[cfg(feature = "ssh")]
 mod ssh;

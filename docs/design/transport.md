@@ -42,6 +42,19 @@ tasty 서버는 포트 하나에서 첫 줄을 읽어 `stream.open`이면 스트
 - `LinkTimeouts.handshake_timeout`은 첫 줄을 받은 뒤부터 ACK까지의 전체 기한이다. 첫 줄 기한과 합쳐 인증 전 연결 하나가 머무는 시간의 상한이 된다. 구현은 프레임을 읽고 쓰기 전마다 남은 시간을 소켓 timeout으로 다시 걸고, 프레임 하나가 끝난 직후와 도메인 콜백 직전에 전체 기한을 확인해 지났으면 `TimedOut`으로 끝낸다. 다만 프레임 하나 안에서는 부분 읽기·쓰기마다 시스템 호출 timeout이 다시 적용되므로, 상대가 바이트를 조금씩 보내면 그 프레임 하나가 끝나기까지는 기한을 넘을 수 있다. 최악은 프레임 크기(바이트 수)에 남은 시간을 곱한 만큼이고, 그 프레임은 끝난 직후의 확인에서 거절된다. 역할 반전 승인 대기만 이 기한 밖이고 `role_proposal_timeout`이 따로 잰다([handshake v2](handshake.md) "역할 반전 승인의 기한"). 승인 대기는 검사 순서 1~6(전송별 인증: SSH는 토큰·서명, P2P는 페어링 목록의 `remote_device_id()`와 메시지 1 검사)을 통과한 연결에만 생긴다.
 - P2P 경로에서는 스트림을 이 레포가 받으므로 첫 메시지의 크기 상한과 기한도 이 레포가 건다(같은 상수와 `handshake_timeout`).
 
+### 상대 글의 비밀 가림
+
+dialer는 메시지 1에 연결 토큰(SSH 경로)을, bulk 채널의 메시지 1에 bulk 자격을 싣는다. 상대는 받은 값을 자기가 채우는 글에 넣어 돌려보낼 수 있다. 그러면 그 비밀이 소비자의 오류·연결 목록·이벤트·`Debug`·로그로 나간다. 그래서 dialer 쪽 handshake와 요청 클라이언트는 상대 글이 이 끝 밖으로 나가는 자리(오류·원인·이벤트·연결 목록·`Debug`, 그리고 그것을 옮기는 FFI 레코드)에서 그 시도가 보낸 비밀을 가린다(`crates/tasty-net-transport/src/secrets.rs`). 판정과 판정에 쓰이는 입력은 상대가 보낸 그대로 쓴다(아래 "원값을 쓰는 판정").
+
+- 가리는 글: 거절 ACK의 `error`·`ext`·모르는 `reason` 코드(`HandshakeError::Rejected`, 그것에서 나온 `Cause::Rejected`), 성공 ACK의 `ext`의 표시형(`Link::shown_ext`·`BulkChannel::shown_ext`, `BulkChannel`의 `Debug`, FFI의 `ext()`), 상대의 `instance_id`와 capability 이름의 표시형(`PeerInfo::shown_instance_id`·`shown_caps`, 그것을 복제하는 연결 목록의 `peer.instance_id`, `PeerInfo`의 `Debug`), 요청 응답의 `error` 값(`RequestError::Remote`, 문자열과 객체 키), handshake의 I/O 오류 글(attach·request·bulk 모두. 성공 ACK 뒤 링크나 채널을 넘기기 전의 프레이밍 실패도 포함한다. `HandshakeError::Io`와 그것에서 나온 `Cause::ConnectFailed`, bulk 채널을 열 때의 `Connect(ConnectError::Io)`·`Connect(ConnectError::P2p(P2pError::Io))`: P2P에서 상대가 QUIC 연결을 닫으면 스트림 열기 오류가 상대의 종료 문구를 싣고, 종료 문구를 I/O 오류 글에 싣는 전송도 있다. SSH 판정은 가리기 전 오류로 한다), SSH 포트 발견 레코드의 `instance_id`(연결 목록에 미확인으로 들어가는 값, 그 레코드의 토큰으로 가린다. handshake가 거절돼도 목록에 남는 값이다). `PeerInfo`의 `Debug`가 표시형을 쓰므로 그것을 싣는 `Link`·`BulkChannel`·`RequestClient`의 `Debug`도 가려진다.
+- 원값을 쓰는 판정: 판정과 판정에 쓰이는 입력은 상대가 보낸 그대로 쓴다. 서명 대상, 자기 인스턴스 비교, 인스턴스 ID 규칙 검사, 받는 쪽의 토큰·bulk 자격 대조, SSH 터널 공유 키(발견 레코드의 인스턴스 ID), 소비자에게 주는 `PeerInfo::instance_id`·`caps`·`has_cap`(같은 상대인지, capability가 있는지)과 `Link::ext`·`BulkChannel::ext`(성공 ACK·요청의 `ext` JSON), 받는 쪽 도메인 콜백 입력(`AttachRequest`·`BulkRequest`의 peer와 `ext` JSON, `accept_request`·역할 반전 제안의 peer)이다. 도메인 콜백과 `ext`를 읽는 소비자는 앱의 판정 코드라 `ext` JSON의 필드(`target`·`target_workspace` 등)를 보낸 그대로 읽어야 한다. 가린 글에서는 비밀이 걸친 필드가 사라질 수 있다. 그래서 콜백이 받는 값에는 이 끝의 비밀이 그대로 있을 수 있고, 콜백이 그 값을 로그나 화면에 쓰려면 `PeerInfo::shown_instance_id`·`shown_caps`, `Link::shown_ext`를 쓰거나 스스로 가린다. 연결 목록과 이벤트의 `peer.instance_id`는 가린 표시형이라 같은 상대 판정에 쓰지 않는다(서로 다른 ID가 가린 뒤 같아질 수 있다).
+- 가리는 비밀: 그 채널이 보낸 연결 토큰, 그리고 attach 링크와 그 bulk 채널에서는 그 링크의 bulk 자격(attach 성공 ACK가 준 값이라 그 ACK의 `ext`와 상대 정보에도 건다). 토큰은 `[token]`, bulk 자격은 `[bulk_credential]`이 된다.
+- 찾는 형태: 비밀의 hex(대소문자 무관)와, 그 바이트가 유효한 UTF-8이면 바이트 문자열 그대로(상대가 hex를 풀어 글로 보낼 수 있다). 원문에서 모든 비밀의 일치 구간(겹치는 일치 포함)을 먼저 찾고, 겹치거나 붙은 구간을 하나로 합쳐 그 안의 비밀 표식으로 한 번에 바꾼다. 비밀의 바이트가 표식을 품으면 바꾼 결과에서 비밀이 다시 생길 수 있어서, 일치가 없을 때까지 되풀이한다(표식이 비밀보다 짧아 한 번 바꿀 때마다 글이 줄어드므로 끝난다). 다른 방식으로 바꿔 넣은 값(escape, base64 등)은 찾지 못한다. 가림은 돌려보낸 비밀이 화면과 로그에 그대로 나가는 것을 막을 뿐이고, 상대를 믿을 수 있게 하지 않는다.
+- I/O 오류: 가림을 거친 I/O 오류는 비밀이 없어도 같은 종류와 가린 글로 새로 만든다. 안쪽 오류는 싣지 않는다(`Debug`·`source()`에 없다). 안쪽 오류는 글에 없는 상대 글을 `Debug`에 들고 있을 수 있기 때문이다.
+- 가리기 전 값으로 하는 검사(서명 대상, 자기 인스턴스 비교)는 상대가 보낸 그대로 쓴다. 요청 결과 값(`result`)과 프레임 내용은 소비자 데이터라 바꾸지 않는다.
+- 한계: 링크·bulk 채널이 성립한 뒤의 채널 읽기·쓰기 오류 글(`ChannelReader::read_frame`·`ChannelWriter::write_frame`의 오류. P2P에서는 상대의 QUIC 종료 문구가 들어갈 수 있다)은 가리지 않는다(후속 작업).
+- 받는 쪽은 자기 토큰을 상대에게 보내지 않으므로 이 가림이 없다.
+
 ## 채널 대응
 
 | 채널 | SSH(정방향·역할 반전) | P2P | 메모리(시험) |
@@ -298,7 +311,7 @@ ACK 뒤 순서 채널의 첫 Control(descriptor, O2)은 언제나 workspace 제�
 - 여는 길은 `dial_request(conn, config, cancel) -> Result<RequestClient, HandshakeError>`(`handshake.rs:913`)다. 호출은 `RequestClient::call(method, params, timeout)`(`request.rs:157`)이다. `timeout`은 요청을 쓴 뒤 응답을 기다리는 시간에만 걸린다. 쓰기 잠금을 잡고 요청을 쓰는 시간은 들지 않는다(`request.rs:166`–`:183`).
 - 닫기: `RequestClient`를 놓으면 보내는 쪽을 닫고, 읽기 쪽이 끝나기를 drain 상한까지 기다린다. 상한을 넘으면 링크를 강제로 닫고, 읽기 스레드를 거둔다(`request.rs:240`–`:248`, `channel.rs:756`–`:768`). `closer()`는 링크 닫기 핸들(`LinkCloser`)의 복제를 돌려줄 뿐이고, 바로 닫으려면 그 핸들의 `force_close`를 부른다(`request.rs:192`–`:194`, `end.rs:298`–`:305`).
 - 상대 `caps`: `dial_request`는 상대가 `net.request`를 광고했는지를 열기 조건으로 보지 않는다. 상대 `caps`는 handshake 뒤 `RequestClient::peer().caps()`(`request.rs:187`, `link.rs:112`)로 본다. 기능을 쓰기 전에 상대 `caps`를 보는 일은 소비자 몫이다([handshake v2](handshake.md) "capability").
-- 오류 `RequestError`(`request.rs:33`–`:47`): `Remote`(상대의 `error` 값), `TimedOut`(채널은 계속 쓸 수 있다), `Closed`, `Io`, `Protocol`, `ResponseTooLarge`.
+- 오류 `RequestError`(`request.rs:33`–`:47`): `Remote`(상대의 `error` 값. 이 쪽 비밀을 가린 값이다, 위 "상대 글의 비밀 가림"), `TimedOut`(채널은 계속 쓸 수 있다), `Closed`, `Io`, `Protocol`, `ResponseTooLarge`.
 - 응답 크기 상한: 응답 하나는 프레임 하나(`MAX_FRAME_LEN`, 1 MiB)에 든다. 받는 쪽 `RequestServer`는 직렬화한 응답이 그보다 길면 그 응답 대신 `{id, error: {code: "net.response_too_large"}}`로 답하고(`request.rs:305`–`:309`), dialer는 그 코드를 `ResponseTooLarge`로 바꾼다(`:209`–`:214`). 이 상한은 프레임 와이어 형식에서 나온 값이라 설정값이 아니다([크레이트 구성](crates.md#설정값-규칙)이 프레임 상한을 빼는 것과 같은 이유다).
 - FFI로 무엇을 내는지는 [모바일 바인딩 층](mobile.md#android-요구의-자리) #7+에 있다.
 
@@ -321,7 +334,7 @@ ACK 뒤 순서 채널의 첫 Control(descriptor, O2)은 언제나 workspace 제�
 | 필드 | 뜻 | SSH를 띄운 쪽(정방향·역할 반전) | SSH 받는 쪽(루프백 listener) | P2P |
 |---|---|---|---|---|
 | `id`, `previous`, `parent` | 위 "항목의 단위와 ID" | 터널 항목 | TCP 연결 항목. bulk면 `parent` | QUIC 연결 항목 |
-| `peer` | 상대 기기 ID, 인스턴스 ID(handshake 뒤), 소비자가 준 표시 이름. `instance_verified`는 인스턴스 ID를 handshake가 확인했는지다 | handshake가 확인한 값. handshake 전에는 발견 레코드의 인스턴스 ID를 `instance_verified = false`로 싣고, handshake 전에 끝난 연결은 그 값으로 남는다 | handshake가 확인한 값 | QUIC가 확인한 기기 ID + handshake의 인스턴스 ID |
+| `peer` | 상대 기기 ID, 인스턴스 ID(handshake 뒤), 소비자가 준 표시 이름. `instance_verified`는 인스턴스 ID를 handshake가 확인했는지다. 인스턴스 ID는 이 끝의 비밀을 가린 표시형이다(`PeerInfo::shown_instance_id`, 발견 레코드의 값은 그 레코드의 토큰으로 가린다, 위 "상대 글의 비밀 가림"). 같은 상대 판정에는 쓰지 않는다 | handshake가 확인한 값. handshake 전에는 발견 레코드의 인스턴스 ID를 `instance_verified = false`로 싣고, handshake 전에 끝난 연결은 그 값으로 남는다 | handshake가 확인한 값 | QUIC가 확인한 기기 ID + handshake의 인스턴스 ID |
 | `path` | `PathKind`(관측한 자리) | `ssh_forward` · `ssh_role_reversed`(프로필이 고른 방향. 터널 위 각 링크의 실제 방향은 `links`의 holder와 `direction`에 있다) | `ssh_inbound`(루프백으로 받은 연결. 이 쪽은 SSH인지 알 수 없고 루프백 포트가 SSH 포워딩 전용이라는 tasty의 전제를 따른다, [위협 모델](threat-model.md) T2·T3) | `p2p_udp` |
 | `direction` | 항목 위 attach 링크들의 방향 요약. 링크가 하나면(또는 모두 같으면) 그 방향 `forward`(holder = dialer) · `role_reversed`(holder = acceptor), 방향이 다른 링크가 섞이면 `mixed`, attach 링크가 없으면 `none`. 엣지 값은 이 요약이 아니라 링크마다 정한다(아래 "토폴로지와의 관계") | 위 규칙 | 받는 쪽 항목은 채널 하나라 그 링크의 holder | 위 규칙 |
 | `local_side` | 이 기기가 물리 연결을 열었는지 받았는지(`dialer` · `acceptor`) | `dialer` | `acceptor` | P2P `side` |

@@ -33,6 +33,7 @@ use crate::link_id::LinkId;
 use crate::reject::{HandshakeError, RejectReason, TooOldEvidence};
 use crate::request::{RequestClient, RequestServer};
 use crate::role::{Holder, Side};
+use crate::secrets::Secrets;
 use crate::transport::{Connection, DialAuth, TransportKind};
 use crate::wire::{
     Ack, Greeting, MAX_HANDSHAKE_LINE, OpenIn, OpenOut, PROTO, Path, Purpose, Reply, Signer,
@@ -714,6 +715,7 @@ fn dial_open_registered(
         DialAuth::Token(token) => (Some(token), Some(random_32().map_err(HandshakeError::Io)?)),
         DialAuth::P2p { .. } => (None, None),
     };
+    let secrets = Secrets::of_auth(auth);
     let open = OpenOut {
         purpose,
         token,
@@ -730,7 +732,7 @@ fn dial_open_registered(
         "a reply that is not a handshake message",
     ))?;
     let (greeting, ack) = match (auth, first) {
-        (_, Reply::Ack(ack)) => return Err(refusal_of(ack)),
+        (_, Reply::Ack(ack)) => return Err(refusal_of(ack, &secrets)),
         (DialAuth::Token(_), Reply::Challenge(g)) => {
             let (Some(their_nonce), Some(sig), Some(our_nonce)) = (g.nonce, g.sig, nonce) else {
                 return Err(HandshakeError::Protocol(
@@ -764,10 +766,10 @@ fn dial_open_registered(
             }
             let proof = config.key.sign(&transcript.digest(Signer::Dialer));
             io.write_control(&encode_proof(&proof))?;
-            (g, read_ack(&mut io)?)
+            (g, read_ack(&mut io, &secrets)?)
         }
         (DialAuth::P2p { remote_id }, Reply::Hello(g)) => {
-            let ack = read_ack(&mut io)?;
+            let ack = read_ack(&mut io, &secrets)?;
             if g.device_id != *remote_id {
                 return Err(HandshakeError::PeerMismatch);
             }
@@ -781,21 +783,26 @@ fn dial_open_registered(
         }
         _ => return Err(HandshakeError::Protocol("a reply of the other path")),
     };
+    // The checks above compared the peer's own values; what is kept has this end's token
+    // masked (`secrets`).
     Ok(Dialed {
-        peer: PeerInfo {
+        peer: secrets.peer(PeerInfo {
             device_id: greeting.device_id,
             instance_id: greeting.instance_id,
             holder,
             caps: greeting.caps,
             transport: kind,
             local_side: Side::Dialer,
-        },
+            shown: None,
+        }),
         ack,
     })
 }
 
-/// Reads message 4; a refusal becomes its error.
-fn read_ack(io: &mut Io<'_>) -> Result<Ack, HandshakeError> {
+/// Reads message 4; a refusal becomes its error, with `secrets` masked in its texts. The
+/// `ext` of a success is left to the caller, which may know one more secret (the bulk
+/// credential of an attach ACK).
+fn read_ack(io: &mut Io<'_>, secrets: &Secrets) -> Result<Ack, HandshakeError> {
     match parse_reply(&io.read_control()?) {
         Some(Reply::Ack(ack)) if ack.ok => {
             if ack.proto != PROTO {
@@ -803,15 +810,16 @@ fn read_ack(io: &mut Io<'_>) -> Result<Ack, HandshakeError> {
             }
             Ok(ack)
         }
-        Some(Reply::Ack(ack)) => Err(refusal_of(ack)),
+        Some(Reply::Ack(ack)) => Err(refusal_of(ack, secrets)),
         _ => Err(HandshakeError::Protocol("a reply that is not an ACK")),
     }
 }
 
 /// The error for an ACK that came where it ends the handshake. A refusing ACK carries
 /// `proto` and `error` (v1 too); a v2 refusal carries `reason` as well
-/// (docs/design/handshake.md "구버전 처리", "필드").
-fn refusal_of(ack: Ack) -> HandshakeError {
+/// (docs/design/handshake.md "구버전 처리", "필드"). The peer's texts (`error`, `ext` and an
+/// unknown `reason`) come with `secrets` masked.
+fn refusal_of(ack: Ack, secrets: &Secrets) -> HandshakeError {
     if ack.ok {
         return HandshakeError::Protocol("a success ACK before the challenge");
     }
@@ -829,11 +837,11 @@ fn refusal_of(ack: Ack) -> HandshakeError {
     let Some(reason) = ack.reason else {
         return HandshakeError::Protocol("a v2 refusing ACK without reason");
     };
-    HandshakeError::Rejected {
+    secrets.error(HandshakeError::Rejected {
         reason,
         error,
         ext: ack.ext,
-    }
+    })
 }
 
 /// Opens an attach link: handshake v2 on the ordered channel of `conn` with `holder`
@@ -889,6 +897,8 @@ fn dial_link(
         endpoint,
     } = conn;
     let auth = endpoint.auth().ok_or(HandshakeError::NoCredential)?;
+    // The token is masked in the I/O error too, after the SSH verdict read it: a transport
+    // can carry the peer's close words in it (docs/design/transport.md "상대 글의 비밀 가림").
     let dialed = dial_open(
         &mut channel,
         &auth,
@@ -898,16 +908,18 @@ fn dial_link(
         ext,
         cancel,
     )
-    .map_err(|e| explain(&channel, e))?;
+    .map_err(|e| Secrets::of_auth(&auth).error(explain(&channel, e)))?;
     let credential = dialed.ack.bulk_credential.ok_or(HandshakeError::Protocol(
         "an attach ACK without a bulk credential",
     ))?;
+    // The ACK gave the credential this link sends from now on: it is masked too.
+    let secrets = Secrets::of_auth(&auth).with_credential(&credential);
     endpoint.publish().map_err(|_| HandshakeError::Cancelled)?;
     let control = channel.control();
     let closer = LinkCloser::new(Arc::clone(&control));
     let framed = channel
         .framed_under(&config.timeouts.channel(config.heartbeat), closer.clone())
-        .map_err(HandshakeError::Io)?;
+        .map_err(|e| secrets.error(HandshakeError::Io(e)))?;
     let normal = closer.clone();
     framed.on_normal_end(Box::new(move || normal.end_normally()));
     let ordered_shared = framed.shared();
@@ -916,8 +928,9 @@ fn dial_link(
         ordered: Some((framed.reader, framed.writer)),
         closer,
         control,
-        peer: dialed.peer,
+        peer: secrets.peer(dialed.peer),
         client_id: dialed.ack.client_id,
+        shown_ext: secrets.opt(dialed.ack.ext.clone()),
         ext: dialed.ack.ext,
         link_id: LinkId::of_credential(&credential),
         bulk: Some(BulkDial {
@@ -963,6 +976,8 @@ fn dial_request_on(
         endpoint,
     } = conn;
     let auth = endpoint.auth().ok_or(HandshakeError::NoCredential)?;
+    // As in `dial_link`: the token is masked in every error this returns.
+    let secrets = Secrets::of_auth(&auth);
     let dialed = dial_open(
         &mut channel,
         &auth,
@@ -972,26 +987,35 @@ fn dial_request_on(
         None,
         cancel,
     )
-    .map_err(|e| explain(&channel, e))?;
+    .map_err(|e| secrets.error(explain(&channel, e)))?;
     endpoint.publish().map_err(|_| HandshakeError::Cancelled)?;
     let framed = channel
         .framed(&config.timeouts.channel(config.heartbeat))
-        .map_err(HandshakeError::Io)?;
+        .map_err(|e| secrets.error(HandshakeError::Io(e)))?;
     let closer = framed.closer.clone();
     let peer = dialed.peer.clone();
-    let client = RequestClient::start(framed.reader, framed.writer, framed.closer, dialed.peer)
-        .map_err(HandshakeError::Io)?;
+    let client = RequestClient::start(
+        framed.reader,
+        framed.writer,
+        framed.closer,
+        dialed.peer,
+        secrets.clone(),
+    )
+    .map_err(|e| secrets.error(HandshakeError::Io(e)))?;
     Ok((client, closer, peer))
 }
 
 /// The dialing side of a bulk channel under `link` ([`Link::open_bulk`]).
 pub(crate) fn dial_bulk(link: &Link, ext: Option<&str>) -> Result<BulkChannel, HandshakeError> {
     let bulk = link.bulk.as_ref().ok_or(HandshakeError::NotBulkCapable)?;
+    // The link's token and bulk credential, masked in every text of the peer this returns,
+    // the opening's error included (a QUIC close carries the peer's words).
+    let secrets = Secrets::of_auth(&bulk.auth).with_credential(&bulk.credential);
     let cancel = AttemptCancel::new();
     let mut ch = bulk
         .endpoint
         .connect_more(&cancel)
-        .map_err(HandshakeError::Connect)?;
+        .map_err(|e| HandshakeError::Connect(secrets.connect(e)))?;
     // Adopted before the handshake: a parent that ends meanwhile closes this channel too.
     if !link.closer.adopt(&ch.control()) {
         shutdown_quietly(ch.control().as_ref());
@@ -1023,12 +1047,12 @@ pub(crate) fn dial_bulk(link: &Link, ext: Option<&str>) -> Result<BulkChannel, H
     };
     let ack = checked_line(&open)
         .and_then(|line| io.write_line(&line))
-        .and_then(|()| read_ack(&mut io));
-    let ack = ack.map_err(|e| explain(&ch, e))?;
+        .and_then(|()| read_ack(&mut io, &secrets));
+    let ack = ack.map_err(|e| secrets.error(explain(&ch, e)))?;
     let entry = ch.entry().cloned();
     let framed = ch
         .framed(&config.timeouts.channel(config.heartbeat))
-        .map_err(HandshakeError::Io)?;
+        .map_err(|e| secrets.error(HandshakeError::Io(e)))?;
     if let Some(entry) = entry {
         entry.channel_up(
             Counted::Bulk,
@@ -1043,6 +1067,7 @@ pub(crate) fn dial_bulk(link: &Link, ext: Option<&str>) -> Result<BulkChannel, H
         writer: framed.writer,
         closer: framed.closer,
         peer: link.peer.clone(),
+        shown_ext: secrets.opt(ack.ext.clone()),
         ext: ack.ext,
         _guard: Arc::new(std::sync::Mutex::new(None)),
     })
@@ -1322,6 +1347,7 @@ fn accept_on(
             writer: framed.writer,
             closer: framed.closer,
             peer: parent.peer,
+            shown_ext: ext.clone(),
             ext,
             _guard: guard,
         }));
@@ -1355,6 +1381,7 @@ fn accept_on(
         caps: open.caps.clone(),
         transport: kind,
         local_side: Side::Acceptor,
+        shown: None,
     };
     let greeting = Greeting {
         device_id: config.key.id(),
@@ -1512,6 +1539,7 @@ fn accept_on(
         control,
         peer,
         client_id: accept.client_id,
+        shown_ext: open.ext.clone(),
         ext: open.ext,
         bulk: None,
         link_id,
@@ -1804,6 +1832,7 @@ mod tests {
             caps: Vec::new(),
             transport: TransportKind::Memory,
             local_side: Side::Acceptor,
+            shown: None,
         };
         let mut io = Io {
             ch: &mut acceptor,
@@ -1874,6 +1903,7 @@ mod tests {
             caps: Vec::new(),
             transport: TransportKind::Tcp,
             local_side: Side::Acceptor,
+            shown: None,
         };
         type Step = fn(&mut Io<'_>, &PeerInfo) -> Result<(), HandshakeError>;
         let steps: [(&str, Step); 3] = [
@@ -1952,6 +1982,7 @@ mod tests {
             caps: Vec::new(),
             transport: TransportKind::Tcp,
             local_side: Side::Acceptor,
+            shown: None,
         };
         type Step = fn(&mut Io<'_>, &PeerInfo) -> Result<(), HandshakeError>;
         let steps: [(&str, Step); 3] = [
@@ -1990,7 +2021,7 @@ mod tests {
 
     fn refusal(value: Value) -> HandshakeError {
         match parse_reply(value.to_string().as_bytes()) {
-            Some(Reply::Ack(ack)) => refusal_of(ack),
+            Some(Reply::Ack(ack)) => refusal_of(ack, &Secrets::default()),
             other => panic!("not an ACK: {other:?}"),
         }
     }
@@ -2062,6 +2093,7 @@ mod tests {
             caps: Vec::new(),
             transport: TransportKind::Tcp,
             local_side: Side::Acceptor,
+            shown: None,
         };
         type Step = fn(&mut Io<'_>, &PeerInfo) -> Result<(), HandshakeError>;
         let steps: [(&str, Step); 3] = [

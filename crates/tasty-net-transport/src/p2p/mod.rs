@@ -188,7 +188,7 @@ impl P2pTransport {
         match open_on(&state, cancel) {
             Ok(channel) => Ok(Some((channel, state))),
             Err(OpenError::Closed(error)) => {
-                tracing::debug!(%error, "a shared P2P connection closed: a new one is punched");
+                tracing::debug!(error = %crate::secrets::logged_connect(&error), "a shared P2P connection closed: a new one is punched");
                 Ok(None)
             }
             Err(OpenError::Failed(error)) => Err(error),
@@ -259,7 +259,7 @@ impl P2pTransport {
                 });
             if let Err(error) = follower {
                 // The entry still gets the attempt's history once the connection stands.
-                tracing::debug!(%error, "no thread to follow a P2P attempt");
+                tracing::debug!(error = %crate::secrets::logged_io(&error), "no thread to follow a P2P attempt");
             }
             let connected = self.endpoint.connect_with_cancel(peer, punch);
             *lock(&done.0) = true;

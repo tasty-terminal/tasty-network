@@ -302,7 +302,7 @@ impl ConnState {
             });
         if let Err(error) = spawned {
             // The connection's thread still closes it, at its next wake.
-            tracing::debug!(%error, "no thread for the P2P drain timer");
+            tracing::debug!(error = %crate::secrets::logged_io(&error), "no thread for the P2P drain timer");
         }
     }
 
@@ -455,7 +455,7 @@ pub(crate) fn watch(state: Arc<ConnState>, queue: Option<Weak<Queue>>, poll: Dur
         .spawn(move || run(&watched, queue.as_ref(), poll));
     if let Err(error) = spawned {
         // Without its thread nobody takes its streams or closes it when idle: close it now.
-        tracing::debug!(%error, "no thread for a P2P connection");
+        tracing::debug!(error = %crate::secrets::logged_io(&error), "no thread for a P2P connection");
         state.close(P2pCloseReason::Closed);
         state.mark_ended();
         state.end_entry();
@@ -573,6 +573,7 @@ mod tests {
                 caps: Vec::new(),
                 transport: TransportKind::P2p,
                 local_side: self.side,
+                shown: None,
             };
             let link_id = LinkId::of_credential(&[n; 32]);
             self.entry

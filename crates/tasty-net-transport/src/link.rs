@@ -82,7 +82,13 @@ impl LinkTimeouts {
 }
 
 /// The peer as the handshake proved it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// [`PeerInfo::instance_id`] and [`PeerInfo::caps`] are the texts the peer sent, for the
+/// consumer's checks. The peer may have put this end's secrets into them
+/// (docs/design/transport.md "상대 글의 비밀 가림"): `Debug`, the connection list and its
+/// events show [`PeerInfo::shown_instance_id`] and [`PeerInfo::shown_caps`] instead, with
+/// them masked, and so should whatever this end writes out (logs, screens, records).
+#[derive(Clone)]
 pub struct PeerInfo {
     pub(crate) device_id: DeviceId,
     pub(crate) instance_id: String,
@@ -90,6 +96,44 @@ pub struct PeerInfo {
     pub(crate) caps: Vec<String>,
     pub(crate) transport: TransportKind,
     pub(crate) local_side: Side,
+    /// The instance ID and capability names with this end's secrets masked, when masking
+    /// changed them; `None` shows them as they are.
+    pub(crate) shown: Option<Box<ShownPeer>>,
+}
+
+/// The texts of a [`PeerInfo`] as they are shown.
+#[derive(Clone)]
+pub(crate) struct ShownPeer {
+    pub(crate) instance_id: String,
+    pub(crate) caps: Vec<String>,
+}
+
+impl PartialEq for PeerInfo {
+    /// The peers' own values; the shown forms follow from them and the secrets of each end.
+    fn eq(&self, other: &Self) -> bool {
+        self.device_id == other.device_id
+            && self.instance_id == other.instance_id
+            && self.holder == other.holder
+            && self.caps == other.caps
+            && self.transport == other.transport
+            && self.local_side == other.local_side
+    }
+}
+
+impl Eq for PeerInfo {}
+
+impl fmt::Debug for PeerInfo {
+    /// The shown instance ID and capability names, with this end's secrets masked.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PeerInfo")
+            .field("device_id", &self.device_id)
+            .field("instance_id", &self.shown_instance_id())
+            .field("holder", &self.holder)
+            .field("caps", &self.shown_caps())
+            .field("transport", &self.transport)
+            .field("local_side", &self.local_side)
+            .finish()
+    }
 }
 
 impl PeerInfo {
@@ -98,9 +142,22 @@ impl PeerInfo {
         self.device_id
     }
 
-    /// The peer's instance ID.
+    /// The peer's instance ID as it sent it, for checks (the same peer, the consumer's
+    /// rules). Show [`PeerInfo::shown_instance_id`] instead.
     pub fn instance_id(&self) -> &str {
         &self.instance_id
+    }
+
+    /// The instance ID with this end's secrets masked, for logs, screens and records.
+    pub fn shown_instance_id(&self) -> &str {
+        self.shown
+            .as_ref()
+            .map_or(self.instance_id.as_str(), |s| s.instance_id.as_str())
+    }
+
+    /// The capability names with this end's secrets masked, for logs, screens and records.
+    pub fn shown_caps(&self) -> &[String] {
+        self.shown.as_ref().map_or(&self.caps, |s| &s.caps)
     }
 
     /// The holder of an attach link; `None` for a request channel.
@@ -108,7 +165,8 @@ impl PeerInfo {
         self.holder
     }
 
-    /// The peer's capability names.
+    /// The peer's capability names as it sent them, for checks. Show
+    /// [`PeerInfo::shown_caps`] instead.
     pub fn caps(&self) -> &[String] {
         &self.caps
     }
@@ -159,6 +217,8 @@ pub struct Link {
     pub(crate) peer: PeerInfo,
     pub(crate) client_id: Option<u32>,
     pub(crate) ext: Option<String>,
+    /// `ext` with this end's secrets masked.
+    pub(crate) shown_ext: Option<String>,
     pub(crate) bulk: Option<BulkDial>,
     /// The ID both ends compute from the bulk credential.
     pub(crate) link_id: LinkId,
@@ -212,9 +272,16 @@ impl Link {
         self.client_id
     }
 
-    /// The domain `ext`: on the dialer the success ACK's, on the accepting end the request's.
+    /// The domain `ext`: on the dialer the success ACK's, on the accepting end the request's,
+    /// as the peer sent it, for the consumer's checks. Show [`Link::shown_ext`] instead.
     pub fn ext(&self) -> Option<&str> {
         self.ext.as_deref()
+    }
+
+    /// [`Link::ext`] with this end's secrets masked, for logs, screens and records
+    /// (docs/design/transport.md "상대 글의 비밀 가림").
+    pub fn shown_ext(&self) -> Option<&str> {
+        self.shown_ext.as_deref()
     }
 
     /// Why the QUIC connection under the link was closed, once it was closed with a code
@@ -248,6 +315,8 @@ pub struct BulkChannel {
     pub closer: LinkCloser,
     pub(crate) peer: PeerInfo,
     pub(crate) ext: Option<String>,
+    /// `ext` with this end's secrets masked.
+    pub(crate) shown_ext: Option<String>,
     /// The consumer's registration guard; the parent's end drops it too.
     pub(crate) _guard: Arc<GuardSlot>,
 }
@@ -256,7 +325,7 @@ impl fmt::Debug for BulkChannel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BulkChannel")
             .field("peer", &self.peer)
-            .field("ext", &self.ext)
+            .field("ext", &self.shown_ext)
             .finish_non_exhaustive()
     }
 }
@@ -267,9 +336,15 @@ impl BulkChannel {
         &self.peer
     }
 
-    /// The domain `ext`: on the dialer the success ACK's, on the accepting end the request's.
+    /// The domain `ext`: on the dialer the success ACK's, on the accepting end the request's,
+    /// as the peer sent it, for the consumer's checks. Show [`BulkChannel::shown_ext`] instead.
     pub fn ext(&self) -> Option<&str> {
         self.ext.as_deref()
+    }
+
+    /// [`BulkChannel::ext`] with this end's secrets masked, for logs, screens and records.
+    pub fn shown_ext(&self) -> Option<&str> {
+        self.shown_ext.as_deref()
     }
 }
 
@@ -287,6 +362,7 @@ mod tests {
             caps: Vec::new(),
             transport: TransportKind::Memory,
             local_side: Side::Dialer,
+            shown: None,
         }
     }
 
@@ -327,6 +403,7 @@ mod tests {
             peer: peer(),
             client_id: None,
             ext: None,
+            shown_ext: None,
             bulk: None,
             link_id: LinkId::of_credential(&[0; 32]),
             _guard: None,
@@ -381,9 +458,11 @@ mod tests {
                 caps: Vec::new(),
                 transport: TransportKind::Memory,
                 local_side: Side::Dialer,
+                shown: None,
             },
             client_id: None,
             ext: None,
+            shown_ext: None,
             bulk: None,
             link_id: LinkId::of_credential(&[0; 32]),
             _guard: None,
@@ -423,6 +502,7 @@ mod tests {
             peer: peer(),
             client_id: None,
             ext: None,
+            shown_ext: None,
             bulk: None,
             link_id: LinkId::of_credential(&[0; 32]),
             _guard: None,

@@ -19,6 +19,7 @@ use crate::channel::{ChannelReader, ChannelWriter, ReadError};
 use crate::end::LinkCloser;
 use crate::link::PeerInfo;
 use crate::lock::lock;
+use crate::secrets::Secrets;
 
 /// The accepting consumer's request handling.
 pub trait RequestHandler: Send + Sync {
@@ -132,17 +133,20 @@ impl fmt::Debug for RequestClient {
 }
 
 impl RequestClient {
+    /// The client over a channel the handshake opened. The peer's `error` values come with
+    /// `secrets` (what the handshake sent) masked.
     pub(crate) fn start(
         reader: ChannelReader,
         writer: ChannelWriter,
         closer: LinkCloser,
         peer: PeerInfo,
+        secrets: Secrets,
     ) -> io::Result<Self> {
         let pending = Arc::new(Mutex::new(Pending::default()));
         let routes = Arc::clone(&pending);
         let reader = std::thread::Builder::new()
             .name("tasty-net-request".into())
-            .spawn(move || route_answers(reader, &routes))?;
+            .spawn(move || route_answers(reader, &routes, &secrets))?;
         Ok(Self {
             writer: Mutex::new(writer),
             pending,
@@ -194,7 +198,7 @@ impl RequestClient {
     }
 }
 
-fn route_answers(mut reader: ChannelReader, pending: &Mutex<Pending>) {
+fn route_answers(mut reader: ChannelReader, pending: &Mutex<Pending>, secrets: &Secrets) {
     let failure = loop {
         match reader.read_frame() {
             Ok(frame) if frame.tag == StreamTag::Control => {
@@ -212,7 +216,7 @@ fn route_answers(mut reader: ChannelReader, pending: &Mutex<Pending>) {
                     {
                         Err(RequestError::ResponseTooLarge)
                     }
-                    (None, Some(error)) => Err(RequestError::Remote(error.clone())),
+                    (None, Some(error)) => Err(RequestError::Remote(secrets.value(error.clone()))),
                     (Some(result), None) => Ok(result.clone()),
                     (Some(_), Some(_)) => Err(RequestError::Protocol(
                         "an answer with both result and error",
@@ -342,12 +346,20 @@ mod tests {
             caps: Vec::new(),
             transport: TransportKind::Memory,
             local_side: Side::Dialer,
+            shown: None,
         }
     }
 
     fn client_on(raw: RawChannel) -> RequestClient {
         let framed = raw.framed(&ChannelConfig::default()).expect("framed");
-        RequestClient::start(framed.reader, framed.writer, framed.closer, peer()).expect("start")
+        RequestClient::start(
+            framed.reader,
+            framed.writer,
+            framed.closer,
+            peer(),
+            Secrets::default(),
+        )
+        .expect("start")
     }
 
     /// Answers the first request on `raw` with `answer` (its `id` filled in).

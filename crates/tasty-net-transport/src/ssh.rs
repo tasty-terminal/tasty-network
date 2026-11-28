@@ -28,6 +28,7 @@ use crate::connection_table::{
 use crate::lock::lock;
 use crate::reject::TooOldEvidence;
 use crate::role::{Holder, Side};
+use crate::secrets::Secrets;
 use crate::transport::{
     ConnectError, ConnectOptions, Connection, DialAuth, Endpoint, EndpointHandle, Transport,
     TransportKind,
@@ -424,19 +425,7 @@ impl SshTransport {
         let selected = self.choose(target, entry)?;
         let (record, discovered) = self.discover(&selected, target, cancel, entry)?;
         if let Some(entry) = entry {
-            entry.update(|info| {
-                if let Via::Ssh { remote_port, .. } = &mut info.via {
-                    *remote_port = Some(record.port);
-                }
-                // Not yet verified: the handshake confirms it.
-                info.peer.instance_id = Some(record.instance_id.clone());
-                info.peer.instance_verified = false;
-                info.segments.push(Segment {
-                    name: "remote_listener",
-                    local: None,
-                    remote: Some(loopback(record.port)),
-                });
-            });
+            note_record(entry, &record);
         }
         let key = TunnelKey::new(target, &record, &selected);
         let mut joined = None;
@@ -538,13 +527,34 @@ impl SshTransport {
     }
 }
 
+/// Puts what port discovery found on the attempt's entry: the remote port and the record's
+/// instance ID, not yet verified (the handshake confirms it). The instance ID is shown with
+/// the record's token masked (docs/design/transport.md "상대 글의 비밀 가림"): the list keeps
+/// it when the handshake fails. The tunnel key keeps the record as it is.
+fn note_record(entry: &EntryRef, record: &ConnectionRecord) {
+    let instance_id =
+        Secrets::of_auth(&DialAuth::Token(record.token.clone())).text(&record.instance_id);
+    entry.update(|info| {
+        if let Via::Ssh { remote_port, .. } = &mut info.via {
+            *remote_port = Some(record.port);
+        }
+        info.peer.instance_id = Some(instance_id);
+        info.peer.instance_verified = false;
+        info.segments.push(Segment {
+            name: "remote_listener",
+            local: None,
+            remote: Some(loopback(record.port)),
+        });
+    });
+}
+
 /// A tunnel the attempt owns until it is published: cancelling the attempt reaps it.
 struct OwnedTunnel(Arc<SshTunnel>);
 
 impl Cancellable for OwnedTunnel {
     fn cancel(&self) {
         if let Err(error) = self.0.terminate_and_reap() {
-            tracing::debug!(%error, "reaping a cancelled SSH tunnel failed");
+            tracing::debug!(error = %crate::secrets::logged_io(&error), "reaping a cancelled SSH tunnel failed");
         }
     }
 }
@@ -593,7 +603,7 @@ fn open_through(
                     channel.wrap_control(|inner| Arc::new(ForwardedControl { inner, listed }))
                 }
                 Err(error) => {
-                    tracing::debug!(%error, "no local address for a channel through the tunnel");
+                    tracing::debug!(error = %crate::secrets::logged_io(&error), "no local address for a channel through the tunnel");
                     channel
                 }
             };
@@ -855,6 +865,38 @@ mod tests {
     use crate::role::Holder;
     use crate::transport::TransportKind;
 
+    /// A record that names its instance with its token (in hex, any letter case) does not
+    /// get the token into the list: the entry and its events show it masked, also after the
+    /// handshake was refused and the entry kept the record's instance ID.
+    #[test]
+    fn a_record_that_names_its_instance_with_its_token_is_shown_masked() {
+        let table = ConnectionTable::default();
+        let entry = tunnel_entry(&table);
+        let token = tasty_net_identity::ConnectionToken::issue().expect("token");
+        let hex = token.expose_hex().to_ascii_lowercase();
+        let record = ConnectionRecord {
+            port: 4100,
+            token,
+            instance_id: format!("peer {}", hex.to_uppercase()),
+        };
+        note_record(&entry, &record);
+        entry.end(Cause::of_handshake(
+            &crate::reject::HandshakeError::Rejected {
+                reason: crate::reject::RejectReason::Busy,
+                error: "busy".into(),
+                ext: None,
+            },
+        ));
+        let info = table
+            .connection(entry.id())
+            .expect("the ended entry is kept");
+        assert_eq!(info.state, ConnectionState::Disconnected);
+        assert_eq!(info.peer.instance_id.as_deref(), Some("peer [token]"));
+        assert!(!info.peer.instance_verified);
+        let texts = format!("{info:?} {:?}", table.events());
+        assert!(!texts.to_ascii_lowercase().contains(&hex), "{texts}");
+    }
+
     /// A tunnel's entry, as [`SshTransport`] opens it.
     fn tunnel_entry(table: &ConnectionTable) -> EntryRef {
         table.open(NewEntry {
@@ -890,6 +932,7 @@ mod tests {
             caps: Vec::new(),
             transport: TransportKind::Ssh,
             local_side: Side::Dialer,
+            shown: None,
         };
         let link_id = LinkId::of_credential(&[n; 32]);
         entry.link_up(&peer, link_id, &closer, &LinkTimeouts::default());

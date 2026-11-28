@@ -360,7 +360,7 @@ impl CloserWatch {
 /// Closes a channel both ways, logging instead of failing: the socket may already be gone.
 pub(crate) fn shutdown_quietly(channel: &dyn ChannelControl) {
     if let Err(error) = channel.shutdown_and_wake() {
-        tracing::debug!(%error, "closing a channel both ways failed");
+        tracing::debug!(error = %crate::secrets::logged_io(&error), "closing a channel both ways failed");
     }
 }
 
