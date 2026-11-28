@@ -258,6 +258,13 @@ impl Events {
         })
     }
 
+    /// Run `f` with the queue locked: a push in another thread waits until `f` returns.
+    #[cfg(test)]
+    pub(crate) fn held<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _q = self.lock();
+        f()
+    }
+
     /// Every queued event, oldest first.
     pub(crate) fn drain(&self) -> Vec<P2pEvent> {
         let mut q = self.lock();

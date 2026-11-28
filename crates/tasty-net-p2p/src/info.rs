@@ -382,21 +382,26 @@ impl Tracked {
         lock(&self.rec).info.state
     }
 
-    /// Move to `to`. `Closed` also stops tracking.
+    /// Move to `to`. `Closed` also stops tracking: the record leaves the list before its
+    /// `Closed` event is queued, so a caller that got the event no longer finds it in the
+    /// list. The list stays locked until the event is queued, so a reader of the list (the
+    /// endpoint's end in `Tracker::close_attempts`) comes after the event (the lock order
+    /// is the record, then the list, then the queue).
     pub(crate) fn to(&self, to: AttemptPhase, cause: Cause) {
-        {
-            let mut r = lock(&self.rec);
-            if r.info.state == AttemptPhase::Closed {
-                return;
-            }
-            let from = r.info.state;
-            self.record(&mut r, Some(from), to, cause);
-            if to != AttemptPhase::Closed {
-                return;
-            }
-            r.conn = None;
+        let mut r = lock(&self.rec);
+        if r.info.state == AttemptPhase::Closed {
+            return;
         }
-        lock(&self.tracker.records).remove(&self.id);
+        let from = r.info.state;
+        if to != AttemptPhase::Closed {
+            self.record(&mut r, Some(from), to, cause);
+            return;
+        }
+        r.conn = None;
+        let mut list = lock(&self.tracker.records);
+        list.remove(&self.id);
+        self.record(&mut r, Some(from), to, cause);
+        drop(list);
     }
 
     /// Change the values.
@@ -466,6 +471,123 @@ mod tests {
             .collect();
         assert_eq!(history, events);
         t.to(AttemptPhase::Closed, Cause::named("cancelled"));
+        assert!(tracker.snapshot().is_empty());
+    }
+
+    /// The `Closed` event is queued only after the attempt left the list: while this test
+    /// holds the list, the closing thread can not get the event out, and once the event is
+    /// out the list no longer has the attempt.
+    #[test]
+    fn the_closed_event_comes_after_the_attempt_left_the_list() {
+        let events = Arc::new(Events::new(16));
+        let tracker = Arc::new(Tracker::new(events.clone(), 16));
+        let peer = tasty_net_identity::DeviceKey::from_seed([7; 32]).id();
+        let t = tracker.start(
+            Side::Dialer,
+            peer,
+            AttemptPhase::Requesting,
+            Cause::named("connect_called"),
+            |_| {},
+        );
+        let closed = |e: &P2pEvent| {
+            matches!(
+                e,
+                P2pEvent::Transition {
+                    to: Phase::Attempt(AttemptPhase::Closed),
+                    ..
+                }
+            )
+        };
+        assert_eq!(events.drain().len(), 1);
+        let early = std::thread::scope(|s| {
+            let list = lock(&tracker.records);
+            let closer = s.spawn(|| t.to(AttemptPhase::Closed, Cause::named("cancelled")));
+            let wait = Duration::from_millis(500);
+            let early = events.next(wait).ok().flatten();
+            if early.is_some() {
+                assert!(
+                    !list.contains_key(&t.id),
+                    "the Closed event came while the attempt was still in the list"
+                );
+            }
+            drop(list);
+            closer.join().expect("the closing thread");
+            early
+        });
+        let got: Vec<_> = early.into_iter().chain(events.drain()).collect();
+        assert!(got.len() == 1 && got.iter().all(closed), "{got:?}");
+        assert!(tracker.snapshot().is_empty());
+    }
+
+    /// The endpoint's end (`close_attempts`, then `Off` and the end of the queue) while another
+    /// thread is closing an attempt: the end waits for that attempt's `Closed` event, so the
+    /// event is queued before `Off` and a reader that stops at the end does not miss it. The
+    /// closing thread is held at its event by holding the queue, after it took the attempt out
+    /// of the list.
+    #[test]
+    fn the_end_of_the_endpoint_comes_after_a_closed_event_in_progress() {
+        let events = Arc::new(Events::new(16));
+        let tracker = Arc::new(Tracker::new(events.clone(), 16));
+        let peer = tasty_net_identity::DeviceKey::from_seed([7; 32]).id();
+        let t = tracker.start(
+            Side::Dialer,
+            peer,
+            AttemptPhase::Requesting,
+            Cause::named("connect_called"),
+            |_| {},
+        );
+        assert_eq!(events.drain().len(), 1);
+        let off = P2pEvent::Transition {
+            subject: Subject::Endpoint,
+            from: Some(Phase::Endpoint(EndpointPhase::Registered)),
+            to: Phase::Endpoint(EndpointPhase::Off),
+            cause: Cause::named("disabled"),
+            at: SystemTime::now(),
+            nat: None,
+        };
+        let (ended_tx, ended_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            events.held(|| {
+                s.spawn(|| t.to(AttemptPhase::Closed, Cause::named("cancelled")));
+                // The closing thread took the list (it holds it until its event is queued) or
+                // already took the attempt out of it.
+                let until = Instant::now() + Duration::from_secs(10);
+                loop {
+                    match tracker.records.try_lock() {
+                        Ok(list) if !list.contains_key(&t.id) => break,
+                        Err(std::sync::TryLockError::WouldBlock) => break,
+                        _ => {}
+                    }
+                    assert!(Instant::now() < until, "the closing thread did not start");
+                    std::thread::yield_now();
+                }
+                let (tracker, events, off) = (&tracker, &events, off.clone());
+                let ended_tx = ended_tx.clone();
+                s.spawn(move || {
+                    tracker.close_attempts(&Cause::named("endpoint_off"));
+                    let _sent = ended_tx.send(());
+                    events.push(off);
+                    events.end();
+                });
+                assert!(
+                    ended_rx.recv_timeout(Duration::from_millis(500)).is_err(),
+                    "the end went past the attempts before the Closed event was queued"
+                );
+            });
+        });
+        let got = events.drain();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(
+            matches!(
+                got[0],
+                P2pEvent::Transition {
+                    to: Phase::Attempt(AttemptPhase::Closed),
+                    ..
+                }
+            ),
+            "{got:?}"
+        );
+        assert_eq!(got[1], off);
         assert!(tracker.snapshot().is_empty());
     }
 }
