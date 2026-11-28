@@ -987,8 +987,8 @@ fn in_async_context(error: &(dyn std::error::Error + 'static)) -> bool {
 }
 
 /// Another channel on a shared connection, asked for in an async task, is refused there as
-/// `tasty-net-p2p` refuses its blocking calls, though its open waits on a thread of its own;
-/// outside it opens.
+/// `tasty-net-p2p` refuses its blocking calls, before its open waits on anything; outside it
+/// opens.
 #[test]
 fn a_channel_asked_for_in_an_async_task_is_refused() {
     let pair = Pair::start(86, Mode::Echo);
@@ -1014,8 +1014,8 @@ fn a_channel_asked_for_in_an_async_task_is_refused() {
 }
 
 /// A connect whose channel on the shared connection fails for a reason other than the
-/// connection's end (here a call in an async task; a thread that cannot start is the same path)
-/// returns that error: it punches no new connection and starts no entry for one.
+/// connection's end (here a call in an async task) returns that error: it punches no new
+/// connection and starts no entry for one.
 #[test]
 fn a_failed_channel_on_a_live_shared_connection_is_the_connects_error() {
     let pair = Pair::start(92, Mode::Echo);

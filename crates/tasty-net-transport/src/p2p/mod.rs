@@ -171,8 +171,8 @@ impl P2pTransport {
 
     /// A new channel on the shared connection to `peer`, if there is one. A shared connection
     /// that closed meanwhile is passed over for a new one (`None`); any other failure of the
-    /// open (the attempt's cancel, a call in an async task, no thread for the open) is the
-    /// attempt's, as it is for [`EndpointHandle::connect_more`].
+    /// open (the attempt's cancel, a call in an async task) is the attempt's, as it is for
+    /// [`EndpointHandle::connect_more`].
     fn reuse(
         &self,
         peer: &DeviceId,
@@ -307,8 +307,8 @@ enum OpenError {
     /// The connection was closed then: no place for a channel, or the open itself failed on
     /// a connection that had ended.
     Closed(ConnectError),
-    /// Any other failure (the attempt's cancel, a call in an async task, no thread for the
-    /// open, an open that failed on a live connection) is the attempt's.
+    /// Any other failure (the attempt's cancel, a call in an async task, an open that failed
+    /// on a live connection) is the attempt's.
     Failed(ConnectError),
 }
 
@@ -319,8 +319,8 @@ impl OpenError {
         }
     }
 
-    /// The failure of an open that ran on its thread, with whether the connection had ended
-    /// while the channel's slot was still held.
+    /// The failure of an open that ran, with whether the connection had ended while the
+    /// channel's slot was still held.
     fn of_open(error: ConnectError, ended: bool) -> Self {
         match error {
             ConnectError::Cancelled => Self::Failed(error),
@@ -539,8 +539,8 @@ mod tests {
 
     /// An open that ran and failed is the connection's close only when the connection had
     /// ended while the channel's slot still held it; the attempt's cancel never is. A failure
-    /// before the open ran (a call in an async task, no thread) never reaches this judgement:
-    /// `open_on` gives it as the attempt's.
+    /// before the open ran (a call in an async task) never reaches this judgement: `open_on`
+    /// gives it as the attempt's.
     #[test]
     fn a_failed_open_is_a_closed_connection_only_if_it_had_ended() {
         let failed = || ConnectError::Io(io::Error::other("the open failed"));

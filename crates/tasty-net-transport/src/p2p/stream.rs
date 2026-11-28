@@ -26,7 +26,7 @@ use crate::channel::{ChannelControl, RawChannel};
 use crate::lock::lock;
 use crate::transport::{ConnectError, TransportKind};
 
-use super::conn::{ChannelSlot, ConnSide};
+use super::conn::{ChannelSlot, ConnSide, PunchCancel};
 
 /// The application code a reset or a stop carries. The peer decides nothing by it: a reset
 /// read is `ConnectionReset`, a stopped write `BrokenPipe`, whatever the code.
@@ -373,58 +373,52 @@ pub(crate) fn channel(
     .keep_alive(Arc::new(ChannelHold { stream: shared }))
 }
 
-/// Opens a stream on `conn`, under `cancel`.
+/// Starts a stream open on `conn` under `cancel`: the attempt's cancel ends the open's wait
+/// while the peer allows no more streams (`quic.max_bidi_streams`), through the signal of
+/// `tasty-net-p2p`'s `open_bi_with_cancel`. The open runs on the caller's thread
+/// ([`PendingOpen::wait`]), so nothing is left waiting once the cancel came.
 ///
-/// `tasty-net-p2p`'s `open_bi` waits without a limit while the peer allows no more streams
-/// (`quic.max_bidi_streams`) and takes no cancel, so it runs on a thread of its own and the
-/// cancel ends the wait here. A stream that opens after its attempt was cancelled is refused at
-/// once; the thread ends with the open, which the connection's close ends too. Without a thread
-/// for it the open fails with the error of the thread's start.
-///
-/// A failure here comes before the open ran (a call in an async task, the attempt's cancel, no
-/// thread); [`PendingOpen::wait`] gives the open's own result.
+/// A failure here comes before the open ran (a call in an async task, the attempt's cancel);
+/// [`PendingOpen::wait`] gives the open's own result.
 pub(crate) fn start_open(
     conn: &P2pConnection,
     cancel: &AttemptCancel,
 ) -> Result<PendingOpen, ConnectError> {
     if in_async_task(conn) {
-        // The open waits on another thread, which `tasty-net-p2p` would not refuse: refused
-        // here as it refuses its own blocking calls (docs/design/transport.md "동기·비동기 경계").
+        // Refused as `tasty-net-p2p` refuses its own blocking calls (docs/design/transport.md
+        // "동기·비동기 경계"), before the attempt's cancel holds anything of it.
         return Err(ConnectError::P2p(P2pError::InAsyncContext));
     }
-    let opening = Arc::new(Opening::default());
+    let signal = P2pCancel::new();
     let registration = cancel
-        .register(Arc::clone(&opening) as Arc<dyn Cancellable>)
+        .register(Arc::new(PunchCancel(signal.clone())) as Arc<dyn Cancellable>)
         .map_err(|_| ConnectError::Cancelled)?;
-    let spawned = {
-        let opening = Arc::clone(&opening);
-        let conn = conn.clone();
-        std::thread::Builder::new()
-            .name("p2p-open".into())
-            .spawn(move || opening.opened(conn.open_bi()))
-    };
-    if let Err(error) = spawned {
-        // Waiting here would be a wait the cancel cannot end: the attempt fails instead, and
-        // the connection stays for the channels it carries.
-        tracing::debug!(%error, "no thread for a P2P stream open");
-        return Err(ConnectError::Io(error));
-    }
     Ok(PendingOpen {
-        opening,
+        conn: conn.clone(),
+        signal,
         _registration: registration,
     })
 }
 
-/// A stream open that runs on its thread (from [`start_open`]).
+/// A stream open under an attempt's cancel (from [`start_open`]).
 pub(crate) struct PendingOpen {
-    opening: Arc<Opening>,
+    conn: P2pConnection,
+    signal: P2pCancel,
     _registration: Registration,
 }
 
 impl PendingOpen {
-    /// Waits for the open or the attempt's cancel, whichever comes first.
+    /// Opens the stream, or ends with the attempt's cancel, whichever comes first. A stream that
+    /// opened as the cancel came is refused.
     pub(crate) fn wait(self) -> Result<P2pStream, ConnectError> {
-        self.opening.wait()
+        let opened = self.conn.open_bi_with_cancel(None, &self.signal);
+        if self.signal.is_cancelled() {
+            if let Ok(stream) = opened {
+                refuse(stream);
+            }
+            return Err(ConnectError::Cancelled);
+        }
+        opened.map_err(ConnectError::Io)
     }
 }
 
@@ -441,66 +435,6 @@ pub(crate) fn is_in_async_context(error: &io::Error) -> bool {
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<P2pError>())
         .is_some_and(|inner| matches!(inner, P2pError::InAsyncContext))
-}
-
-/// One stream open waiting on its thread.
-#[derive(Default)]
-struct Opening {
-    state: Mutex<OpenState>,
-    changed: Condvar,
-}
-
-#[derive(Default)]
-struct OpenState {
-    result: Option<io::Result<P2pStream>>,
-    /// The attempt was cancelled: nobody takes the result any more.
-    cancelled: bool,
-}
-
-impl Opening {
-    /// The open's result, from its thread.
-    fn opened(&self, result: io::Result<P2pStream>) {
-        let mut state = lock(&self.state);
-        if state.cancelled {
-            drop(state);
-            if let Ok(stream) = result {
-                refuse(stream);
-            }
-            return;
-        }
-        state.result = Some(result);
-        drop(state);
-        self.changed.notify_all();
-    }
-
-    /// Waits for the open or the cancel, whichever comes first.
-    fn wait(&self) -> Result<P2pStream, ConnectError> {
-        let mut state = lock(&self.state);
-        loop {
-            if state.cancelled {
-                let late = state.result.take();
-                drop(state);
-                if let Some(Ok(stream)) = late {
-                    refuse(stream);
-                }
-                return Err(ConnectError::Cancelled);
-            }
-            if let Some(result) = state.result.take() {
-                return result.map_err(ConnectError::Io);
-            }
-            state = self
-                .changed
-                .wait(state)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-    }
-}
-
-impl Cancellable for Opening {
-    fn cancel(&self) {
-        lock(&self.state).cancelled = true;
-        self.changed.notify_all();
-    }
 }
 
 /// A channel on `conn`, which was closed with `reason` before its first stream: every read

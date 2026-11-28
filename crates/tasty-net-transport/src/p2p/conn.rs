@@ -352,7 +352,8 @@ impl Cancellable for OwnedConn {
     }
 }
 
-/// The cancel of a punch in progress.
+/// The `tasty-net-p2p` signal an attempt's cancel sets: of a punch in progress, or of a stream
+/// open that waits.
 pub(crate) struct PunchCancel(pub(crate) tasty_net_p2p::P2pCancel);
 
 impl Cancellable for PunchCancel {
