@@ -231,7 +231,14 @@ impl Tracker {
         }
     }
 
-    /// Start tracking an attempt in `phase`.
+    /// Start tracking an attempt in `phase`. The attempt enters the list before its first event
+    /// is queued, so when the event is queued the list shows the attempt. The queue is a
+    /// history: a caller that reads the event later may find the list past it (the attempt
+    /// already left with a `Closed`, which is queued after the first event and may be dropped
+    /// by the queue's limit). The list stays locked
+    /// until the event is queued, so the endpoint's end ([`Tracker::close_attempts`]) either
+    /// sees the attempt with its first event already queued or comes before it (the lock order
+    /// is the record, then the list, then the queue).
     pub(crate) fn start(
         self: &Arc<Self>,
         side: Side,
@@ -276,8 +283,12 @@ impl Tracker {
             rec,
             tracker: self.clone(),
         };
-        t.record(&mut lock(&t.rec), None, phase, cause);
-        lock(&self.records).insert(id, t.rec.clone());
+        let mut r = lock(&t.rec);
+        let mut list = lock(&self.records);
+        list.insert(id, Arc::clone(&t.rec));
+        t.record(&mut r, None, phase, cause);
+        drop(list);
+        drop(r);
         t
     }
 
@@ -382,9 +393,10 @@ impl Tracked {
         lock(&self.rec).info.state
     }
 
-    /// Move to `to`. `Closed` also stops tracking: the record leaves the list before its
-    /// `Closed` event is queued, so a caller that got the event no longer finds it in the
-    /// list. The list stays locked until the event is queued, so a reader of the list (the
+    /// Move to `to`. The list shows a transition when its event is queued. `Closed` also stops
+    /// tracking: the record leaves the list before its `Closed` event is queued and does not
+    /// come back, so a caller that read the event no longer finds it in the list. The list
+    /// stays locked until the event is queued, so a reader of the list (the
     /// endpoint's end in `Tracker::close_attempts`) comes after the event (the lock order
     /// is the record, then the list, then the queue).
     pub(crate) fn to(&self, to: AttemptPhase, cause: Cause) {
@@ -589,5 +601,51 @@ mod tests {
         );
         assert_eq!(got[1], off);
         assert!(tracker.snapshot().is_empty());
+    }
+
+    /// The first event of an attempt is queued only after the attempt is in the list: while
+    /// this test holds the list, the starting thread can not queue its first event, and once
+    /// the event is queued the list has the attempt (nothing else moves it in this test).
+    #[test]
+    fn the_first_event_is_queued_after_the_attempt_is_in_the_list() {
+        let events = Arc::new(Events::new(16));
+        let tracker = Arc::new(Tracker::new(events.clone(), 16));
+        let peer = tasty_net_identity::DeviceKey::from_seed([7; 32]).id();
+        let first = u64::MIN;
+        let (early, t) = std::thread::scope(|s| {
+            let list = lock(&tracker.records);
+            let starter = s.spawn(|| {
+                tracker.start(
+                    Side::Dialer,
+                    peer,
+                    AttemptPhase::Requesting,
+                    Cause::named("connect_called"),
+                    |_| {},
+                )
+            });
+            let wait = Duration::from_millis(500);
+            let early = events.next(wait).ok().flatten();
+            assert!(
+                early.is_none() || list.contains_key(&first),
+                "the first event was queued while the attempt was not in the list: {early:?}"
+            );
+            drop(list);
+            (early, starter.join().expect("the starting thread"))
+        });
+        assert_eq!(t.id, first);
+        let got: Vec<_> = early.into_iter().chain(events.drain()).collect();
+        assert!(
+            matches!(
+                got[..],
+                [P2pEvent::Transition {
+                    from: None,
+                    to: Phase::Attempt(AttemptPhase::Requesting),
+                    ..
+                }]
+            ),
+            "{got:?}"
+        );
+        let listed: Vec<_> = tracker.snapshot().iter().map(|i| i.id).collect();
+        assert_eq!(listed, [first]);
     }
 }
