@@ -36,6 +36,8 @@ send hello
 
 `--ssh-port`, `--identity <키 파일>`, `--option Key=Value`(여러 번)는 `ssh` 옵션으로 넘어간다. `--read-timeout-ms`는 링크의 읽기 timeout이다(기본 30000, 두 바이너리에 같은 값을 준다).
 
+`demo-dialer`의 `--ssh-setting <키>=<값>`(여러 번)은 `tasty-net-ssh`의 텍스트 설정 하나를 정한다(`SshSettings::set_text`). 예: `--ssh-setting embedded.system_config_file=<파일>`. 내장 백엔드가 읽을 설정 파일을 호스트의 것 대신 주는 데 쓴다. 시험은 이것으로 내장 백엔드를 호스트 `ssh_config`에서 떼어 놓는다([CI와 시험 환경](design/testing.md#모바일-cross-check와-내장-ssh-백엔드-시험)).
+
 끊기와 재연결:
 
 - 터널 끊기: `dialer ssh-spawned pid=<PID> role=tunnel` 줄의 PID를 끝낸다(`kill <PID>`, Windows `taskkill /F /PID <PID>`). dialer가 `dialer lost failure=peer_closed`를 찍고, backoff 뒤 새 터널로 `dialer connected ... tunnel_pid=<새 PID>`를 찍는다. 서버는 `server released client=1 live=0`, `server attached client=2 live=1`을 찍는다.
