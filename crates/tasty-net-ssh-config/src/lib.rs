@@ -35,6 +35,12 @@ mod scaled;
 pub mod settings;
 
 pub use hostfile::{HostKeyEntry, HostKeyQuery, HostKeyVerdict, KnownHosts, LineKey, Marker};
+/// OpenSSH `match_pattern`, for a user of a [`Resolution`] that matches a pattern of it as
+/// `ssh` does (the types of `ChannelTimeout`, the names of `SendEnv`).
+pub use matching::match_pattern;
+/// OpenSSH `convtime_double`, for a user of a [`Resolution`] that applies a time value of it
+/// as `ssh` does (the intervals of `ChannelTimeout`).
+pub use misc::convtime_double;
 pub use resolve::{
     CommandLine, CommandLineValue, ConfigError, ConfigFiles, ConfigInputs, ConfigSet, Resolution,
     ResolveContext,

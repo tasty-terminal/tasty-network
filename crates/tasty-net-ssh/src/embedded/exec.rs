@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use russh::client::Msg;
 use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Sig};
+use tokio::io::AsyncWriteExt as _;
 use tokio::sync::{Notify, oneshot, watch};
 
 use crate::SshTarget;
@@ -24,8 +25,8 @@ use crate::exec::{
 use super::discovery::channel_env;
 use super::resolve::{Purpose, load, resolve_chain};
 use super::session::{
-    ChannelTimer, OpenBound, OpenBy, OpenStop, Session, SessionChannel, open_session_channel,
-    open_within,
+    ChannelTimer, OpenBound, OpenBy, OpenStop, Session, SessionChannel, moves_bytes,
+    open_session_channel, open_within,
 };
 use super::{Bounded, Ctx, Paused, Runtime, blocking, run_blocking, within};
 
@@ -88,6 +89,7 @@ pub(crate) fn exec(
     })?;
     let mut env = channel_env(&chain.dest);
     env.extend(extra);
+    let timer = ChannelTimer::command(&chain.dest, &session);
     let state = ExecState::new(ctx.settings.exec_output_buffer());
     let start = Start {
         session: Arc::clone(&session),
@@ -99,12 +101,14 @@ pub(crate) fn exec(
         poll,
         open_timeout: ctx.settings.channel_open_timeout(),
         state: Arc::clone(&state),
+        timer,
     };
     let started = run_blocking(&session.runtime, start.run())?;
-    let (write, signals) = ended(started)??;
+    let (write, signals, timer) = ended(started)??;
     let control = EmbeddedControl {
         write,
         signals,
+        timer,
         stdin_closed: AtomicBool::new(close_stdin),
         runtime: Arc::clone(&session.runtime),
         open_timeout: ctx.settings.channel_open_timeout(),
@@ -145,19 +149,19 @@ struct Start {
     poll: Duration,
     open_timeout: Duration,
     state: Arc<ExecState>,
+    timer: ChannelTimer,
 }
 
-type Started = Result<(Arc<ChannelWriteHalf<Msg>>, Arc<Signals>), ExecError>;
+type Started = Result<(Arc<ChannelWriteHalf<Msg>>, Arc<Signals>, ChannelTimer), ExecError>;
 
 impl Start {
     /// Opens the channel, sends the `env` and `exec` requests, starts the channel task, and
     /// waits for the server's answer to `exec` (under the deadline and the cancel).
     async fn run(self) -> Result<Bounded<Started>, SshBackendError> {
         let paused = Paused::default();
-        // `ChannelTimeout` is not applied yet (shown as `not_supported` by the resolution).
         let opened = open_session_channel(
             Arc::clone(&self.session.conn.handle),
-            ChannelTimer::NONE,
+            self.timer,
             self.open_timeout,
             OpenBy {
                 deadline: self.deadline,
@@ -229,7 +233,7 @@ impl Start {
             write: Arc::clone(&write),
             state: Arc::clone(&self.state),
             signals: Arc::clone(&signals),
-            timer,
+            timer: timer.clone(),
             deadline: self.deadline,
             cancel: self.cancel.clone(),
             poll: self.poll,
@@ -264,7 +268,7 @@ impl Start {
             }
         };
         Ok(Bounded::Done(match answer {
-            None => Ok((write, signals)),
+            None => Ok((write, signals, timer)),
             Some(e) => Err(e),
         }))
     }
@@ -296,7 +300,7 @@ impl Channel {
             &mut self.read,
             &self.state,
             &self.signals.stop,
-            self.timer,
+            &self.timer,
             &mut replied,
         );
         match within(
@@ -332,7 +336,7 @@ async fn read_all(
     read: &mut ChannelReadHalf,
     state: &ExecState,
     stop: &Notify,
-    timer: ChannelTimer,
+    timer: &ChannelTimer,
     replied: &mut Option<Reply>,
 ) {
     loop {
@@ -405,30 +409,31 @@ enum Next {
     Ended,
     /// The app's side ended the exec.
     Stopped,
-    /// No message within the channel's timer.
+    /// A `ChannelTimeout` limit (the channel's own or `global`) passed.
     Idle(Duration),
 }
 
-/// The next message of `read`, unless `stop` comes first or the timer passes.
-async fn next(read: &mut ChannelReadHalf, stop: &Notify, timer: ChannelTimer) -> Next {
-    let wait = async {
-        match timer.idle() {
-            None => read.wait().await.map_or(Next::Ended, Next::Msg),
-            Some(idle) => match tokio::time::timeout(idle, read.wait()).await {
-                Ok(msg) => msg.map_or(Next::Ended, Next::Msg),
-                Err(_) => Next::Idle(idle),
-            },
-        }
-    };
-    let mut wait = pin!(wait);
+/// The next message of `read`, unless `stop` comes first or a limit of the timer passes.
+async fn next(read: &mut ChannelReadHalf, stop: &Notify, timer: &ChannelTimer) -> Next {
+    let mut wait = pin!(read.wait());
     let mut stopped = pin!(stop.notified());
-    poll_fn(|cx| {
+    let mut passed = pin!(timer.passed());
+    let next = poll_fn(|cx| {
         if stopped.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Next::Stopped);
         }
-        wait.as_mut().poll(cx)
+        if let Poll::Ready(msg) = wait.as_mut().poll(cx) {
+            return Poll::Ready(msg.map_or(Next::Ended, Next::Msg));
+        }
+        passed.as_mut().poll(cx).map(Next::Idle)
     })
-    .await
+    .await;
+    if let Next::Msg(msg) = &next
+        && moves_bytes(msg)
+    {
+        timer.touch();
+    }
+    next
 }
 
 /// The name of an `exit-signal` without `SIG`, as RFC 4254 6.10 sends it (russh's own
@@ -462,6 +467,8 @@ async fn close(write: &ChannelWriteHalf<Msg>, open_timeout: Duration) {
 struct EmbeddedControl {
     write: Arc<ChannelWriteHalf<Msg>>,
     signals: Arc<Signals>,
+    /// Input that moved bytes counts as the channel's use too.
+    timer: ChannelTimer,
     stdin_closed: AtomicBool,
     runtime: Arc<Runtime>,
     open_timeout: Duration,
@@ -501,13 +508,40 @@ impl EmbeddedControl {
     }
 }
 
+/// How much of `rest` bytes one call of russh's writer is given: at most `u32::MAX`, since
+/// russh 0.65.4 (`channels/io/tx.rs`) reads the length as a `u32` and a slice of exactly
+/// 4 GiB would leave nothing to send and wait for a window forever.
+fn piece_len(rest: usize) -> usize {
+    rest.min(usize::try_from(u32::MAX).unwrap_or(usize::MAX))
+}
+
 impl ExecControl for EmbeddedControl {
     fn write(&self, data: &[u8]) -> io::Result<()> {
         if self.stdin_closed.load(Ordering::Acquire) {
             return Err(ended_input());
         }
+        let timer = self.timer.clone();
         let data = data.to_vec();
-        self.send(move |write| async move { write.data_bytes(data).await })
+        // russh's writer sends one packet within the channel's window per call: each piece
+        // sent is a use of the channel and its session, as ssh counts each write that moved
+        // bytes, so a long write whose pieces keep going is not idle.
+        self.send(move |write| async move {
+            let mut writer = pin!(write.make_writer());
+            let mut rest: &[u8] = &data;
+            while !rest.is_empty() {
+                let piece = rest.get(..piece_len(rest.len())).unwrap_or(rest);
+                let sent = writer
+                    .write(piece)
+                    .await
+                    .map_err(|_| russh::Error::SendError)?;
+                if sent == 0 {
+                    return Err(russh::Error::SendError);
+                }
+                timer.touch();
+                rest = rest.get(sent..).unwrap_or_default();
+            }
+            Ok(())
+        })
     }
 
     fn close_stdin(&self) -> io::Result<()> {
@@ -527,5 +561,29 @@ impl ExecControl for EmbeddedControl {
 
     fn close(&self) {
         self.signals.stop.notify_one();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::piece_len;
+
+    #[test]
+    fn a_piece_for_the_writer_fits_a_u32_and_is_never_empty() {
+        let most = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
+        for rest in [
+            1,
+            most,
+            most.saturating_add(1),
+            most.saturating_mul(2).saturating_add(1),
+            usize::MAX,
+        ] {
+            let piece = piece_len(rest);
+            assert!(piece > 0, "{rest}");
+            assert!(piece <= rest, "{rest}");
+            assert!(u32::try_from(piece).is_ok(), "{rest}: {piece}");
+        }
+        assert_eq!(piece_len(1), 1);
+        assert_eq!(piece_len(most.saturating_add(1)), most);
     }
 }

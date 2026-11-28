@@ -281,6 +281,7 @@ allow	crates/tasty-net-ssh/src/embedded/session.rs	const PER_CHANNEL: [&str; 5] 
 allow	crates/tasty-net-ssh/src/embedded/session.rs	fetch_add(1,	세션 번호를 하나씩 늘린다
 allow	crates/tasty-net-ssh/src/embedded/session.rs	strong_count() > 0	풀에서 살아 있는 세션만 남긴다(강한 참조가 하나라도 있으면 산다)
 allow	crates/tasty-net-ssh/src/embedded/session.rs	limit > usize::MIN	OpenSSH: RekeyLimit 0은 데이터 한도 없음(설정값을 쓴다)
+allow	crates/tasty-net-ssh/src/embedded/session.rs	n > usize::MIN	바이트를 하나라도 쓴 쓰기만 채널 사용으로 센다(ChannelTimeout)
 allow	crates/tasty-net-ssh/src/embedded/session.rs	*s > u64::MIN	OpenSSH: RekeyLimit 시간·ServerAliveInterval 0은 끔
 allow	crates/tasty-net-ssh/src/embedded/session.rs	unwrap_or(usize::MAX)	변환이 넘치면 타입 최대로 포화
 allow	crates/tasty-net-ssh/src/embedded/session.rs	u32::from(u16::MIN)	점프 채널의 발신 포트 0(ssh -W가 보내는 값)
@@ -291,9 +292,12 @@ allow	crates/tasty-net-ssh/src/embedded/session.rs	round > u32::MIN	첫 회차 �
 allow	crates/tasty-net-ssh/src/embedded/session.rs	0..plan.prompts	암호·암호문 묻기 횟수는 0부터
 allow	crates/tasty-net-ssh/src/embedded/session.rs	rounds = u32::MIN	keyboard-interactive 질문 회차는 0에서 시작
 allow	crates/tasty-net-ssh/src/embedded/session.rs	+= 1	세기: keyboard-interactive 질문 회차 하나
+allow	crates/tasty-net-ssh/src/embedded/session.rs	unwrap_or(Duration::MAX)	ChannelTimeout 간격이 Duration보다 길면 가장 긴 값으로 포화(그 제한은 지나지 않는다)
 allow	crates/tasty-net-ssh/src/embedded/tunnel.rs	(Ipv4Addr::LOCALHOST, u16::MIN)	터널 리스너는 127.0.0.1의 포트 0(OS가 고른다)
 allow	crates/tasty-net-ssh/src/embedded/discovery.rs	c == 0	원격 명령 종료 코드 0은 성공
 allow	crates/tasty-net-ssh/src/embedded/exec.rs	const SSH_EXTENDED_DATA_STDERR: u32 = 1	와이어 형식: 확장 데이터 종류 1은 stderr(RFC 4254 5.2 SSH_EXTENDED_DATA_STDERR)
+allow	crates/tasty-net-ssh/src/embedded/exec.rs	sent == 0	보낸 바이트 0은 쓰기가 더 나아가지 않는다(같은 조각을 끝없이 다시 보내지 않는다)
+allow	crates/tasty-net-ssh/src/embedded/exec.rs	usize::try_from(u32::MAX).unwrap_or(usize::MAX)	형식: russh writer는 한 번에 받는 길이를 u32로 읽는다(넘지 않게 자르는 상한, 32비트에서는 usize 최대)
 allow	crates/tasty-net-ssh/src/exec.rs	Code(0)	원격 명령 종료 코드 0은 성공
 allow	crates/tasty-net-ssh/src/exec.rs	Ok(0)	Read 계약: 읽은 바이트 0은 스트림 끝
 allow	crates/tasty-net-ssh/src/embedded/discovery.rs	Some(0)	원격 명령 종료 코드 0은 성공

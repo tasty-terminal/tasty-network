@@ -14,7 +14,10 @@ use crate::backend::SshBackendError;
 use crate::listener::{ChannelRefusal, ChannelSlot, ListenerVerdict, StderrMarks, VerdictTiming};
 use crate::settings::SshSettings;
 
-use super::session::{ChannelKind, ORIGINATOR, Opened, Session, open_channel};
+use super::session::{
+    ChannelKind, ChannelTimer, DIRECT_TCPIP_CHANNEL, LastUsed, ORIGINATOR, Opened, Session,
+    Watched, open_channel,
+};
 use super::{LOG_TARGET, run_blocking};
 
 /// A local loopback port forwarded over an embedded session.
@@ -29,15 +32,21 @@ pub(crate) struct Tunnel {
 
 impl Tunnel {
     /// Listens on `127.0.0.1:0` and forwards each connection to `127.0.0.1:<remote_port>` of
-    /// the session's host. The listener accepts before this returns.
+    /// the session's host. The listener accepts before this returns. `channel_timeouts` is
+    /// the `ChannelTimeout` list of the session's target, timing each forwarded channel.
     pub(crate) fn open(
         session: Arc<Session>,
         remote_port: u16,
         settings: &SshSettings,
+        channel_timeouts: &[String],
     ) -> Result<Self, std::io::Error> {
         let marks = Arc::new(StderrMarks::per_connection());
         let handle = Arc::clone(&session.conn.handle);
-        let open_timeout = settings.channel_open_timeout();
+        let limits = Arc::new(Limits {
+            open_timeout: settings.channel_open_timeout(),
+            list: channel_timeouts.to_vec(),
+            used: Arc::clone(&session.used),
+        });
         let task_marks = Arc::clone(&marks);
         let opened = run_blocking(&session.runtime, async move {
             let listener =
@@ -56,8 +65,8 @@ impl Tunnel {
                 listener,
                 handle,
                 remote_port,
-                open_timeout,
                 task_marks,
+                limits,
             ));
             Ok((local_port, accept.abort_handle()))
         });
@@ -109,13 +118,28 @@ impl Drop for Tunnel {
     }
 }
 
+/// How long a forwarded channel's open is waited for (`embedded.channel_open_timeout`), and
+/// the `ChannelTimeout` list of a tunnel's target with its session's last use: the timer of
+/// each forwarded channel, a `direct-tcpip` one as `ssh -L` opens.
+struct Limits {
+    open_timeout: Duration,
+    list: Vec<String>,
+    used: Arc<LastUsed>,
+}
+
+impl Limits {
+    fn timer(&self) -> ChannelTimer {
+        ChannelTimer::new(&self.list, DIRECT_TCPIP_CHANNEL, Arc::clone(&self.used))
+    }
+}
+
 /// Accepts local connections until aborted; aborting it ends every forwarded connection.
 async fn accept_loop(
     listener: tokio::net::TcpListener,
     handle: Arc<russh::client::Handle<super::hostkey::Client>>,
     remote_port: u16,
-    open_timeout: Duration,
     marks: Arc<StderrMarks>,
+    limits: Arc<Limits>,
 ) {
     let mut forwards = JoinSet::new();
     loop {
@@ -141,8 +165,8 @@ async fn accept_loop(
             peer,
             Arc::clone(&handle),
             remote_port,
-            open_timeout,
             Arc::clone(&marks),
+            Arc::clone(&limits),
         ));
     }
 }
@@ -152,15 +176,17 @@ async fn accept_loop(
 /// refused channel with its code ([`crate::ChannelOpenRefused`]). The connection's slot is
 /// the one of the verdict that named its address before connecting, if any. The connection
 /// is released once the local side has closed too: a verdict still waiting for the address
-/// named it while this connection was open and is dropped then. A forward that is aborted
-/// (the tunnel terminated or dropped) releases its connection as it is dropped.
+/// named it while this connection was open and is dropped then. A forward whose open channel
+/// was closed for its `ChannelTimeout` ends the local connection in both directions and
+/// releases it at once. A forward that is aborted (the tunnel terminated or dropped) releases
+/// its connection as it is dropped.
 async fn forward(
     mut stream: tokio::net::TcpStream,
     peer: SocketAddr,
     handle: Arc<russh::client::Handle<super::hostkey::Client>>,
     remote_port: u16,
-    open_timeout: Duration,
     marks: Arc<StderrMarks>,
+    limits: Arc<Limits>,
 ) {
     // This connection's own slot: an earlier or later connection from the same address has
     // another one.
@@ -169,16 +195,22 @@ async fn forward(
         marks: &marks,
         peer,
     };
-    relay(
+    let idle = relay(
         &mut stream,
         peer,
         handle,
         remote_port,
-        open_timeout,
         &marks,
         &held.slot,
+        &limits,
     )
     .await;
+    if idle {
+        // The local side gets no more bytes either way: the socket is closed whole.
+        drop(stream);
+        drop(held);
+        return;
+    }
     // The end of this side, then the wait for the local side to close: until then the
     // connection is open.
     let _shut = stream.shutdown().await.is_ok();
@@ -202,17 +234,20 @@ impl Drop for Held<'_> {
     }
 }
 
-/// The channel of one forwarded connection, opened and copied to its end, or its refusal
-/// written in `slot`.
+/// The channel of one forwarded connection, opened and copied to its end or until a
+/// `ChannelTimeout` limit passed (then the channel is closed as it is dropped), or its refusal
+/// written in `slot`. Its bytes count as the use of the session (`global`). Gives whether a
+/// limit passed.
 async fn relay(
     stream: &mut tokio::net::TcpStream,
     peer: SocketAddr,
     handle: Arc<russh::client::Handle<super::hostkey::Client>>,
     remote_port: u16,
-    open_timeout: Duration,
     marks: &StderrMarks,
     slot: &ChannelSlot,
-) {
+    limits: &Limits,
+) -> bool {
+    let open_timeout = limits.open_timeout;
     // Through the session's channel open helper, so a confirmation that comes after this
     // wait gave up still gets its channel closed.
     let opened = open_channel(
@@ -231,23 +266,37 @@ async fn relay(
         Opened::Failed(russh::Error::ChannelOpenFailure(ChannelOpenFailure::ConnectFailed)) => {
             slot.refuse(ChannelRefusal::ConnectFailed);
             marks.record_connect_failure();
-            return;
+            return false;
         }
         Opened::Failed(russh::Error::ChannelOpenFailure(reason)) => {
             slot.refuse(ChannelRefusal::Other(reason.code()));
-            return;
+            return false;
         }
         Opened::Failed(e) => {
             tracing::debug!(target: LOG_TARGET, "the tunnel channel did not open: {e}");
-            return;
+            return false;
         }
         Opened::TimedOut | Opened::Expired | Opened::Cancelled => {
             tracing::debug!(target: LOG_TARGET, "the tunnel channel did not open in {open_timeout:?}");
-            return;
+            return false;
         }
     };
+    let timer = limits.timer();
     let mut remote = channel.into_stream();
-    if let Err(e) = tokio::io::copy_bidirectional(stream, &mut remote).await {
-        tracing::debug!(target: LOG_TARGET, "a forwarded connection ended: {e}");
+    let mut local = Watched::counting(stream, timer.clone());
+    tokio::select! {
+        copied = tokio::io::copy_bidirectional(&mut local, &mut remote) => {
+            if let Err(e) = copied {
+                tracing::debug!(target: LOG_TARGET, "a forwarded connection ended: {e}");
+            }
+            false
+        }
+        limit = timer.passed() => {
+            tracing::debug!(
+                target: LOG_TARGET,
+                "a forwarded connection carried nothing for {limit:?} (ChannelTimeout)"
+            );
+            true
+        }
     }
 }

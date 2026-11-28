@@ -374,3 +374,133 @@ fn a_user_only_exec_commands_choose_gets_its_own_session() {
         assert_eq!(out.status, ExitStatus::Code(code));
     }
 }
+
+#[test]
+fn a_command_whose_channel_carries_nothing_for_its_channel_timeout_is_closed() {
+    let second = Duration::from_secs(1);
+    for line in [
+        "ChannelTimeout session=1",
+        "ChannelTimeout global=1",
+        // The exec channel is relabelled `session:command`, as `ssh` does.
+        "ChannelTimeout session=8 session:command=1",
+        "ChannelTimeout session:command=1",
+    ] {
+        let remote = Remote::start(&format!("Host *\n  {line}\n"), &[]);
+        let started = Instant::now();
+        // The command waits for input that never comes: nothing crosses the channel.
+        let mut exec = remote
+            .exec("--echo-stdin", ExecOptions::default())
+            .expect("exec");
+        assert_eq!(
+            exec.wait(Some(BOUND)),
+            Err(ExecError::ChannelTimeout { idle: second }),
+            "{line}"
+        );
+        assert!(started.elapsed() >= second, "{line}");
+        assert!(exec.stdin().write_all(b"late").is_err(), "{line}");
+        // The session goes on: another command runs on it.
+        assert_eq!(remote.run("--exit 0").status, ExitStatus::Code(0), "{line}");
+        assert_eq!(remote.session_count(), 1, "{line}");
+    }
+}
+
+#[test]
+fn empty_writes_do_not_keep_a_command_open_under_its_channel_timeout() {
+    let second = Duration::from_secs(1);
+    let remote = Remote::start("Host *\n  ChannelTimeout session=1\n", &[]);
+    let mut exec = remote
+        .exec("--echo-stdin", ExecOptions::default())
+        .expect("exec");
+    // Empty writes for three times the limit: none moves a byte, so the limit still passes.
+    let started = Instant::now();
+    let mut closed = false;
+    while started.elapsed() < 3 * second {
+        if exec.stdin().write(&[]).is_err() {
+            closed = true;
+            break;
+        }
+    }
+    assert!(closed, "empty writes kept the channel open");
+    assert_eq!(
+        exec.wait(Some(BOUND)),
+        Err(ExecError::ChannelTimeout { idle: second })
+    );
+}
+
+/// A loopback listener that echoes every connection back, for the rest of the test process.
+fn echo_listener() -> u16 {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("the echo listener");
+    let port = listener.local_addr().expect("its address").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            std::thread::spawn(move || {
+                let Ok(mut from) = stream.try_clone() else {
+                    return;
+                };
+                let _echoed = std::io::copy(&mut from, &mut stream).is_ok();
+            });
+        }
+    });
+    port
+}
+
+/// A tunnel on the session of `remote`'s target to an echo listener, and one connection to it
+/// whose first byte came back (its channel is open).
+fn echo_tunnel(remote: &Remote) -> (tasty_net_ssh::SshTunnel, std::net::TcpStream) {
+    use std::io::{Read as _, Write as _};
+    let target = SshTarget::parse("h.example");
+    let selected = remote.connector.select(&target).expect("the backend");
+    let tunnel = remote
+        .connector
+        .tunnel(&selected, &target, echo_listener(), None)
+        .expect("the tunnel");
+    let mut local =
+        std::net::TcpStream::connect(("127.0.0.1", tunnel.local_port())).expect("the tunnel");
+    local.set_read_timeout(Some(BOUND)).expect("read timeout");
+    let mut byte = [0u8; 1];
+    local.write_all(b"x").expect("to the tunnel");
+    local.read_exact(&mut byte).expect("the echo");
+    (tunnel, local)
+}
+
+#[test]
+fn a_busy_tunnel_keeps_an_idle_command_of_its_session_open_under_global() {
+    use std::io::{Read as _, Write as _};
+    let second = Duration::from_secs(1);
+    let remote = Remote::start("Host *\n  ChannelTimeout global=1\n", &[]);
+    let (_tunnel, mut local) = echo_tunnel(&remote);
+    // The command waits for input: its channel carries nothing while the tunnel is busy.
+    let mut exec = remote
+        .exec("--echo-stdin", ExecOptions::default())
+        .expect("exec");
+    assert_eq!(remote.session_count(), 1);
+    let started = Instant::now();
+    let mut byte = [0u8; 1];
+    while started.elapsed() < 3 * second {
+        local.write_all(b"y").expect("to the tunnel");
+        local.read_exact(&mut byte).expect("the echo");
+    }
+    exec.stdin().write_all(b"still here").expect("stdin");
+    exec.close_stdin().expect("EOF");
+    let out = exec.wait_with_output(Some(BOUND)).expect("the end");
+    assert_eq!(out.stdout, b"still here");
+    assert_eq!(out.status, ExitStatus::Code(0));
+}
+
+#[test]
+fn a_tunnel_connection_that_carries_nothing_for_its_channel_timeout_is_closed() {
+    use std::io::Read as _;
+    let remote = Remote::start("Host *\n  ChannelTimeout direct-tcpip=1\n", &[]);
+    let (tunnel, mut local) = echo_tunnel(&remote);
+    // Nothing crosses the connection: its channel is closed and so is the connection.
+    let mut rest = Vec::new();
+    local
+        .read_to_end(&mut rest)
+        .expect("the end of the connection");
+    assert!(rest.is_empty(), "{rest:?}");
+    // The tunnel and its session go on: a command runs on the session.
+    assert!(tunnel.is_alive());
+    assert_eq!(remote.run("--exit 0").status, ExitStatus::Code(0));
+    assert_eq!(remote.session_count(), 1);
+}

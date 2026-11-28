@@ -137,7 +137,7 @@ fn unsupported_directives_are_shown_and_host_key_checking_is_kept() {
     let dir = Dir::new("shown");
     let (connector, selected) = embedded_with(
         &dir,
-        "Host *\n  GSSAPIAuthentication yes\n  StrictHostKeyChecking no\n  ChannelTimeout session=5\n",
+        "Host *\n  GSSAPIAuthentication yes\n  StrictHostKeyChecking no\n",
     );
     let (resolved, notes) = connector
         .resolve(
@@ -165,11 +165,179 @@ fn unsupported_directives_are_shown_and_host_key_checking_is_kept() {
         has("stricthostkeychecking", NoteClass::HostKeyCheckKept, 3),
         "{notes:?}"
     );
-    // The channel timers are not in this stage: shown rather than dropped.
-    assert!(
-        has("channeltimeout", NoteClass::NotSupported, 4),
-        "{notes:?}"
+}
+
+#[test]
+fn channel_timeouts_are_applied_and_not_shown() {
+    // Every channel this backend opens has its timer: the `session` channels of an exec, the
+    // `direct-tcpip` channels of a tunnel and the `stdio-forward` channel to a jump host's
+    // next hop.
+    let dir = Dir::new("channel-timeout");
+    let (connector, selected) = embedded_with(
+        &dir,
+        "Host h.example\n  ProxyJump j@127.0.0.1:9\nHost *\n  ChannelTimeout session=5 \
+         direct-*=7 stdio-*=3 global=9\n",
     );
+    let target = SshTarget::parse("h.example");
+    let notes_for = |purpose: SshPurpose| {
+        connector
+            .resolve(&selected, &target, &purpose)
+            .expect("resolved")
+            .expect("the embedded backend resolves")
+            .1
+    };
+    let exec = notes_for(SshPurpose::Exec {
+        command: "true".into(),
+    });
+    let tunnel = notes_for(SshPurpose::Tunnel);
+    for notes in [exec, tunnel] {
+        assert!(
+            !notes
+                .iter()
+                .any(|n| n.keyword.eq_ignore_ascii_case("channeltimeout")),
+            "{notes:?}"
+        );
+    }
+}
+
+#[test]
+fn a_hop_stream_that_carries_nothing_for_its_channel_timeout_ends_its_reads() {
+    use crate::embedded::session::{ChannelTimer, LastUsed, STDIO_FORWARD_CHANNEL, Watched};
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let second = Duration::from_secs(1);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(async {
+        let (near, mut far) = tokio::io::duplex(64);
+        let timer = ChannelTimer::new(
+            &["stdio-forward=1".to_string()],
+            STDIO_FORWARD_CHANNEL,
+            std::sync::Arc::new(LastUsed::now()),
+        );
+        let mut hop = Watched::closing(near, timer);
+        // Bytes every fifth of the limit, for twice the limit: the reads go on.
+        let started = Instant::now();
+        let mut byte = [0u8; 1];
+        while started.elapsed() < 2 * second {
+            far.write_all(b"z").await.expect("to the hop");
+            hop.read_exact(&mut byte).await.expect("a byte");
+            tokio::time::sleep(second / 5).await;
+        }
+        // Then nothing: the next read ends once the limit passed.
+        let quiet = Instant::now();
+        let ended = hop.read(&mut byte).await.expect_err("the limit");
+        assert_eq!(ended.kind(), std::io::ErrorKind::TimedOut);
+        assert!(quiet.elapsed() >= second / 2, "{:?}", quiet.elapsed());
+    });
+}
+
+#[test]
+fn channel_timeouts_keep_fractions_and_bear_huge_values() {
+    use crate::embedded::session::{ChannelTimer, LastUsed, SESSION_CHANNEL, channel_timeouts};
+    use std::time::Duration;
+    let list = |text: &str| -> Vec<String> { text.split(' ').map(str::to_string).collect() };
+    // A fraction of a second is a limit, not `0` (off), as `ssh` reads it.
+    assert_eq!(
+        channel_timeouts(&list("session=0.5s global=0.25"), "session"),
+        (
+            Some(Duration::from_millis(500)),
+            Some(Duration::from_millis(250))
+        )
+    );
+    // Values past what a clock can add never pass, and nothing panics.
+    let huge = list("session=18446744073709551616s global=99999999999999w");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(async {
+        let timer = ChannelTimer::new(&huge, SESSION_CHANNEL, std::sync::Arc::new(LastUsed::now()));
+        let waited = tokio::time::timeout(Duration::from_millis(200), timer.passed()).await;
+        assert!(waited.is_err(), "{waited:?}");
+    });
+}
+
+#[test]
+fn an_exec_channel_takes_a_session_command_limit_over_the_session_one() {
+    use crate::embedded::session::command_timeouts;
+    let list = |text: &str| -> Vec<String> { text.split(' ').map(str::to_string).collect() };
+    let secs = std::time::Duration::from_secs;
+    for (text, own) in [
+        ("session=8 session:command=1", Some(secs(1))),
+        ("session:command=1", Some(secs(1))),
+        ("session:*=2 session=8", Some(secs(2))),
+        // `*` is the first match of both types: 8 both times.
+        ("*=8 session:command=1", Some(secs(8))),
+        // A `0` for the relabelled type keeps the `session` limit.
+        ("session=8 session:command=0", Some(secs(8))),
+        ("x11=4", None),
+    ] {
+        assert_eq!(command_timeouts(&list(text)), (own, None), "{text}");
+    }
+}
+
+#[test]
+fn only_messages_that_move_bytes_count_as_a_channel_use() {
+    use crate::embedded::session::moves_bytes;
+    use russh::ChannelMsg;
+    assert!(moves_bytes(&ChannelMsg::Data {
+        data: b"x".to_vec().into(),
+    }));
+    assert!(moves_bytes(&ChannelMsg::ExtendedData {
+        data: b"e".to_vec().into(),
+        ext: 1,
+    }));
+    for control in [
+        ChannelMsg::Data {
+            data: Vec::new().into(),
+        },
+        ChannelMsg::WindowAdjusted { new_size: 1 << 20 },
+        ChannelMsg::Success,
+        ChannelMsg::ExitStatus { exit_status: 0 },
+        ChannelMsg::Eof,
+    ] {
+        assert!(!moves_bytes(&control), "{control:?}");
+    }
+}
+
+#[test]
+fn long_channel_timeout_patterns_are_matched_without_recursion() {
+    use crate::embedded::session::channel_timeouts;
+    let stars = "*".repeat(200_000);
+    let secs = std::time::Duration::from_secs;
+    // A pattern this long matched by recursion runs out of stack.
+    assert_eq!(
+        channel_timeouts(&[format!("{stars}x=5"), format!("{stars}=7")], "session"),
+        (Some(secs(7)), None)
+    );
+}
+
+#[test]
+fn channel_timeouts_take_the_first_match_and_the_last_global() {
+    use crate::embedded::session::channel_timeouts;
+    let list = |text: &str| -> Vec<String> { text.split(' ').map(str::to_string).collect() };
+    let secs = std::time::Duration::from_secs;
+    // The first matching pattern decides, `0` included; `global` is not a pattern.
+    assert_eq!(
+        channel_timeouts(&list("sess*=0 session=5 global=9"), "session"),
+        (None, Some(secs(9)))
+    );
+    assert_eq!(
+        channel_timeouts(&list("direct-tcpip=3 *=1m30s global=2 global=0"), "session"),
+        (Some(secs(90)), None)
+    );
+    assert_eq!(
+        channel_timeouts(&list("*=1h global=1.9"), "direct-tcpip"),
+        (
+            Some(secs(3600)),
+            Some(std::time::Duration::from_millis(1900))
+        )
+    );
+    assert_eq!(channel_timeouts(&list("x11=4"), "session"), (None, None));
+    assert_eq!(channel_timeouts(&[], "session"), (None, None));
 }
 
 #[test]
@@ -873,6 +1041,129 @@ fn a_close_stdin_that_failed_sends_its_eof_when_called_again() {
         server.events()
     );
     drop((exec, held));
+}
+
+#[test]
+fn a_long_stdin_write_whose_pieces_keep_going_is_not_idle() {
+    use crate::embedded::test_server::{
+        DirectReply, ExecReply, SLOW_PACKET, SLOW_WINDOW, TestServer,
+    };
+    use std::time::{Duration, Instant};
+    // The server takes 100 ms over each packet of at most 1 KiB and opens a window of 4 KiB
+    // again once half is used: a piece leaves at least every few hundred milliseconds, and
+    // the whole write takes far longer than the 1 s limit.
+    let each = Duration::from_millis(100);
+    let input = vec![b'x'; 48 * 1024];
+    let pieces = u32::try_from(input.len()).expect("size") / SLOW_PACKET;
+    assert!(SLOW_WINDOW / SLOW_PACKET * each < Duration::from_secs(1));
+    for (name, limit) in [
+        ("slow-write-own", "session:command=1"),
+        ("slow-write-global", "global=1"),
+    ] {
+        let dir = Dir::new(name);
+        let key = dir.0.join("id_test");
+        let known = dir.0.join("known_hosts");
+        let server = TestServer::start(&key, ExecReply::SlowReader(each), DirectReply::Refuse(2));
+        std::fs::write(&known, format!("{}\n", server.known_hosts_line())).expect("known_hosts");
+        let config = format!("{}  ChannelTimeout {limit}\n", server.config(&key, &known));
+        let (connector, _) = embedded_with(&dir, &config);
+        let held = held_session(&connector);
+        let bound = Duration::from_secs(20);
+        // Another exec of the session that carries nothing: only `global` times it.
+        let mut idle = exec_within(&connector, crate::ExecOptions::default(), bound)
+            .expect("exec returned")
+            .expect("the idle exec");
+        let mut exec = exec_within(&connector, crate::ExecOptions::default(), bound)
+            .expect("exec returned")
+            .expect("the exec");
+        let started = Instant::now();
+        exec.stdin().write_all(&input).unwrap_or_else(|e| {
+            panic!(
+                "{limit}: the write ended after {:?}: {e}",
+                started.elapsed()
+            )
+        });
+        let took = started.elapsed();
+        assert!(
+            took > each * pieces / 2,
+            "{limit}: the write took only {took:?}"
+        );
+        assert_eq!(
+            exec.wait(Some(Duration::ZERO)),
+            Ok(None),
+            "{limit}: the exec ended"
+        );
+        if limit.starts_with("global") {
+            assert_eq!(
+                idle.wait(Some(Duration::ZERO)),
+                Ok(None),
+                "{limit}: the other exec of the session ended"
+            );
+        }
+        drop((exec, idle, held, server));
+    }
+}
+
+#[test]
+fn a_tunnel_connection_closed_for_its_channel_timeout_is_released() {
+    use crate::embedded::test_server::{DirectReply, ExecReply, TestServer};
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+    let dir = Dir::new("idle-tunnel");
+    let key = dir.0.join("id_test");
+    let known = dir.0.join("known_hosts");
+    // The server confirms the channel and keeps it open and silent.
+    let server = TestServer::start(
+        &key,
+        ExecReply::Silent,
+        DirectReply::LateOpen(Duration::ZERO),
+    );
+    std::fs::write(&known, format!("{}\n", server.known_hosts_line())).expect("known_hosts");
+    let config = format!(
+        "{}  ChannelTimeout direct-tcpip=1\n",
+        server.config(&key, &known)
+    );
+    let (connector, selected) = embedded_with(&dir, &config);
+    let tunnel = connector
+        .tunnel(&selected, &SshTarget::parse("h.example"), 4100, None)
+        .expect("tunnel");
+    let probe = tunnel.listener_verdict();
+    let (_named, mut stream) = connect_named(&tunnel);
+    let local = stream.local_addr().expect("local address");
+    assert!(
+        server.wait_for(Duration::from_secs(10), |_| !server.opened().is_empty()),
+        "the channel did not open"
+    );
+    // A verdict that names the connection's address while it is open waits until the
+    // connection is released.
+    let late = tunnel.listener_verdict().for_local(local);
+    assert_eq!(probe.kept(), 1);
+    // Nothing crosses: at the limit the connection ends, though this side never closes its
+    // write half.
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .expect("read timeout");
+    let mut rest = Vec::new();
+    stream
+        .read_to_end(&mut rest)
+        .expect("the end of the connection");
+    let end = Instant::now() + Duration::from_secs(20);
+    while probe.kept() > 0 {
+        assert!(
+            Instant::now() < end,
+            "the connection's slot was not released"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The tunnel's side of the socket is gone too: a write meets its reset.
+    while stream.write(b"late").is_ok() {
+        assert!(
+            Instant::now() < end,
+            "the tunnel's side of the socket stayed open"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop((late, tunnel));
 }
 
 fn on_test_server(

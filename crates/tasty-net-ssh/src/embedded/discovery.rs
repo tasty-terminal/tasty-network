@@ -20,6 +20,7 @@ use super::session::{
     open_session_channel, open_within,
 };
 use super::{Bounded, Ctx, LOG_TARGET, Paused, blocking, bounded, run_blocking};
+use tasty_net_ssh_config::match_pattern;
 
 /// The embedded backend's [`RemoteRun`]: one `exec` channel per command.
 pub(crate) struct EmbeddedRun<'a> {
@@ -144,13 +145,16 @@ impl RemoteRun for EmbeddedRun<'_> {
             return Err(cancelled_error(what));
         }
         let left = budget.saturating_sub(started.elapsed());
-        let env = channel_env(&chain.dest);
+        let request = Request {
+            command,
+            env: channel_env(&chain.dest),
+            timer: ChannelTimer::command(&chain.dest, &session),
+        };
         let out = run_blocking(
             &session.runtime,
             exec(
                 std::sync::Arc::clone(&session),
-                command,
-                env,
+                request,
                 left,
                 cancel,
                 limits,
@@ -230,12 +234,12 @@ pub(crate) fn channel_env(res: &tasty_net_ssh_config::Resolution) -> Vec<(String
             None => (false, pattern.as_str()),
         };
         if negate {
-            env.retain(|(k, _)| !glob(pattern, k));
+            env.retain(|(k, _)| !match_pattern(k, pattern));
             continue;
         }
         for (k, v) in std::env::vars_os() {
             let (Some(name), Some(value)) = (k.to_str(), v.to_str()) else {
-                if glob(pattern, &k.to_string_lossy()) {
+                if match_pattern(&k.to_string_lossy(), pattern) {
                     tracing::debug!(
                         target: LOG_TARGET,
                         "SendEnv: {} is not UTF-8 and is not sent",
@@ -244,7 +248,7 @@ pub(crate) fn channel_env(res: &tasty_net_ssh_config::Resolution) -> Vec<(String
                 }
                 continue;
             };
-            if glob(pattern, name) && !env.iter().any(|(e, _)| e == name) {
+            if match_pattern(name, pattern) && !env.iter().any(|(e, _)| e == name) {
                 env.push((name.to_string(), value.to_string()));
             }
         }
@@ -252,39 +256,33 @@ pub(crate) fn channel_env(res: &tasty_net_ssh_config::Resolution) -> Vec<(String
     env
 }
 
-/// `match_pattern` of `*` and `?` (the `SendEnv` patterns).
-pub(crate) fn glob(pattern: &str, name: &str) -> bool {
-    fn go(p: &[u8], n: &[u8]) -> bool {
-        match (p.split_first(), n.split_first()) {
-            (None, None) => true,
-            (Some((b'*', rest)), _) => {
-                go(rest, n) || n.split_first().is_some_and(|(_, t)| go(p, t))
-            }
-            (Some((b'?', rest)), Some((_, t))) => go(rest, t),
-            (Some((a, rest)), Some((b, t))) if a == b => go(rest, t),
-            _ => false,
-        }
-    }
-    go(pattern.as_bytes(), name.as_bytes())
-}
-
-/// Runs `command` on a new `session` channel and reads it to its end within `budget`, stopping
-/// on cancellation.
-async fn exec(
-    session: std::sync::Arc<Session>,
+/// What one discovery channel sends: its command and `env` requests, and its timer.
+struct Request {
     command: String,
     env: Vec<(String, String)>,
+    timer: ChannelTimer,
+}
+
+/// Runs the request's command on a new `session` channel and reads it to its end within
+/// `budget`, stopping on cancellation.
+async fn exec(
+    session: std::sync::Arc<Session>,
+    request: Request,
     budget: Duration,
     cancel: Option<SshCancel>,
     limits: Limits,
     open_timeout: Duration,
 ) -> Result<Bounded<Output>, SshBackendError> {
+    let Request {
+        command,
+        env,
+        timer,
+    } = request;
     let paused = Paused::default();
     let deadline = Instant::now() + budget;
-    // `ChannelTimeout` is not applied yet (shown as `not_supported` by the resolution).
     let opened = open_session_channel(
         std::sync::Arc::clone(&session.conn.handle),
-        ChannelTimer::NONE,
+        timer,
         open_timeout,
         OpenBy {
             deadline: Some(deadline),

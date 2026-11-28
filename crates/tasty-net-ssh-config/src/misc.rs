@@ -228,7 +228,7 @@ pub(crate) fn a2tun(s: &str) -> Option<(i32, i32)> {
 }
 
 /// `convtime_double`: a time like `90m`, `1h30m` or `1.5s` in seconds, `None` if invalid.
-pub(crate) fn convtime_double(s: &str) -> Option<f64> {
+pub fn convtime_double(s: &str) -> Option<f64> {
     if s.is_empty() {
         return None;
     }

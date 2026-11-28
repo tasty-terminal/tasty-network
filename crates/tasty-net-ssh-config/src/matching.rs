@@ -50,7 +50,7 @@ const MAX_PROPOSALS: usize = 40;
 
 /// `match_pattern`: whether `s` matches `pattern`, where `*` matches any run and `?` any
 /// one byte. The match is on bytes and case-sensitive.
-pub(crate) fn match_pattern(s: &str, pattern: &str) -> bool {
+pub fn match_pattern(s: &str, pattern: &str) -> bool {
     match_pattern_bytes(s.as_bytes(), pattern.as_bytes())
 }
 

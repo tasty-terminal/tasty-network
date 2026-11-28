@@ -35,7 +35,16 @@ pub(crate) enum ExecReply {
     /// reading nothing more from the client meanwhile; accepts the `exec` request as
     /// [`Self::Silent`].
     StallAtEnv,
+    /// Accepts it as [`Self::Silent`] and reads the client slowly: a small channel window
+    /// ([`SLOW_WINDOW`] bytes, packets of at most [`SLOW_PACKET`]) and this long after each
+    /// data packet before the server reads anything more.
+    SlowReader(Duration),
 }
+
+/// The channel window of [`ExecReply::SlowReader`]: russh opens it again once half is used.
+pub(crate) const SLOW_WINDOW: u32 = 4096;
+/// The largest packet of [`ExecReply::SlowReader`].
+pub(crate) const SLOW_PACKET: u32 = 1024;
 
 /// How the server answers a `direct-tcpip` open.
 #[derive(Clone, Copy)]
@@ -169,7 +178,14 @@ impl TestServer {
             auth_rejection_time: Duration::from_millis(10),
             auth_rejection_time_initial: Some(Duration::ZERO),
             inactivity_timeout: None,
-            ..Config::default()
+            ..match exec {
+                ExecReply::SlowReader(_) => Config {
+                    window_size: SLOW_WINDOW,
+                    maximum_packet_size: SLOW_PACKET,
+                    ..Config::default()
+                },
+                _ => Config::default(),
+            }
         });
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -516,7 +532,8 @@ impl Handler for Handle {
             | ExecReply::Flood(_)
             | ExecReply::Answer(_)
             | ExecReply::NoAnswer
-            | ExecReply::StallAtEnv => Duration::ZERO,
+            | ExecReply::StallAtEnv
+            | ExecReply::SlowReader(_) => Duration::ZERO,
             ExecReply::NeverOpen => {
                 // The answer is held, not dropped, so russh sends no refusal either.
                 tokio::spawn(async move {
@@ -581,6 +598,19 @@ impl Handler for Handle {
             let mut released = self.released.subscribe();
             let seen = *released.borrow_and_update();
             let _released = released.wait_for(|n| *n > seen).await.is_ok();
+        }
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        _channel: ChannelId,
+        _data: &[u8],
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if let ExecReply::SlowReader(each) = self.exec {
+            // The session reads nothing more from the client meanwhile.
+            tokio::time::sleep(each).await;
         }
         Ok(())
     }

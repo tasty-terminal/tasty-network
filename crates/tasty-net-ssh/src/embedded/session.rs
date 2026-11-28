@@ -84,6 +84,9 @@ pub(crate) struct Session {
     pub(crate) conn: Arc<Conn>,
     pub(crate) notes: Vec<ConfigNote>,
     pub(crate) runtime: Arc<Runtime>,
+    /// When a channel of this session (exec, port discovery, tunnel) last carried something
+    /// (the `global` timer of `ChannelTimeout`, [`ChannelTimer`]).
+    pub(crate) used: Arc<LastUsed>,
 }
 
 /// The pool key of a chain: the resolutions as `ssh -G` prints them, without the values that
@@ -259,6 +262,7 @@ pub(crate) fn open_within(
         conn,
         notes,
         runtime,
+        used: Arc::new(LastUsed::now()),
     });
     {
         let mut pool = ctx.shared.pool();
@@ -328,6 +332,8 @@ struct HostPlan {
     bind: Option<String>,
     tcp_keepalive: bool,
     channel_open_timeout: Duration,
+    /// `ChannelTimeout` of this host, for the channel it opens to the next hop.
+    channel_timeouts: Vec<String>,
     paused: Arc<Paused>,
     auth: AuthPlan,
 }
@@ -460,6 +466,7 @@ fn plan(
         bind: o.bind_address.clone(),
         tcp_keepalive: !matches!(o.tcp_keep_alive, Some(KeepAlives::Off)),
         channel_open_timeout: settings.channel_open_timeout(),
+        channel_timeouts: o.channel_timeouts.clone(),
         paused: Arc::clone(paused),
         auth: AuthPlan {
             user: Chain::user(res).to_string(),
@@ -495,11 +502,11 @@ async fn connect_chain(
     plans: Vec<HostPlan>,
     rt: tokio::runtime::Handle,
 ) -> Result<Arc<Conn>, SshBackendError> {
-    let mut parent: Option<Arc<Conn>> = None;
+    let mut parent: Option<(Arc<Conn>, Vec<String>)> = None;
     for plan in plans {
         let (mut handle, login) = match &parent {
             None => connect_direct(&plan).await?,
-            Some(jump) => {
+            Some((jump, jump_timeouts)) => {
                 let started = Instant::now();
                 let opened = open_channel(
                     Arc::clone(&jump.handle),
@@ -528,10 +535,18 @@ async fn connect_chain(
                         });
                     }
                 };
+                // The hop's channel has the jump host's `ChannelTimeout` limits of the type
+                // `ssh -W` gives it, and the jump connection carries nothing else: its
+                // `global` limit is this channel's too.
+                let timer = ChannelTimer::new(
+                    jump_timeouts,
+                    STDIO_FORWARD_CHANNEL,
+                    Arc::new(LastUsed::now()),
+                );
                 // A proxy's banner gets the whole `ConnectTimeout` (`ssh_proxy_connect`).
                 handshake(
                     &plan,
-                    channel.into_stream(),
+                    Watched::closing(channel.into_stream(), timer),
                     None,
                     Instant::now() + plan.connect_timeout,
                 )
@@ -558,15 +573,18 @@ async fn connect_chain(
                 });
             }
         }
-        parent = Some(Arc::new(Conn {
+        let conn = Arc::new(Conn {
             handle: Arc::new(handle),
             rt: rt.clone(),
-            _jump: parent.take(),
-        }));
+            _jump: parent.take().map(|(jump, _)| jump),
+        });
+        parent = Some((conn, plan.channel_timeouts));
     }
-    parent.ok_or_else(|| SshBackendError::Session {
-        detail: "no host to connect".into(),
-    })
+    parent
+        .map(|(conn, _)| conn)
+        .ok_or_else(|| SshBackendError::Session {
+            detail: "no host to connect".into(),
+        })
 }
 
 /// The TCP connection to the first host: its addresses in order, `ConnectionAttempts` rounds.
@@ -1761,38 +1779,309 @@ async fn password(
     Ok(last)
 }
 
+/// When something last used a channel or a session (OpenSSH `lastused`).
+#[derive(Debug)]
+pub(crate) struct LastUsed(Mutex<Instant>);
+
+impl LastUsed {
+    pub(crate) fn now() -> Self {
+        Self(Mutex::new(Instant::now()))
+    }
+
+    fn touch(&self) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
+    }
+
+    fn get(&self) -> Instant {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// The `ChannelTimeout` timer of a channel this backend opens (docs/design/ssh-backends.md
-/// "지시어 분류" `ChannelTimeout`): how long the channel may go without a message before it
-/// ends. The values are not applied yet: the resolution shows them as `not_supported` and
-/// every channel gets [`ChannelTimer::NONE`].
-#[derive(Clone, Copy, Debug)]
+/// "지시어 분류" `ChannelTimeout`): the channel ends when it carried nothing for the own limit
+/// of its type, or when no channel of its session carried anything for the `global` limit.
+/// Bytes that moved either way count ([`ChannelTimer::touch`], [`moves_bytes`]), as OpenSSH's
+/// `lastused`; so does the open. Control messages (a window adjust, a request's answer, an
+/// exit status) do not.
+#[derive(Clone, Debug)]
 pub(crate) struct ChannelTimer {
-    idle: Option<Duration>,
+    own: Option<Duration>,
+    global: Option<Duration>,
+    channel: Arc<LastUsed>,
+    session: Arc<LastUsed>,
 }
 
 impl ChannelTimer {
-    /// No timer.
-    pub(crate) const NONE: Self = Self { idle: None };
-
-    /// How long the channel may go without a message (`None`: no limit).
-    pub(crate) fn idle(self) -> Option<Duration> {
-        self.idle
+    /// The timer of a new exec channel (a command or a port discovery) of `session` under the
+    /// `ChannelTimeout` values of `res`, its target's resolution (the session key holds those
+    /// values, so every channel of a session has the same ones): [`command_timeouts`].
+    pub(crate) fn command(res: &Resolution, session: &Session) -> Self {
+        let (own, global) = command_timeouts(&res.options.channel_timeouts);
+        Self::with_limits(own, global, Arc::clone(&session.used))
     }
 
-    /// The next message of `channel` (`Channel::wait`). With a timer, `None` also when no
-    /// message came within it, as when the channel ends.
-    pub(crate) async fn wait(
-        self,
-        channel: &mut russh::Channel<russh::client::Msg>,
-    ) -> Option<russh::ChannelMsg> {
-        match self.idle {
-            None => channel.wait().await,
-            Some(idle) => tokio::time::timeout(idle, channel.wait())
-                .await
-                .ok()
-                .flatten(),
+    /// The timer of a new channel of type `kind` under the `ChannelTimeout` list `list`,
+    /// whose session last carried something at `session`.
+    pub(crate) fn new(list: &[String], kind: &str, session: Arc<LastUsed>) -> Self {
+        let (own, global) = channel_timeouts(list, kind);
+        Self::with_limits(own, global, session)
+    }
+
+    fn with_limits(
+        own: Option<Duration>,
+        global: Option<Duration>,
+        session: Arc<LastUsed>,
+    ) -> Self {
+        let timer = Self {
+            own,
+            global,
+            channel: Arc::new(LastUsed::now()),
+            session,
+        };
+        timer.touch();
+        timer
+    }
+
+    /// The limit that passed, or else when the next one passes (`None`: no limit).
+    fn next(&self) -> Result<Option<Instant>, Duration> {
+        let now = Instant::now();
+        let mut next: Option<Instant> = None;
+        for (limit, used) in [(self.own, &self.channel), (self.global, &self.session)] {
+            let Some(limit) = limit else { continue };
+            // A limit too long to add to the clock never passes.
+            let Some(at) = used.get().checked_add(limit) else {
+                continue;
+            };
+            if at <= now {
+                return Err(limit);
+            }
+            next = Some(next.map_or(at, |n| n.min(at)));
+        }
+        Ok(next)
+    }
+
+    /// The channel moved bytes.
+    pub(crate) fn touch(&self) {
+        self.channel.touch();
+        self.session.touch();
+    }
+
+    /// Waits until a limit passed and gives it; never ends without one.
+    pub(crate) async fn passed(&self) -> Duration {
+        loop {
+            match self.next() {
+                Err(limit) => return limit,
+                Ok(Some(at)) => tokio::time::sleep_until(at.into()).await,
+                Ok(None) => std::future::pending::<()>().await,
+            }
         }
     }
+
+    /// The next message of `channel` (`Channel::wait`), or `None` when the channel ends or a
+    /// limit passed first.
+    pub(crate) async fn wait(
+        &self,
+        channel: &mut russh::Channel<russh::client::Msg>,
+    ) -> Option<russh::ChannelMsg> {
+        let mut message = std::pin::pin!(channel.wait());
+        let mut passed = std::pin::pin!(self.passed());
+        let next = std::future::poll_fn(|cx| {
+            if let std::task::Poll::Ready(msg) = message.as_mut().poll(cx) {
+                return std::task::Poll::Ready(msg);
+            }
+            passed.as_mut().poll(cx).map(|_| None)
+        })
+        .await;
+        if next.as_ref().is_some_and(moves_bytes) {
+            self.touch();
+        }
+        next
+    }
+}
+
+/// Whether a message of a channel moved bytes (its data or its stderr), the only messages
+/// that count as its use: OpenSSH sets `lastused` where a read or a write moved bytes and at
+/// the open, not for control messages (`channels.c` `channel_set_used_time`).
+pub(crate) fn moves_bytes(msg: &russh::ChannelMsg) -> bool {
+    match msg {
+        russh::ChannelMsg::Data { data } | russh::ChannelMsg::ExtendedData { data, .. } => {
+            !data.is_empty()
+        }
+        _ => false,
+    }
+}
+
+/// A stream whose bytes count as the use of a channel ([`ChannelTimer::touch`]), each read
+/// and each write that moved something. A closing one also ends its reads with
+/// [`std::io::ErrorKind::TimedOut`] once a limit of the timer passed, for a stream whose reader
+/// never stops reading (a jump host's hop under its next session).
+pub(crate) struct Watched<S> {
+    inner: S,
+    timer: ChannelTimer,
+    closing: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S> Watched<S> {
+    /// Counts the bytes of `inner` only; the owner waits for [`ChannelTimer::passed`].
+    pub(crate) fn counting(inner: S, timer: ChannelTimer) -> Self {
+        Self {
+            inner,
+            timer,
+            closing: None,
+        }
+    }
+
+    /// Counts the bytes of `inner` and ends its reads when a limit passed.
+    pub(crate) fn closing(inner: S, timer: ChannelTimer) -> Self {
+        Self {
+            inner,
+            timer,
+            closing: Some(Box::pin(tokio::time::sleep_until(
+                tokio::time::Instant::now(),
+            ))),
+        }
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Watched<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::Poll;
+        let before = buf.filled().len();
+        let this = &mut *self;
+        match std::pin::Pin::new(&mut this.inner).poll_read(cx, buf) {
+            Poll::Ready(read) => {
+                if buf.filled().len() > before {
+                    this.timer.touch();
+                }
+                return Poll::Ready(read);
+            }
+            Poll::Pending => {}
+        }
+        let Some(sleep) = this.closing.as_mut() else {
+            return Poll::Pending;
+        };
+        loop {
+            match this.timer.next() {
+                Err(limit) => {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("the channel carried nothing for {limit:?} (ChannelTimeout)"),
+                    )));
+                }
+                Ok(None) => return Poll::Pending,
+                Ok(Some(at)) => {
+                    sleep.as_mut().reset(at.into());
+                    if sleep.as_mut().poll(cx).is_pending() {
+                        return Poll::Pending;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Watched<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = &mut *self;
+        let written = std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = written
+            && n > usize::MIN
+        {
+            this.timer.touch();
+        }
+        written
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// The channel type of a `session` channel, as `ChannelTimeout` patterns name it.
+pub(crate) const SESSION_CHANNEL: &str = "session";
+/// The type OpenSSH relabels a `session` channel to once it sent the `exec` request
+/// (`clientloop.c` `client_session2_setup`).
+pub(crate) const SESSION_COMMAND_CHANNEL: &str = "session:command";
+/// The `ChannelTimeout` type of the whole connection's timer (`channel_add_timeout`).
+const GLOBAL_TIMEOUT: &str = "global";
+/// The channel type of a tunnel's forwarded connection (`ssh -L`).
+pub(crate) const DIRECT_TCPIP_CHANNEL: &str = "direct-tcpip";
+/// The channel type of a jump host's next hop: the `direct-tcpip` channel `ssh -W` opens,
+/// which OpenSSH gives this type (`ssh -vvv -W` names the channel `stdio-forward`).
+pub(crate) const STDIO_FORWARD_CHANNEL: &str = "stdio-forward";
+
+/// The limits `ChannelTimeout` gives a channel of type `kind`, as OpenSSH reads the list
+/// (`ssh.c` `channel_add_timeout` calls, `channels.c` `lookup_timeout`): the first entry whose
+/// type pattern matches `kind` is its own limit (`0`: none, later matches do not count), and
+/// the last `global=` entry is the connection's limit (`0`: none). `none` is no entry.
+pub(crate) fn channel_timeouts(
+    list: &[String],
+    kind: &str,
+) -> (Option<Duration>, Option<Duration>) {
+    let global = entries(list)
+        .filter(|(pattern, _)| *pattern == GLOBAL_TIMEOUT)
+        .last()
+        .and_then(|(_, time)| limit(time));
+    (first_match(list, kind).flatten(), global)
+}
+
+/// The limits of an exec channel: those of type `session`, then, as OpenSSH relabels the
+/// channel `session:command` once it sent the `exec` request (`channels.c`
+/// `channel_set_xtype`), the limit of the first entry matching that type when it is not `0`
+/// takes the place of the `session` one.
+pub(crate) fn command_timeouts(list: &[String]) -> (Option<Duration>, Option<Duration>) {
+    let (own, global) = channel_timeouts(list, SESSION_CHANNEL);
+    match first_match(list, SESSION_COMMAND_CHANNEL) {
+        Some(Some(relabelled)) => (Some(relabelled), global),
+        _ => (own, global),
+    }
+}
+
+/// The `type=time` entries of a `ChannelTimeout` list.
+fn entries(list: &[String]) -> impl Iterator<Item = (&str, &str)> {
+    list.iter().filter_map(|entry| entry.split_once('='))
+}
+
+/// The limit of the first entry other than `global=` whose pattern matches `kind`
+/// (`lookup_timeout`): `None` when none matches, `Some(None)` when it is `0`.
+fn first_match(list: &[String], kind: &str) -> Option<Option<Duration>> {
+    entries(list)
+        .filter(|(pattern, _)| *pattern != GLOBAL_TIMEOUT)
+        .find(|(pattern, _)| tasty_net_ssh_config::match_pattern(kind, pattern))
+        .map(|(_, time)| limit(time))
+}
+
+/// One interval, in seconds with their fraction as `ssh` reads them
+/// (`parse_pattern_interval`); `0` is no limit and an interval too long for a `Duration` is
+/// the longest one.
+fn limit(time: &str) -> Option<Duration> {
+    tasty_net_ssh_config::convtime_double(time)
+        .map(|secs| Duration::try_from_secs_f64(secs).unwrap_or(Duration::MAX))
+        .filter(|d| !d.is_zero())
 }
 
 /// A `session` channel [`open_session_channel`] opened, with its timer.
@@ -1924,7 +2213,11 @@ pub(crate) async fn open_session_channel(
     by: OpenBy<'_>,
 ) -> Result<Bounded<SessionChannel>, SshBackendError> {
     match open_channel(handle, ChannelKind::Session, open_timeout, Some(by)).await {
-        Opened::Channel(channel) => Ok(Bounded::Done(SessionChannel { channel, timer })),
+        Opened::Channel(channel) => {
+            // The open counts as the channel's use (OpenSSH sets `lastused` on a new channel).
+            timer.touch();
+            Ok(Bounded::Done(SessionChannel { channel, timer }))
+        }
         Opened::Failed(e) => Err(SshBackendError::Session {
             detail: format!("the exec channel did not open: {e}"),
         }),

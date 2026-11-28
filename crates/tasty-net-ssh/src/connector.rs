@@ -465,9 +465,13 @@ impl SshConnector {
                 }
                 let session =
                     crate::embedded::session::open(ctx, &chain).map_err(TunnelError::Backend)?;
-                let tunnel =
-                    crate::embedded::tunnel::Tunnel::open(session, remote_port, ctx.settings)
-                        .map_err(TunnelError::LocalPort)?;
+                let tunnel = crate::embedded::tunnel::Tunnel::open(
+                    session,
+                    remote_port,
+                    ctx.settings,
+                    &chain.dest.options.channel_timeouts,
+                )
+                .map_err(TunnelError::LocalPort)?;
                 Ok(SshTunnel::embedded(
                     tunnel,
                     selected.clone(),

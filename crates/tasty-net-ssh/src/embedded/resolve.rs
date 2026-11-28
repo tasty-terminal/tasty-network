@@ -275,6 +275,7 @@ pub(crate) fn resolve_chain(
     ctx.command = purpose.command();
     let dest = set.resolve(&target.destination, &ctx);
     let mut notes = Vec::new();
+    // A tunnel's channels on the target are `direct-tcpip`; the other uses open `session`.
     absorb(&mut notes, &dest)?;
     let mut hops: Vec<Resolution> = Vec::new();
     let mut next = jump_of(&dest);
@@ -282,6 +283,7 @@ pub(crate) fn resolve_chain(
         let mut hop_ctx = local_context(settings);
         hop_ctx.command_line = cl;
         let hop = set.resolve(&destination, &hop_ctx);
+        // A jump host carries the `direct-tcpip` channel of the next hop only.
         absorb(&mut notes, &hop)?;
         let seen = std::iter::once(&dest).chain(hops.iter()).any(|r| {
             r.host == hop.host
@@ -343,21 +345,11 @@ fn jump_of(res: &Resolution) -> Option<(String, Vec<CommandLineValue>)> {
 }
 
 /// Adds the notes of `res` to `notes` and stops at its refusal or a missing user.
+/// `ChannelTimeout` needs no note: every channel this backend opens has its timer
+/// ([`super::session::ChannelTimer`], docs/design/ssh-backends.md "지시어 분류").
 fn absorb(notes: &mut Vec<ConfigNote>, res: &Resolution) -> Result<(), SshBackendError> {
     for n in &res.notes {
         let note = config_note(n);
-        if !notes.contains(&note) {
-            notes.push(note);
-        }
-    }
-    // The channel timers of `ChannelTimeout` are not in this stage: shown, not silently
-    // dropped (docs/design/ssh-backends.md "후속 작업과 미정").
-    if !res.options.channel_timeouts.is_empty() {
-        let note = backend_note(
-            "channeltimeout",
-            &res.source_of("channeltimeout"),
-            NoteClass::NotSupported,
-        );
         if !notes.contains(&note) {
             notes.push(note);
         }
