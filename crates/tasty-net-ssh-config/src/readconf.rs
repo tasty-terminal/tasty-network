@@ -78,7 +78,7 @@ use std::path::{Path, PathBuf};
 use sha1::Digest as _;
 
 use crate::algorithms::AlgList;
-use crate::keywords::{Lookup, Op, keyword_name, parse_token};
+use crate::keywords::{DistributionValue, Lookup, Op, keyword_name, parse_token};
 use crate::matching::{ListMatch, match_hostname, match_pattern, match_pattern_list};
 use crate::misc::{
     self, Account, ExpandError, Token, Uri, WHITESPACE, a2port, a2tun, argv_split, atoi_err,
@@ -1189,6 +1189,29 @@ impl<'a> Reader<'a> {
                     NoteAction::Ignored,
                     NoteClass::IgnoredUnknownKeyword,
                 );
+                return Ok(());
+            }
+            Lookup::Distribution(value) => {
+                // Read and not applied (docs/design/ssh-backends.md "배포판이 더한 지시어"):
+                // shown once, at the first line that applies. A value it needs must be there
+                // (a comment alone leaves no argument), as the distribution's `ssh` reads it.
+                let missing = av.peek().is_none_or(str::is_empty);
+                match value {
+                    DistributionValue::Flag if missing => {
+                        return bad("unsupported option \"\".");
+                    }
+                    DistributionValue::Text if missing => return bad("Missing argument."),
+                    DistributionValue::Time if missing => return bad("missing time value."),
+                    _ => {}
+                }
+                if *active
+                    && !self
+                        .notes
+                        .iter()
+                        .any(|n| n.keyword == keyword && n.class == NoteClass::NotSupported)
+                {
+                    self.note(&keyword, origin, NoteAction::Shown, NoteClass::NotSupported);
+                }
                 return Ok(());
             }
             Lookup::Known(op) => op,

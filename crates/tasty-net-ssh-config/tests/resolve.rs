@@ -393,6 +393,141 @@ fn ignore_unknown_applies_only_before_the_line() {
     );
 }
 
+/// The notes of `keyword`: (action, class, file line).
+fn notes_of(r: &Resolution, keyword: &str) -> Vec<(NoteAction, NoteClass, Option<usize>)> {
+    r.notes
+        .iter()
+        .filter(|n| n.keyword == keyword)
+        .map(|n| {
+            let line = match &n.origin {
+                Origin::File { line, .. } => Some(*line),
+                _ => None,
+            };
+            (n.action, n.class, line)
+        })
+        .collect()
+}
+
+/// The layout of a Fedora system configuration: a `Match final all` block includes the
+/// crypto-policies file, which has the distribution keyword `GSSAPIKexAlgorithms`
+/// (docs/design/ssh-backends.md "배포판이 더한 지시어"). It is read and not applied, with a
+/// note at its line. Unix only: the Include names an absolute path. The path is quoted, as a
+/// temporary folder can have spaces in it.
+#[cfg(unix)]
+#[test]
+fn a_distribution_keyword_in_an_included_crypto_policy_is_not_refused() {
+    let dir = folder();
+    let policy = write(
+        &dir,
+        "openssh.config",
+        "Ciphers aes256-gcm@openssh.com,aes128-ctr\n\
+         GSSAPIKexAlgorithms gss-curve25519-sha256-,gss-group14-sha256-\n\
+         RequiredRSASize 2048\n",
+    );
+    let top = write(
+        &dir,
+        "config",
+        &format!(
+            "Match final all\n\tInclude \"{}\"\n\tGSSAPIAuthentication yes\n",
+            policy.display()
+        ),
+    );
+    let r = ConfigSet::load(ConfigInputs {
+        files: ConfigFiles::Only(top),
+    })
+    .expect("load")
+    .resolve("web", &context(Vec::new()));
+    assert_eq!(refusal_kind(&r), None, "{:?}", r.refusal);
+    assert_eq!(
+        notes_of(&r, "gssapikexalgorithms"),
+        vec![(NoteAction::Shown, NoteClass::NotSupported, Some(2))]
+    );
+    // The values around it are applied.
+    assert_eq!(
+        r.source_of("ciphers").to_string(),
+        format!("file:{}:1", policy.display())
+    );
+    assert_eq!(
+        r.source_of("requiredrsasize").to_string(),
+        format!("file:{}:3", policy.display())
+    );
+}
+
+/// Every distribution keyword is read and not applied, with one note at its first line that
+/// applies; an unknown keyword is still refused (docs/design/ssh-backends.md "배포판이 더한
+/// 지시어").
+#[test]
+fn distribution_keywords_are_shown_and_not_refused() {
+    // Every name of the list, written twice: one note each, at the first line.
+    let all = resolve(
+        "GSSAPIKeyExchange yes\nGSSAPIClientIdentity alice@EXAMPLE\nGSSAPIServerIdentity host@web\n\
+         GSSAPIRenewalForcesRekey yes\nGSSAPITrustDns yes\nGSSAPIKexAlgorithms gss-gex-sha1-\n\
+         ProtocolKeepAlives 30\nSetupTimeOut 30\nUseBlacklistedKeys no\nGSSAPIKeyExchange no\n",
+        "web",
+    );
+    assert_eq!(refusal_kind(&all), None, "{:?}", all.refusal);
+    for (line, keyword) in [
+        "gssapikeyexchange",
+        "gssapiclientidentity",
+        "gssapiserveridentity",
+        "gssapirenewalforcesrekey",
+        "gssapitrustdns",
+        "gssapikexalgorithms",
+        "protocolkeepalives",
+        "setuptimeout",
+        "useblacklistedkeys",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            notes_of(&all, keyword),
+            vec![(NoteAction::Shown, NoteClass::NotSupported, Some(line + 1))],
+            "{keyword}"
+        );
+    }
+    // Not applied: the `ServerAliveInterval` the Debian aliases stand for keeps its default.
+    assert_eq!(all.source_of("serveraliveinterval"), Origin::Default);
+
+    // A block that does not apply leaves no note and no refusal.
+    let inactive = resolve("Host never\n    GSSAPIKexAlgorithms gss-gex-sha1-\n", "web");
+    assert_eq!(refusal_kind(&inactive), None);
+    assert!(notes_of(&inactive, "gssapikexalgorithms").is_empty());
+
+    // A name outside the list is still unknown.
+    let unknown = resolve("GSSAPINoSuchOption yes\n", "web");
+    assert_eq!(refusal_kind(&unknown), Some(RefusalKind::UnknownKeyword));
+}
+
+/// A distribution keyword that needs a value refuses a line whose value is only a comment,
+/// as the distribution's `ssh` does (Ubuntu 24.04 `ssh -G -o 'GSSAPIKeyExchange=# comment'`);
+/// the deprecated `UseBlacklistedKeys` needs none (docs/design/ssh-backends.md "배포판이 더한
+/// 지시어").
+#[test]
+fn a_distribution_keyword_without_its_value_is_refused() {
+    for (line, message) in [
+        ("GSSAPIKeyExchange # comment", "unsupported option \"\"."),
+        ("GSSAPITrustDns #", "unsupported option \"\"."),
+        ("GSSAPIClientIdentity # comment", "Missing argument."),
+        ("GSSAPIKexAlgorithms # comment", "Missing argument."),
+        ("SetupTimeOut # comment", "missing time value."),
+    ] {
+        let r = resolve(&format!("{line}\n"), "web");
+        let f = r
+            .refusal
+            .as_ref()
+            .unwrap_or_else(|| panic!("{line}: not refused"));
+        assert_eq!(f.kind, RefusalKind::ConfigError, "{line}: {f}");
+        assert!(f.message.contains(message), "{line}: {f}");
+        assert!(
+            r.notes.iter().all(|n| n.class != NoteClass::NotSupported),
+            "{line}"
+        );
+    }
+    let deprecated = resolve("UseBlacklistedKeys # comment\n", "web");
+    assert_eq!(refusal_kind(&deprecated), None, "{:?}", deprecated.refusal);
+}
+
 #[test]
 fn first_value_wins_and_sources() {
     let r = resolve(

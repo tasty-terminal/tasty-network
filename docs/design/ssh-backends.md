@@ -465,6 +465,7 @@ OpenSSH 10.6p2의 `keywords[]`(`readconf.c:178`–`:325`)에는 132개 항목이
 | 보안 관련 미구현 | 적용되면 그 연결을 네트워크에 나가기 전에 거부한다 | `refused` |
 | 읽었지만 미지원 | 값을 읽고 적용하지 않는다. 연결은 계속한다 | `shown` |
 | OpenSSH가 버린 지시어 | OpenSSH도 적용하지 않는다(`oDeprecated`·`oUnsupported`·`oIgnore`, `readconf.c:2579`–`:2589`) | `shown`(`oIgnore`는 `ignored`) |
+| 배포판이 더한 지시어 | 업스트림에 없는 이름이지만 모르는 지시어로 거부하지 않는다. 읽고 적용하지 않는다(아래 "배포판이 더한 지시어") | `shown` |
 | 모르는 지시어 | 파일 전체를 거부한다(아래) | `refused` / `ignored` |
 
 거부와 표시를 가르는 기준(director 2881이 추가 결정 4의 "보안 관련"을 다듬었다): 묻는 것은 "그 값을 구현하지 않고 무시하면 무엇이 되는가"다.
@@ -476,7 +477,7 @@ OpenSSH 10.6p2의 `keywords[]`(`readconf.c:178`–`:325`)에는 132개 항목이
 ### 모르는 지시어
 
 - OpenSSH는 모르는 이름을 만나면 그 줄이 어느 블록에 있든(적용되지 않는 `Host` 블록 안이어도) 오류로 센다. 이름 찾기(`parse_token`, `readconf.c:959`–`:973`)가 블록 적용 판정보다 먼저이기 때문이다. 그 파일을 다 읽은 뒤 `terminating, N bad configuration options`로 끝낸다(`readconf.c:2672`–`:2681`). 적용되지 않는 블록 안의 `Include`도 OpenSSH는 "parse only"로 읽으므로(`readconf.c:2125`–`:2140`, `SSHCONF_NEVERMATCH`) 그 파일의 모르는 이름도 같다. 내장 백엔드도 같다: 모르는 이름이 하나라도 있으면 그 파일을 읽는 모든 연결을 거부하고, 파일 단위 `ConfigNote`(`unknown_keyword`, 파일·줄)를 남긴다.
-- 예외는 `IgnoreUnknown`뿐이다. OpenSSH는 그 줄을 읽는 때에 이미 정해진 `IgnoreUnknown` 값의 패턴과 맞는 모르는 이름만 무시한다(`oIgnoredUnknownOption`). `IgnoreUnknown` 자체는 첫 값 우선이고 적용되는 블록에서만 정해진다(`readconf.c:2211`–`:2213`, `parse_string`). 그래서 그 줄보다 뒤에 있거나 적용되지 않는 블록에 있는 `IgnoreUnknown`은 무시를 만들지 않는다. 내장 백엔드도 같은 순서로 판정한다.
+- [배포판이 더한 지시어](#배포판이-더한-지시어)의 이름은 모르는 이름이 아니다. 그 밖의 예외는 `IgnoreUnknown`뿐이다. OpenSSH는 그 줄을 읽는 때에 이미 정해진 `IgnoreUnknown` 값의 패턴과 맞는 모르는 이름만 무시한다(`oIgnoredUnknownOption`). `IgnoreUnknown` 자체는 첫 값 우선이고 적용되는 블록에서만 정해진다(`readconf.c:2211`–`:2213`, `parse_string`). 그래서 그 줄보다 뒤에 있거나 적용되지 않는 블록에 있는 `IgnoreUnknown`은 무시를 만들지 않는다. 내장 백엔드도 같은 순서로 판정한다.
 - `IgnoreUnknown`은 아는 이름에는 효과가 없다. 그래서 보안 관련 미구현 지시어의 거부를 무를 수 없다.
 
 ### 아는 지시어의 판정 때
@@ -553,6 +554,20 @@ OpenSSH 10.6p2의 `keywords[]`(`readconf.c:178`–`:325`)에는 132개 항목이
 - `oDeprecated`: `Cipher`, `FallBackToRsh`, `GlobalKnownHostsFile2`, `RhostsAuthentication`, `UserKnownHostsFile2`, `UseRoaming`, `UseRsh`, `UsePrivilegedPort`.
 - `oUnsupported`: `AFSTokenPassing`, `KerberosAuthentication`, `KerberosTGTPassing`, `RSAAuthentication`, `RhostsRSAAuthentication`, `CompressionLevel`. GSSAPI·PKCS#11 없이 빌드한 OpenSSH에서 `oUnsupported`가 되는 네 이름은 위 분류의 기준 갈래에 따라 다룬다.
 - `oIgnore`: `Protocol`.
+
+### 배포판이 더한 지시어
+
+배포판은 OpenSSH에 패치를 더해 `keywords[]`에 이름을 늘린다. Fedora의 시스템 설정(45에서 확인)은 `ssh_config.d/50-redhat.conf`의 `Match final all` 블록에서 crypto-policies 파일(`/etc/crypto-policies/back-ends/openssh.config`)을 `Include`하고, 그 파일에 `GSSAPIKexAlgorithms`가 있다. 업스트림 기준판에는 없는 이름이라 모르는 지시어로 거부하면 그런 호스트에서 내장 백엔드의 모든 연결이 막힌다.
+
+그래서 아래 이름은 업스트림 `ssh`와 다르게 받는다. 업스트림 `ssh`는 모르는 지시어로 멈추지만, 내장 백엔드는 그 배포판의 `ssh`처럼 아는 이름으로 읽는다. 값은 적용하지 않고, 적용되는 블록에 적힌 이름마다 첫 줄에 `ConfigNote`(`not_supported`, 파일·줄)를 남긴다. 아는 이름이므로 `IgnoreUnknown`은 효과가 없다. 값의 형식은 보지 않는다. 다만 그 배포판 `ssh`가 값을 요구하는 이름에 값이 없으면(주석만 있어 인수가 비는 줄 포함) 그 배포판 `ssh`처럼 같은 종류 지시어의 빈 인수 오류로 거부한다. `UseBlacklistedKeys`는 그 배포판에서도 값을 요구하지 않는다. 이 목록 밖의 모르는 이름은 [모르는 지시어](#모르는-지시어)대로 거부한다. `ssh.overrides`는 업스트림 표로 판정하므로 이 이름을 받지 않는다. 내장 백엔드의 `ssh -G` 형식 출력에도 나오지 않는다.
+
+목록의 근거는 배포판 `ssh`가 그 이름을 받는지(`ssh -F /dev/null -G -o <이름>=<값>`이 `Bad configuration option`을 내지 않는다)와 그 배포판의 `ssh_config(5)`다. 확인한 판: Fedora 45(OpenSSH 10.6p1), Ubuntu 24.04(OpenSSH 9.6p1).
+
+| 지시어 | 확인한 배포판 | 그 배포판에서의 뜻 | 적용하지 않아도 되는 이유 |
+|---|---|---|---|
+| `GSSAPIKeyExchange`, `GSSAPIKexAlgorithms`, `GSSAPIClientIdentity`, `GSSAPIServerIdentity`, `GSSAPIRenewalForcesRekey`, `GSSAPITrustDns` | Fedora 45, Ubuntu 24.04 | GSSAPI 키 교환과 GSSAPI 인증의 이름·신뢰 설정 | GSSAPI를 쓰지 않는다(`GSSAPIAuthentication`과 같다). 키 교환은 호스트 키로 확인하는 보통의 키 교환이다 |
+| `ProtocolKeepAlives`, `SetupTimeOut` | Ubuntu 24.04 | `ServerAliveInterval`의 별칭(`ssh_config(5)`: Debian-specific) | 서버 생존 확인 메시지를 보내지 않을 뿐이다. `ServerAliveInterval`로 적으면 적용한다 |
+| `UseBlacklistedKeys` | Ubuntu 24.04 | 그 배포판에서도 버린 지시어(`ssh -v`가 `Deprecated option`을 낸다) | 그 배포판도 적용하지 않는다 |
 
 ## 호스트 키 판정
 

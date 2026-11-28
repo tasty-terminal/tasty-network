@@ -211,6 +211,80 @@ fn an_unknown_keyword_in_a_file_refuses_like_openssh() {
     assert_eq!(refusal.kind, "unknown_keyword", "{refusal}");
 }
 
+/// A system configuration laid out as Fedora's: `ssh_config.d/50-*.conf` includes a
+/// crypto-policies file with the distribution keyword `GSSAPIKexAlgorithms` in a
+/// `Match final all` block. The embedded backend still connects, and shows the keyword at its
+/// line (docs/design/ssh-backends.md "배포판이 더한 지시어"). Unix only: the Include names an
+/// absolute path.
+#[cfg(unix)]
+#[test]
+fn a_distribution_keyword_in_the_system_file_still_connects() {
+    use crate::embedded::test_server::{DirectReply, ExecReply, TestServer};
+    let dir = Dir::new("distribution");
+    let write = |path: &std::path::Path, text: &str| {
+        use std::os::unix::fs::PermissionsExt as _;
+        // Included files are read with OpenSSH's permission check; a umask of 002 would make
+        // them group writable and refused.
+        const MODE: u32 = 0o644;
+        std::fs::write(path, text).expect("write");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(MODE)).expect("mode");
+    };
+    let key = dir.0.join("id_test");
+    let known = dir.0.join("known_hosts");
+    let server = TestServer::start(&key, ExecReply::Silent, DirectReply::Refuse(2));
+    std::fs::write(&known, format!("{}\n", server.known_hosts_line())).expect("known_hosts");
+    write(&dir.0.join("config"), &server.config(&key, &known));
+    let drop_in = dir.0.join("ssh_config.d");
+    std::fs::create_dir_all(&drop_in).expect("ssh_config.d");
+    let policy = dir.0.join("openssh.config");
+    write(
+        &policy,
+        "GSSAPIKexAlgorithms gss-curve25519-sha256-,gss-nistp256-sha256-\n",
+    );
+    write(
+        &drop_in.join("50-vendor.conf"),
+        &format!(
+            "Match final all\n\tInclude \"{}\"\n\tGSSAPIAuthentication yes\n",
+            policy.display()
+        ),
+    );
+    let system = dir.0.join("ssh_config");
+    write(
+        &system,
+        &format!("Include \"{}/*.conf\"\n", drop_in.display()),
+    );
+    // No `embedded.config_file`: like `ssh -F`, it would leave the system file unread.
+    let mut s = settings("embedded");
+    s.set_text("embedded.ssh_dir", &dir.0.to_string_lossy())
+        .expect("ssh_dir");
+    s.set_text("embedded.system_config_file", &system.to_string_lossy())
+        .expect("system");
+    s.set_text("embedded.home", &dir.0.to_string_lossy())
+        .expect("home");
+    s.set_text("embedded.local_user", "u").expect("user");
+    let connector = SshConnector::new(s);
+    let selected = connector.select(&SshTarget::parse("h")).expect("embedded");
+
+    let (_, notes) = connector
+        .resolve(
+            &selected,
+            &SshTarget::parse("h.example"),
+            &SshPurpose::Tunnel,
+        )
+        .expect("not refused")
+        .expect("the embedded backend resolves");
+    assert!(
+        notes.iter().any(|n| {
+            n.keyword.eq_ignore_ascii_case("gssapikexalgorithms")
+                && n.class == NoteClass::NotSupported
+                && n.action == NoteAction::Shown
+                && n.line == Some(1)
+        }),
+        "{notes:?}"
+    );
+    open_session(&connector).expect("the session opens");
+}
+
 #[test]
 fn the_resolved_target_carries_only_the_values_that_choose_the_target() {
     let dir = Dir::new("sources");

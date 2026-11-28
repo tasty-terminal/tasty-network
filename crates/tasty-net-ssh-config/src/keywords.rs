@@ -282,10 +282,48 @@ pub(crate) const KEYWORDS: &[(&str, Op)] = &[
     ("warnweakcrypto", Op::WarnWeakCrypto),
 ];
 
+/// Keywords that distribution patches add to `keywords[]` of their OpenSSH client, lower-cased
+/// (docs/design/ssh-backends.md "배포판이 더한 지시어"). The upstream port does not know them;
+/// this crate reads them and applies none of them, so a distribution's system configuration
+/// (Fedora includes a crypto-policies file with `GSSAPIKexAlgorithms`) is not refused.
+/// Each has the kind of value its distribution's `ssh` reads, only to refuse a missing one
+/// the same way ([`DistributionValue`]).
+pub(crate) const DISTRIBUTION_KEYWORDS: &[(&str, DistributionValue)] = &[
+    // The GSSAPI key exchange patch, seen on Fedora 45 and Ubuntu 24.04.
+    ("gssapikeyexchange", DistributionValue::Flag),
+    ("gssapiclientidentity", DistributionValue::Text),
+    ("gssapiserveridentity", DistributionValue::Text),
+    ("gssapirenewalforcesrekey", DistributionValue::Flag),
+    ("gssapitrustdns", DistributionValue::Flag),
+    ("gssapikexalgorithms", DistributionValue::Text),
+    // Debian patches, seen on Ubuntu 24.04: aliases of `ServerAliveInterval`, and a
+    // deprecated keyword.
+    ("protocolkeepalives", DistributionValue::Time),
+    ("setuptimeout", DistributionValue::Time),
+    ("useblacklistedkeys", DistributionValue::Any),
+];
+
+/// The value a distribution keyword needs. The value is not applied and its form is not
+/// checked; a missing one (no argument, or only a comment) is refused with the message a
+/// keyword of that kind gives (Ubuntu 24.04 `ssh -G -o '<keyword>=# comment'`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DistributionValue {
+    /// A yes/no flag (`parse_flag`).
+    Flag,
+    /// A string (`parse_string`, `Missing argument.`).
+    Text,
+    /// A time (`missing time value.`).
+    Time,
+    /// Nothing needed: a deprecated keyword (`oDeprecated` consumes the line).
+    Any,
+}
+
 /// The result of `parse_token`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Lookup {
     Known(Op),
+    /// A keyword of [`DISTRIBUTION_KEYWORDS`]: known, read and not applied.
+    Distribution(DistributionValue),
     /// `oIgnoredUnknownOption`: unknown, but matched by `IgnoreUnknown`.
     IgnoredUnknown,
     /// `oBadOption`.
@@ -296,6 +334,13 @@ pub(crate) enum Lookup {
 pub(crate) fn parse_token(keyword: &str, ignored_unknown: Option<&str>) -> Lookup {
     if let Some((_, op)) = KEYWORDS.iter().find(|(name, _)| *name == keyword) {
         return Lookup::Known(*op);
+    }
+    // A distribution's `ssh` knows these names, so `IgnoreUnknown` has no effect on them.
+    if let Some((_, value)) = DISTRIBUTION_KEYWORDS
+        .iter()
+        .find(|(name, _)| *name == keyword)
+    {
+        return Lookup::Distribution(*value);
     }
     if let Some(patterns) = ignored_unknown
         && crate::matching::match_pattern_list(keyword, patterns, true)
@@ -467,12 +512,60 @@ mod tests {
         assert_eq!(names.len(), KEYWORDS.len());
     }
 
+    /// The distribution keywords are lower-case, unique, not upstream keywords, and the same
+    /// list as docs/design/ssh-backends.md "배포판이 더한 지시어".
+    #[test]
+    fn distribution_keywords_are_new_names_and_match_the_design() {
+        let mut ours: Vec<&str> = DISTRIBUTION_KEYWORDS.iter().map(|(n, _)| *n).collect();
+        assert!(
+            ours.iter()
+                .all(|n| n.bytes().all(|c| !c.is_ascii_uppercase()))
+        );
+        assert!(ours.iter().all(|n| !KEYWORDS.iter().any(|(k, _)| k == n)));
+        ours.sort_unstable();
+        let before = ours.len();
+        ours.dedup();
+        assert_eq!(ours.len(), before);
+
+        const DESIGN: &str = include_str!("../../../docs/design/ssh-backends.md");
+        let heading = "\n### 배포판이 더한 지시어\n";
+        let section = DESIGN
+            .split_once(heading)
+            .map(|(_, rest)| rest.split_once("\n#").map_or(rest, |(s, _)| s))
+            .expect("ssh-backends.md has the section");
+        let mut documented: Vec<String> = section
+            .lines()
+            .filter(|l| l.starts_with('|'))
+            .skip(2)
+            .flat_map(|l| {
+                l.split('|')
+                    .nth(1)
+                    .unwrap_or("")
+                    .split('`')
+                    .skip(1)
+                    .step_by(2)
+                    .map(str::to_ascii_lowercase)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        documented.sort_unstable();
+        assert_eq!(documented, ours);
+    }
+
     #[test]
     fn lookup() {
         assert_eq!(parse_token("host", None), Lookup::Known(Op::Host));
         assert_eq!(parse_token("nosuch", None), Lookup::Unknown);
         assert_eq!(parse_token("nosuch", Some("No*")), Lookup::IgnoredUnknown);
         assert_eq!(parse_token("nosuch", Some("other")), Lookup::Unknown);
+        assert_eq!(
+            parse_token("gssapikexalgorithms", None),
+            Lookup::Distribution(DistributionValue::Text)
+        );
+        assert_eq!(
+            parse_token("gssapikexalgorithms", Some("gssapi*")),
+            Lookup::Distribution(DistributionValue::Text)
+        );
         assert_eq!(
             keyword_name(Op::KbdInteractiveAuthentication),
             "kbdinteractiveauthentication"
