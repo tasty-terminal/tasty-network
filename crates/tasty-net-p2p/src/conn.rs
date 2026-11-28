@@ -33,6 +33,8 @@ pub struct P2pCancel(Arc<CancelState>);
 struct CancelState {
     set: AtomicBool,
     notify: Notify,
+    /// The number of the latest connection attempt started with this signal.
+    attempt: Mutex<Option<u64>>,
 }
 
 impl P2pCancel {
@@ -50,6 +52,28 @@ impl P2pCancel {
     /// Whether the signal is set.
     pub fn is_cancelled(&self) -> bool {
         self.0.set.load(Ordering::SeqCst)
+    }
+
+    /// The number ([`P2pConnectionInfo::id`], the [`crate::Subject::Connection`] of its events)
+    /// of the latest connection attempt [`crate::P2pEndpoint::connect_with_cancel`] started
+    /// with this signal: `None` until the attempt starts (it may show in
+    /// [`crate::P2pEndpoint::connections`] a moment before). A connect that ends before it starts
+    /// an attempt (P2P off, this device's own ID, the endpoint not registered) leaves no number.
+    pub fn attempt(&self) -> Option<u64> {
+        *self
+            .0
+            .attempt
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The attempt `id` was started with this signal.
+    pub(crate) fn started(&self, id: u64) {
+        *self
+            .0
+            .attempt
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(id);
     }
 
     /// Ends when the signal is set.

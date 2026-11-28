@@ -308,6 +308,7 @@ pub(crate) async fn dial(
             i.rendezvous = Some(core.server);
         },
     );
+    cancel.started(t.id);
     // The endpoint's end cancels the attempt here too; its caller was already woken.
     let mut down = core.shutdown.subscribe();
     let r = tokio::select! {

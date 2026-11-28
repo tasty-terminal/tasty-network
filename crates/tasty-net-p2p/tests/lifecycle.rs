@@ -1446,3 +1446,50 @@ fn a_frame_cut_by_the_end_of_the_stream_is_malformed() {
         d.ep.close();
     }
 }
+
+/// The number a connect's signal reports is the attempt that connect started: the subject of
+/// that attempt's transitions. Every connect gets its own number; a connect that starts no
+/// attempt (this device's own ID) leaves none (docs/design/p2p.md "스트림과 연결 (어댑터와의
+/// 경계)").
+#[test]
+fn a_connect_reports_the_number_of_its_attempt() {
+    let w = World::new();
+    let s = w.server(1, server_settings());
+    let n = w.net.nat(1, NatSpec::eim());
+    let d = device(&n, 2, 1, &s, settings(&[]));
+    registered(&d);
+    let own = tasty_net_p2p::P2pCancel::new();
+    assert!(d.ep.connect_with_cancel(d.id(), &own).is_err());
+    assert_eq!(own.attempt(), None, "no attempt to this device itself");
+    // Nobody on the server has this key: each attempt starts and ends `not_found`.
+    let numbers: Vec<u64> = (0..2)
+        .map(|_| {
+            let cancel = tasty_net_p2p::P2pCancel::new();
+            let r = d.ep.connect_with_cancel(key(9).id(), &cancel);
+            assert!(
+                matches!(
+                    r.as_ref()
+                        .err()
+                        .and_then(tasty_net_p2p::P2pError::connect_error),
+                    Some(P2pConnectError::PeerNotFound)
+                ),
+                "{r:?}"
+            );
+            cancel.attempt().expect("the attempt's number")
+        })
+        .collect();
+    assert_ne!(numbers[0], numbers[1]);
+    let events = d.ep.events();
+    for number in numbers {
+        let started = events.iter().any(|e| {
+            matches!(e, P2pEvent::Transition {
+                subject: Subject::Connection(id),
+                from: None,
+                to: Phase::Attempt(AttemptPhase::Requesting),
+                ..
+            } if *id == number)
+        });
+        assert!(started, "attempt {number} in {events:#?}");
+    }
+    d.ep.close();
+}
