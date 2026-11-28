@@ -226,6 +226,34 @@ impl Scene {
         dialer
     }
 
+    /// The `--ssh-setting` arguments that give a dialer's embedded backend this scene's
+    /// configuration files instead of the host's (docs/design/ssh-backends.md "시험 목록"
+    /// 내장 백엔드 attach): an SSH folder without a user file, and a system file of its own
+    /// (not `embedded.config_file`, which leaves the system file unread like `ssh -F`). The
+    /// system file has what Fedora's crypto-policies file has and the upstream tables lack
+    /// (the keyword `GSSAPIKexAlgorithms` and the key exchange name `mlkem1024nistp384-sha384`)
+    /// in a `Match final all` block like Fedora's, so the attach also shows that they do not
+    /// refuse the connection (docs/design/ssh-backends.md "배포판이 더한 지시어").
+    pub fn embedded_config_args(&self) -> Vec<String> {
+        let dir = self.dir.as_ref().expect("the scene folder").path();
+        let ssh_dir = dir.join("embedded-ssh");
+        std::fs::create_dir_all(&ssh_dir).expect("the embedded backend's SSH folder");
+        let system = dir.join("embedded-ssh_config");
+        std::fs::write(
+            &system,
+            "Match final all\n\tGSSAPIKexAlgorithms gss-curve25519-sha256-,gss-nistp256-sha256-\n\
+             \tKexAlgorithms mlkem768x25519-sha256,mlkem1024nistp384-sha384,curve25519-sha256\n\
+             \tGSSAPIAuthentication yes\n",
+        )
+        .expect("the embedded backend's system file");
+        vec![
+            "--ssh-setting".into(),
+            format!("embedded.ssh_dir={}", ssh_dir.display()),
+            "--ssh-setting".into(),
+            format!("embedded.system_config_file={}", system.display()),
+        ]
+    }
+
     /// Waits for the dialer's next `connected` line and returns it. Tracks every ssh child the
     /// dialer reported up to it.
     pub fn connected(&mut self, dialer: &mut Proc) -> String {

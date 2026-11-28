@@ -27,6 +27,10 @@
 //! `--instance-id` replaces the instance ID (default `demo-dialer-<pid>`); a test gives the
 //! server's to check that a self attach is refused.
 //!
+//! `--ssh-setting <key>=<value>` (repeatable) sets one text setting of `tasty-net-ssh`
+//! (`SshSettings::set_text`, for example `embedded.system_config_file=<file>`); a test uses it
+//! to give the embedded backend its own configuration files instead of the host's.
+//!
 //! `--channels` opens, every time the first link comes up (the first connection and each one
 //! after a loss), a bulk channel under it and a request channel through the same tunnel, and
 //! calls `system.info` once on the request channel (`--also-call <method>` calls that method
@@ -54,7 +58,8 @@
 //! ```text
 //! demo-dialer --destination <user@host> --record <remote path>
 //!             [--ssh-port <port>] [--identity <file>] [--option Key=Value]...
-//!             [--ssh <program>] [--verify-host-keys] [--read-timeout-ms <ms>]
+//!             [--ssh <program>] [--ssh-setting <key>=<value>]... [--verify-host-keys]
+//!             [--read-timeout-ms <ms>]
 //!             [--holder dialer|acceptor] [--instance-id <id>]
 //!             [--channels] [--also-call <method>] [--also-holder dialer|acceptor]
 //! ```
@@ -103,7 +108,7 @@ use tasty_net_demo::{Args, Snapshot, emit, emit_lines, error_chain, failure_name
 use tasty_net_frame::StreamTag;
 use tasty_net_identity::DeviceKey;
 use tasty_net_ssh::{
-    PortDiscoveryConfig, PortMode, SpawnHook, SshConnector, SshLauncher, SshTarget,
+    PortDiscoveryConfig, PortMode, SpawnHook, SshConnector, SshLauncher, SshSettings, SshTarget,
 };
 #[cfg(feature = "embedded-ssh")]
 use tasty_net_ssh::{SessionControl, SessionHook};
@@ -116,7 +121,7 @@ use tasty_net_transport::{
 
 const USAGE: &str = "usage: demo-dialer --destination <user@host> --record <remote path> \
 [--ssh-port <port>] [--identity <file>] [--option Key=Value]... [--ssh <program>] \
-[--verify-host-keys] [--read-timeout-ms <ms>] [--holder dialer|acceptor] [--instance-id <id>] \
+[--ssh-setting <key>=<value>]... [--verify-host-keys] [--read-timeout-ms <ms>] [--holder dialer|acceptor] [--instance-id <id>] \
 [--channels] [--also-call <method>] [--also-holder dialer|acceptor]";
 
 /// Exit code when a refusal ends the dialer without another attempt.
@@ -213,6 +218,7 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         "identity",
         "option",
         "ssh",
+        "ssh-setting",
         "verify-host-keys",
         "read-timeout-ms",
         "holder",
@@ -247,11 +253,22 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     };
     let timeouts = link_timeouts(args.millis("read-timeout-ms", Duration::from_secs(30))?);
 
+    let mut settings = SshSettings::new();
+    for setting in args.values("ssh-setting") {
+        let (key, value) = setting.split_once('=').ok_or_else(|| {
+            tasty_net_demo::UsageError("--ssh-setting needs <key>=<value>".into())
+        })?;
+        settings
+            .set_text(key, value)
+            .map_err(|e| tasty_net_demo::UsageError(format!("--ssh-setting {key}: {e}")))?;
+    }
+
     let tunnel_pid = Arc::new(AtomicU32::new(0));
     let launcher = match args.value("ssh") {
         Some(program) => SshLauncher::new(program),
         None => SshLauncher::system(),
     }
+    .with_settings(settings)
     .with_verify(args.flag("verify-host-keys"))
     .with_spawn_hook(spawn_hook(Arc::clone(&tunnel_pid)));
     let connector = SshConnector::new(launcher.settings().clone()).with_launcher(launcher);

@@ -543,7 +543,8 @@ fn mixed_holders_on_one_tunnel() {
 
 /// A reversing dialer on the embedded backend (docs/design/ssh-backends.md "시험 목록" 내장
 /// 백엔드 attach), with extra arguments: `--ssh ssh` and a `PATH` of one empty folder, so
-/// `auto` falls back.
+/// `auto` falls back. It reads the scene's configuration files, not the host's
+/// ([`Scene::embedded_config_args`]).
 #[cfg(feature = "embedded-ssh")]
 fn start_embedded_reversing_dialer(scene: &mut Scene, args: &[&str]) -> Proc {
     let empty = scene
@@ -555,7 +556,9 @@ fn start_embedded_reversing_dialer(scene: &mut Scene, args: &[&str]) -> Proc {
     std::fs::create_dir_all(&empty).expect("the empty PATH folder");
     let empty = empty.to_string_lossy().into_owned();
     let record = scene.record.clone();
+    let config = scene.embedded_config_args();
     let mut all = vec!["--holder", "acceptor", "--ssh", "ssh"];
+    all.extend(config.iter().map(String::as_str));
     all.extend_from_slice(args);
     scene.start_dialer_with(&record, &all, &[("PATH", empty.as_str())])
 }

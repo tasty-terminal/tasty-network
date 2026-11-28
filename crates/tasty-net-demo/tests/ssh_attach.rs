@@ -470,7 +470,8 @@ fn channel_lines_encode_their_values() {
 
 /// The dialer for the embedded backend (docs/design/ssh-backends.md "시험 목록" 내장 백엔드
 /// attach): `--ssh ssh` (a name without a separator) and a `PATH` of one empty folder, so
-/// `auto` finds no OpenSSH client on any OS and falls back to the embedded backend.
+/// `auto` finds no OpenSSH client on any OS and falls back to the embedded backend. It reads
+/// the scene's configuration files, not the host's ([`Scene::embedded_config_args`]).
 #[cfg(feature = "embedded-ssh")]
 fn start_embedded_dialer(scene: &mut Scene, record: &std::path::Path, args: &[&str]) -> Proc {
     let empty = scene
@@ -481,7 +482,9 @@ fn start_embedded_dialer(scene: &mut Scene, record: &std::path::Path, args: &[&s
         .join("empty-path");
     std::fs::create_dir_all(&empty).expect("the empty PATH folder");
     let empty = empty.to_string_lossy().into_owned();
+    let config = scene.embedded_config_args();
     let mut all = vec!["--ssh", "ssh"];
+    all.extend(config.iter().map(String::as_str));
     all.extend_from_slice(args);
     scene.start_dialer_with(record, &all, &[("PATH", empty.as_str())])
 }
