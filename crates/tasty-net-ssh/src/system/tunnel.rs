@@ -434,9 +434,13 @@ mod tests {
     /// `establish` lets go of its reserved local port before ssh starts, and a test may free a
     /// port it reserved and bind it again later. Meanwhile a listener that another test of this
     /// binary opens on a port the kernel picks can land on that port: the fake ssh's bind fails,
-    /// or the later bind fails. Every test that opens a
-    /// listener on a kernel-picked port (an `establish` or `reserve_local_port` call, an echo
-    /// server, a forwarding fake ssh) holds this lock for its whole run.
+    /// or the later bind fails. Every test of this module that opens a listener on a
+    /// kernel-picked port (an `establish` or `reserve_local_port` call, an echo server, a
+    /// forwarding fake ssh) holds this lock for its whole run. It does not cover the children
+    /// that tests elsewhere in this binary start (see [`fake::bind_when_free`]), nor, in a
+    /// binary built with the `embedded-ssh` feature too, the loopback listeners of the
+    /// embedded backend's tests (`connector/embedded_tests.rs`, `embedded/test_server.rs`, and
+    /// `embedded/tunnel.rs` through them).
     static PORTS: Mutex<()> = Mutex::new(());
 
     /// Held while a test reserves, frees or listens on ports the kernel picks.
@@ -777,6 +781,27 @@ mod tests {
         use std::path::{Path, PathBuf};
 
         const FAKE_ARGS_ENV: &str = "TASTY_NET_SSH_FAKE_FORWARDER_ARGS";
+        /// How the forwarding fake binds its local port ([`fake_bind`]).
+        const FAKE_BIND_ENV: &str = "TASTY_NET_SSH_FAKE_FORWARDER_BIND";
+        /// The file the forwarding fake writes right before any bind attempt of its local port,
+        /// when this names one ([`fake_bind`]).
+        const FAKE_BIND_MARK_ENV: &str = "TASTY_NET_SSH_FAKE_FORWARDER_BIND_MARK";
+        /// The file the gated fake waits for before it runs on
+        /// ([`a_port_someone_else_keeps_fails_the_fake_ssh_after_it_is_let_go`]).
+        const FAKE_GATE_ENV: &str = "TASTY_NET_SSH_FAKE_FORWARDER_GATE";
+        /// A file naming the port the forwarding fake connects each new channel to instead of
+        /// its `-L` remote port, while the file is there ([`forward`]).
+        const FAKE_REMOTE_FILE_ENV: &str = "TASTY_NET_SSH_FAKE_FORWARDER_REMOTE_FILE";
+        /// How long [`bind_when_free`] waits for a port to be free again. What was seen is only
+        /// that a bind right after the release failed with AddrInUse and that a retry a moment
+        /// later bound the port; how long the port stays in use was not measured. The bound is set by what it has to fit in: the forwarding fake waits after the
+        /// product's ready wait started, so 2 s leaves the rest of the default 5 s
+        /// `tunnel.ready_timeout` for the fake's start; in the port taking hook a holder still
+        /// there after it is taken for someone else's, and that round is judged and run again
+        /// ([`establish_on_taken_ports`]).
+        const FREE_PORT_WAIT: Duration = Duration::from_secs(2);
+        /// How often [`bind_when_free`] tries again.
+        const FREE_PORT_POLL: Duration = Duration::from_millis(5);
         const FORWARDER_TEST: &str = "system::tunnel::tests::fake::fake_ssh_forwarder_entry";
 
         struct Script(PathBuf);
@@ -993,6 +1018,7 @@ mod tests {
             let Ok(args) = std::env::var(FAKE_ARGS_ENV) else {
                 return;
             };
+            wait_for_the_gate();
             let words: Vec<&str> = args.split_whitespace().collect();
             let spec = words
                 .iter()
@@ -1005,7 +1031,7 @@ mod tests {
             // What ssh at -v writes right before it binds the forward's port, then on a bind
             // failure, then once its forwards listen.
             eprintln!("debug1: Local forwarding listening on 127.0.0.1 port {local}.");
-            let listener = match TcpListener::bind(("127.0.0.1", local)) {
+            let listener = match fake_bind(local) {
                 Ok(l) => l,
                 Err(e) => {
                     eprintln!("bind [127.0.0.1]:{local}: {e}");
@@ -1021,11 +1047,84 @@ mod tests {
             }
         }
 
+        /// When [`FAKE_GATE_ENV`] names a file, the forwarding fake waits up to 20 s for it
+        /// before it does anything else, and exits 1 if it does not come. The wait is in this
+        /// process, which the test kills and reaps, so no other process is left on any way out.
+        fn wait_for_the_gate() {
+            let Some(gate) = std::env::var_os(FAKE_GATE_ENV) else {
+                return;
+            };
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !Path::new(&gate).exists() {
+                if Instant::now() >= deadline {
+                    std::process::exit(1);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// The forwarding fake's bind of its local port, as [`FAKE_BIND_ENV`] says: unset, it
+        /// waits out a holder that lets go soon ([`bind_when_free`]); `once`, one attempt (the
+        /// hook holds the port); `taken`, no attempt, it fails as on a port someone else holds,
+        /// so a holder that lets go later does not change the outcome. Every attempt goes
+        /// through [`fake_try_bind`], which marks it first.
+        fn fake_bind(local: u16) -> io::Result<TcpListener> {
+            match std::env::var(FAKE_BIND_ENV).as_deref() {
+                Ok("taken") => Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    "Address already in use",
+                )),
+                Ok("once") => fake_try_bind(local, Duration::ZERO),
+                _ => fake_try_bind(local, FREE_PORT_WAIT),
+            }
+        }
+
+        /// A bind attempt of the forwarding fake ([`bind_when_free`] with `limit`), after it
+        /// wrote the file [`FAKE_BIND_MARK_ENV`] names, if set.
+        fn fake_try_bind(local: u16, limit: Duration) -> io::Result<TcpListener> {
+            if let Some(mark) = std::env::var_os(FAKE_BIND_MARK_ENV) {
+                std::fs::write(&mark, b"").expect("mark the bind attempt");
+            }
+            bind_when_free(local, limit)
+        }
+
+        /// Binds `127.0.0.1:port`, trying again every [`FREE_PORT_POLL`] while the port is in
+        /// use, for up to `limit` (one attempt for a zero `limit`). On a busy host a bind of the
+        /// port right after the reservation of `establish` was dropped failed with AddrInUse,
+        /// whatever the [`PORTS`] lock serializes, and a retry a moment later bound it. Who held
+        /// the port and for how long was not found. One possible holder, not confirmed, is a
+        /// child that a test elsewhere in this binary starts at that moment, with a copy of the
+        /// reservation's socket kept until the child runs its program.
+        fn bind_when_free(port: u16, limit: Duration) -> io::Result<TcpListener> {
+            let deadline = Instant::now() + limit;
+            loop {
+                match TcpListener::bind(("127.0.0.1", port)) {
+                    Err(e) if e.kind() == io::ErrorKind::AddrInUse && Instant::now() < deadline => {
+                        std::thread::sleep(FREE_PORT_POLL);
+                    }
+                    bound => return bound,
+                }
+            }
+        }
+
+        /// Forwards channel `n` to `remote`, or to the port the file [`FAKE_REMOTE_FILE_ENV`]
+        /// names when that file is there.
         fn forward(n: usize, client: TcpStream, remote: u16) {
+            let remote = std::env::var_os(FAKE_REMOTE_FILE_ENV)
+                .and_then(|file| std::fs::read_to_string(file).ok())
+                .and_then(|text| text.trim().parse().ok())
+                .unwrap_or(remote);
             let server = match TcpStream::connect(("127.0.0.1", remote)) {
                 Ok(s) => s,
-                Err(_) => {
-                    eprintln!("channel {n}: open failed: connect failed: Connection refused");
+                Err(e) => {
+                    // ssh's words for a refused connection; any other failure names its own
+                    // reason, so a test can tell a refusal from the rest.
+                    let reason = if e.kind() == io::ErrorKind::ConnectionRefused {
+                        "Connection refused".to_string()
+                    } else {
+                        format!("{e} ({:?})", e.kind())
+                    };
+                    eprintln!("channel {n}: open failed: connect failed: {reason}");
                     return;
                 }
             };
@@ -1114,51 +1213,101 @@ mod tests {
         fn a_local_port_taken_before_ssh_binds_it_is_not_ready() {
             let _ports = ports_to_myself();
             let fake = forwarder();
-            let (hook, taken) = port_taking_hook();
-            let launcher = SshLauncher::new(fake.path())
-                .with_spawn_hook(hook)
-                .with_settings(busy_host_drain_settings());
+            establish_on_taken_ports(&fake, |result| {
+                let error = result
+                    .err()
+                    .expect("a tunnel whose ssh could not bind its local port is not ready");
+                match error {
+                    TunnelError::ExitedBeforeReady { status } => {
+                        assert_eq!(status.code(), Some(255));
+                    }
+                    other => panic!("unexpected error: {other:?}"),
+                }
+            });
+        }
+
+        /// The most rounds [`establish_on_taken_ports`] runs.
+        const TAKEN_ROUNDS: usize = 5;
+
+        /// Runs `establish` on `fake` through [`port_taking_hook`] and hands each round's
+        /// result to `judge`. A round whose port stayed someone else's is judged too, but no
+        /// listener of the test sat on that port to see a connection, so another round
+        /// follows, until one in which the hook held the port and its listener got no
+        /// connection ([`assert_untouched`]). Fails if none of [`TAKEN_ROUNDS`] got there.
+        fn establish_on_taken_ports(fake: &Script, judge: impl Fn(Result<SshTunnel, TunnelError>)) {
             let remote = echo_server();
-            let error = SshTunnel::establish_relaying_to(
-                &launcher,
-                &SshTarget::parse("fake-host"),
-                remote,
-                io::sink,
-            )
-            .err()
-            .expect("a tunnel whose ssh could not bind its local port is not ready");
-            match error {
-                TunnelError::ExitedBeforeReady { status } => assert_eq!(status.code(), Some(255)),
-                other => panic!("unexpected error: {other:?}"),
+            for _ in 0..TAKEN_ROUNDS {
+                let (hook, taken) = port_taking_hook();
+                let launcher = SshLauncher::new(fake.path())
+                    .with_spawn_hook(hook)
+                    .with_settings(busy_host_drain_settings());
+                judge(SshTunnel::establish_relaying_to(
+                    &launcher,
+                    &SshTarget::parse("fake-host"),
+                    remote,
+                    io::sink,
+                ));
+                if assert_untouched(&taken) {
+                    return;
+                }
             }
-            assert_untouched(&taken);
+            panic!("the hook held the local port in none of {TAKEN_ROUNDS} rounds");
+        }
+
+        /// Who holds the local port when the fake ssh starts ([`port_taking_hook`]).
+        enum Taken {
+            /// The hook's listener.
+            Here(TcpListener),
+            /// Someone else, still after [`FREE_PORT_WAIT`]: the hook could not bind it.
+            Elsewhere(u16),
         }
 
         /// Binds the `-L` local port of each ssh command before it starts that ssh, as another
         /// process could after the reservation is released. Returns the hook and where it keeps
-        /// the listener.
-        fn port_taking_hook() -> (SpawnHook, Arc<Mutex<Option<TcpListener>>>) {
-            let taken: Arc<Mutex<Option<TcpListener>>> = Arc::default();
+        /// the listener. If the port stays in use past [`bind_when_free`]'s wait, someone else
+        /// took it already, which is the case to imitate: the fake ssh then fails its bind
+        /// without trying ([`fake_bind`]), whether or not that holder lets go later.
+        fn port_taking_hook() -> (SpawnHook, Arc<Mutex<Option<Taken>>>) {
+            let taken: Arc<Mutex<Option<Taken>>> = Arc::default();
             let slot = Arc::clone(&taken);
             let hook = SpawnHook::new(move |mut cmd| {
                 let port = forward_local_port(&args_of(&cmd));
-                let other = TcpListener::bind(("127.0.0.1", port)).expect("take the port first");
+                let other = match bind_when_free(port, FREE_PORT_WAIT) {
+                    Ok(listener) => {
+                        cmd.env(FAKE_BIND_ENV, "once");
+                        Taken::Here(listener)
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                        cmd.env(FAKE_BIND_ENV, "taken");
+                        Taken::Elsewhere(port)
+                    }
+                    Err(e) => panic!("take the port first: {e}"),
+                };
                 *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(other);
                 cmd.spawn()
             });
             (hook, taken)
         }
 
-        /// The listener the hook took the port with accepted no connection.
-        fn assert_untouched(taken: &Mutex<Option<TcpListener>>) {
-            let other = taken
+        /// Asserts that the listener the hook took the port with accepted no connection, and
+        /// returns true. Returns false, having checked nothing, when the port was someone
+        /// else's: the caller runs another round ([`establish_on_taken_ports`]).
+        fn assert_untouched(taken: &Mutex<Option<Taken>>) -> bool {
+            let taken = taken
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .take()
-                .expect("the hook took the port");
+                .expect("the hook ran");
+            let other = match taken {
+                Taken::Here(other) => other,
+                Taken::Elsewhere(port) => {
+                    eprintln!("port {port} stayed someone else's; trying another round");
+                    return false;
+                }
+            };
             other.set_nonblocking(true).expect("nonblocking");
             match other.accept() {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => true,
                 Ok((_, peer)) => panic!("the other listener got a connection from {peer}"),
                 Err(e) => panic!("accept: {e}"),
             }
@@ -1177,25 +1326,134 @@ mod tests {
                 "jump-shaped",
                 "echo 'debug1: Entering interactive session.' >&2\nsleep 1\n",
             );
-            let (hook, taken) = port_taking_hook();
-            let launcher = SshLauncher::new(fake.path())
-                .with_spawn_hook(hook)
-                .with_settings(busy_host_drain_settings());
-            let remote = echo_server();
-            let result = SshTunnel::establish_relaying_to(
-                &launcher,
-                &SshTarget::parse("fake-host"),
-                remote,
-                io::sink,
-            );
-            match result {
+            establish_on_taken_ports(&fake, |result| match result {
                 Err(TunnelError::ExitedBeforeReady { status }) => {
                     assert_eq!(status.code(), Some(255));
                 }
                 Err(other) => panic!("unexpected error: {other:?}"),
                 Ok(_) => panic!("the hop's ready line made the tunnel ready"),
+            });
+        }
+
+        /// Waits up to `limit` for `child` to exit. Past it, kills and reaps the child and
+        /// returns `None`.
+        fn exit_within(child: &mut Child, limit: Duration) -> Option<ExitStatus> {
+            let deadline = Instant::now() + limit;
+            loop {
+                if let Some(status) = child.try_wait().expect("try_wait") {
+                    return Some(status);
+                }
+                if Instant::now() >= deadline {
+                    let _killed = child.kill();
+                    let _reaped = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
             }
-            assert_untouched(&taken);
+        }
+
+        /// Removes `path`; one that is not there counts as removed.
+        fn remove_if_there(path: &Path) -> io::Result<()> {
+            match std::fs::remove_file(path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        }
+
+        /// A child of a test and the files it uses. On any way out of the test, dropping it
+        /// kills and reaps the child if it still runs and removes the files; [`Self::finish`]
+        /// does the same and reports a file it could not remove.
+        struct ChildAndFiles {
+            child: Child,
+            files: Vec<PathBuf>,
+        }
+
+        impl ChildAndFiles {
+            fn stop(&mut self) {
+                if !matches!(self.child.try_wait(), Ok(Some(_))) {
+                    let _killed = self.child.kill();
+                    let _reaped = self.child.wait();
+                }
+            }
+
+            /// Tries to remove every file, also after one could not be removed, and returns the
+            /// first error.
+            fn remove_files(&mut self) -> io::Result<()> {
+                let mut first_error = None;
+                for file in std::mem::take(&mut self.files) {
+                    if let Err(e) = remove_if_there(&file) {
+                        first_error.get_or_insert(e);
+                    }
+                }
+                first_error.map_or(Ok(()), Err)
+            }
+
+            fn finish(mut self) -> io::Result<()> {
+                self.stop();
+                self.remove_files()
+            }
+        }
+
+        impl Drop for ChildAndFiles {
+            fn drop(&mut self) {
+                self.stop();
+                let _left = self.remove_files();
+            }
+        }
+
+        /// A local port that someone else keeps past the hook's wait: the hook leaves it to
+        /// them, and the fake ssh fails as on a taken port without trying to bind it, even
+        /// though that holder let go of it before the fake got that far. The fake waits in its
+        /// own process for a gate file before it runs on ([`wait_for_the_gate`]), so no child of
+        /// its own is left behind, and the test opens the gate only after it let go of the port.
+        /// Whether the fake tried a bind is read from the file it writes right before every
+        /// attempt, so an attempt fails the test whatever the bind gave; a fake that does not
+        /// exit by the deadline is killed and reaped and fails it too.
+        #[test]
+        fn a_port_someone_else_keeps_fails_the_fake_ssh_after_it_is_let_go() {
+            let _ports = ports_to_myself();
+            let dir = std::env::temp_dir();
+            let id = std::process::id();
+            let gate = dir.join(format!("tasty-net-ssh-tunnel-{id}-let-go-gate"));
+            let mark = dir.join(format!("tasty-net-ssh-tunnel-{id}-let-go-bind"));
+            for stale in [&gate, &mark] {
+                remove_if_there(stale).expect("remove a stale file");
+            }
+            let fake = forwarder();
+            let (hook, taken) = port_taking_hook();
+            let (holder, local) = reserve_local_port().expect("port");
+            let mut cmd = std::process::Command::new(fake.path());
+            cmd.args([
+                "-N",
+                "-L",
+                &format!("127.0.0.1:{local}:127.0.0.1:9"),
+                "fake-host",
+            ])
+            .env(FAKE_GATE_ENV, &gate)
+            .env(FAKE_BIND_MARK_ENV, &mark)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+            let mut run = ChildAndFiles {
+                child: hook.spawn(cmd).expect("fake ssh"),
+                files: vec![gate.clone(), mark.clone()],
+            };
+            drop(holder);
+            std::fs::write(&gate, b"").expect("open the gate");
+            let status = exit_within(&mut run.child, Duration::from_secs(30));
+            let attempted = mark.exists();
+            run.finish().expect("remove the gate and the mark");
+            assert!(
+                !attempted,
+                "the fake ssh tried to bind a port it was told was taken"
+            );
+            let status = status.expect("the fake ssh did not exit by the deadline");
+            assert_eq!(status.code(), Some(255));
+            let taken = taken
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+                .expect("the hook ran");
+            assert!(matches!(taken, Taken::Elsewhere(port) if port == local));
         }
 
         /// An app stderr that is a full pipe nobody reads: every write blocks until the gate
@@ -1248,7 +1506,12 @@ mod tests {
         /// Opens a channel through `tunnel` and reads until it ends without an answer (EOF or a
         /// reset). A read timeout would be a different failure and fails the test.
         fn unanswered_channel(tunnel: &SshTunnel) -> io::Error {
-            let mut conn = TcpStream::connect(("127.0.0.1", tunnel.local_port())).expect("connect");
+            unanswered(TcpStream::connect(("127.0.0.1", tunnel.local_port())).expect("connect"))
+        }
+
+        /// Reads `conn`, a channel through a tunnel, until it ends without an answer (EOF or a
+        /// reset). A read timeout would be a different failure and fails the test.
+        fn unanswered(mut conn: TcpStream) -> io::Error {
             conn.set_read_timeout(Some(Duration::from_secs(10)))
                 .expect("timeout");
             let mut buf = [0u8; 1];
@@ -1266,20 +1529,182 @@ mod tests {
             }
         }
 
+        /// A port that refuses connections while the test keeps it: the local end of a
+        /// connection the test made to itself. Nothing listens there, and while that connection
+        /// lives the kernel is expected not to pick the port for another bind (a reservation of
+        /// `establish` or a listener of another test), so the refusal does not depend on the
+        /// port staying free by chance. Not confirmed here: that a kernel-picked bind skips the
+        /// port on Linux and macOS, and what a connect elsewhere that reuses it as its own
+        /// source port toward another address (Linux shares a source port across different
+        /// address pairs) would change. A test using it therefore checks that the connections
+        /// to it were refused ([`failure_after`]), so a listener that lands there fails the
+        /// test instead of passing it.
+        ///
+        /// The port is not bound again later: a connect elsewhere can share it as a source
+        /// port toward another address, and such a connection (or its wait state after the
+        /// close) keeps a new bind there failing for as long as it lives.
+        struct RefusingPort {
+            client: TcpStream,
+            _server: TcpStream,
+        }
+
+        impl RefusingPort {
+            fn new() -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+                let client =
+                    TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
+                let (server, _) = listener.accept().expect("accept");
+                Self {
+                    client,
+                    _server: server,
+                }
+            }
+
+            fn port(&self) -> u16 {
+                self.client.local_addr().expect("addr").port()
+            }
+        }
+
+        /// Keeps every stderr chunk the relay passes on.
+        struct Captured(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Captured {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        /// The fake's channel failure lines in `captured` that ended with a newline, as the
+        /// channel number and the reason after `connect failed: `.
+        fn channel_failures(captured: &Mutex<Vec<u8>>) -> Vec<(usize, String)> {
+            let bytes = captured
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let text = String::from_utf8_lossy(&bytes);
+            let complete = text.rfind('\n').map_or("", |end| &text[..end]);
+            complete
+                .lines()
+                .filter_map(|line| {
+                    let rest = line.trim_end_matches('\r').strip_prefix("channel ")?;
+                    let (n, reason) = rest.split_once(": open failed: connect failed: ")?;
+                    Some((n.parse().ok()?, reason.to_owned()))
+                })
+                .collect()
+        }
+
+        /// Waits up to 10 s for a complete failure line of a channel numbered above `after`
+        /// (any channel for `None`) and returns its number and reason. The relay hands a line to
+        /// the sink before it counts it for the verdicts, so a line seen here may not be counted
+        /// yet ([`wait_counted`]).
+        fn failure_after(captured: &Mutex<Vec<u8>>, after: Option<usize>) -> (usize, String) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let found = channel_failures(captured)
+                    .into_iter()
+                    .find(|(n, _)| after.is_none_or(|a| *n > a));
+                if let Some(found) = found {
+                    return found;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "no channel failure line after {after:?}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// Waits up to 10 s until the relay of `tunnel` counted at least `failures` channel
+        /// connect failure lines, so a verdict taken next starts after them.
+        fn wait_counted(tunnel: &SshTunnel, failures: u64) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while tunnel.marks.connect_failures() < failures {
+                assert!(
+                    Instant::now() < deadline,
+                    "the relay counted {} of {failures} connect failures",
+                    tunnel.marks.connect_failures()
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// Accepts one connection on `listener` within `limit`.
+        fn accept_within(listener: &TcpListener, limit: Duration) -> Option<TcpStream> {
+            listener.set_nonblocking(true).expect("nonblocking");
+            let deadline = Instant::now() + limit;
+            loop {
+                match listener.accept() {
+                    Ok((conn, _)) => return Some(conn),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return None;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("accept: {e}"),
+                }
+            }
+        }
+
         /// With nothing on the remote port, the tunnel still comes up, the first channel closes,
-        /// and its verdict says the listener is absent. Once a listener accepts there, a later
-        /// channel that closes without an answer is not blamed on the earlier refusals.
+        /// and its verdict says the listener is absent. Once a listener accepts, a later
+        /// channel that closes without an answer is not blamed on the earlier refusals. That
+        /// listener is a new one the fake forwards to from then on ([`FAKE_REMOTE_FILE_ENV`]):
+        /// the refusing port is not bound again ([`RefusingPort`]). The fake numbers its
+        /// channels in order: the ready probe's failure line comes first, and the test waits
+        /// for it and for the relay to count it before it takes the first verdict, then for the
+        /// line of a later channel, the first one of the test, checks that both connections
+        /// were refused, and waits for the second count before it takes the second verdict.
+        /// The second channel is seen to reach the new listener before that listener closes it.
         #[test]
         fn an_empty_remote_port_is_judged_absent_for_that_channel_only() {
             let _ports = ports_to_myself();
             let fake = forwarder();
-            let launcher = SshLauncher::new(fake.path()).with_settings(busy_host_settings());
-            let (held, remote) = reserve_local_port().expect("port");
-            drop(held);
-            let tunnel = SshTunnel::establish(&launcher, &SshTarget::parse("fake-host"), remote)
-                .expect("tunnel");
+            let redirect = std::env::temp_dir().join(format!(
+                "tasty-net-ssh-tunnel-{}-absent-remote",
+                std::process::id()
+            ));
+            remove_if_there(&redirect).expect("remove a stale file");
+            let _remove = RemoveOnDrop(redirect.clone());
+            let named = redirect.clone();
+            let hook = SpawnHook::new(move |mut cmd| {
+                cmd.env(FAKE_REMOTE_FILE_ENV, &named);
+                cmd.spawn()
+            });
+            let launcher = SshLauncher::new(fake.path())
+                .with_spawn_hook(hook)
+                .with_settings(busy_host_settings());
+            let refusing = RefusingPort::new();
+            let remote = refusing.port();
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let into = Arc::clone(&captured);
+            let tunnel = SshTunnel::establish_relaying_to(
+                &launcher,
+                &SshTarget::parse("fake-host"),
+                remote,
+                move || Captured(Arc::clone(&into)),
+            )
+            .expect("tunnel");
+            // The ready probe's connection, refused, and counted before the first verdict.
+            let (probe, reason) = failure_after(&captured, None);
+            assert_eq!(reason, "Connection refused", "ready probe, channel {probe}");
+            wait_counted(&tunnel, 1);
             let first = tunnel.listener_verdict();
             let failure = unanswered_channel(&tunnel);
+            // The first channel's own connection was refused, not taken by a listener that
+            // landed on the port.
+            let (channel, reason) = failure_after(&captured, Some(probe));
+            assert_eq!(
+                reason, "Connection refused",
+                "first channel, channel {channel}"
+            );
             assert!(first.remote_listener_absent(&failure));
             assert_eq!(
                 first.explain_failure(&failure),
@@ -1288,21 +1713,30 @@ mod tests {
                 })
             );
 
-            // A listener that accepts and closes at once, so the channel opens but gets no answer.
-            let listener =
-                TcpListener::bind(("127.0.0.1", remote)).expect("rebind the remote port");
-            std::thread::spawn(move || {
-                for conn in listener.incoming() {
-                    drop(conn);
-                }
-            });
-            // Let the refusal lines of the ready probe and the first channel arrive.
-            std::thread::sleep(Duration::from_millis(300));
+            // From here the fake forwards to a new listener, which closes the channel it gets
+            // at once, so the channel opens but gets no answer.
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let there = listener.local_addr().expect("addr").port();
+            let partial = redirect.with_extension("partial");
+            let _remove_partial = RemoveOnDrop(partial.clone());
+            std::fs::write(&partial, there.to_string()).expect("name the listener");
+            std::fs::rename(&partial, &redirect).expect("name the listener");
+            wait_counted(&tunnel, 2);
             let second = tunnel.listener_verdict();
-            let failure = unanswered_channel(&tunnel);
+            let conn = TcpStream::connect(("127.0.0.1", tunnel.local_port())).expect("connect");
+            let reached = accept_within(&listener, Duration::from_secs(10))
+                .expect("the second channel did not reach the new listener");
+            drop(reached);
+            let failure = unanswered(conn);
             assert!(
                 !second.remote_listener_absent(&failure),
                 "the listener is there now"
+            );
+            assert!(
+                channel_failures(&captured)
+                    .iter()
+                    .all(|(n, _)| *n <= channel),
+                "a channel after the first one failed to connect"
             );
             // The first verdict still covers the first channel's refusal.
             assert!(first.remote_listener_absent(&failure));
@@ -1314,6 +1748,17 @@ mod tests {
             drop(tunnel);
             // The verdict handle outlives the tunnel.
             assert!(verdict.remote_listener_absent(&failure));
+            drop((refusing, listener));
+            remove_if_there(&redirect).expect("remove the redirect file");
+        }
+
+        /// Removes the file when dropped, on any way out of a test.
+        struct RemoveOnDrop(PathBuf);
+
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _left = remove_if_there(&self.0);
+            }
         }
 
         /// Writes each stderr chunk late, so the relay ends after ssh exits.
