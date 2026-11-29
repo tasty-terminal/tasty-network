@@ -697,4 +697,78 @@ mod tests {
         );
         assert_eq!(*seen.lock().expect("seen"), [true]);
     }
+
+    /// The helper below, as the test binary runs it.
+    #[cfg(windows)]
+    const FD_STATE_HELPER: &str = "system::spawn::tests::fd_state_helper";
+
+    /// Set in the helper's environment to make it act.
+    #[cfg(windows)]
+    const FD_STATE_HELPER_ENV: &str = "TASTY_NET_SSH_TEST_FD_STATE_HELPER";
+
+    /// The real `ssh` ends with its own error under the descriptor state of an sshd session.
+    /// The test binary runs its helper with `POSIX_FD_STATE` set, as a program in an sshd
+    /// session has it, and the helper runs `ssh` with an unknown option through the port
+    /// discovery runner (stdout and stderr are pipes). Before the variable was left out, that
+    /// `ssh` wrote its error and did not end, so the helper reached its budget.
+    #[cfg(windows)]
+    #[test]
+    fn a_failing_ssh_under_an_sshd_session_descriptor_state_still_ends() {
+        let mut child = Command::new(std::env::current_exe().expect("test binary path"))
+            .args([
+                FD_STATE_HELPER,
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(FD_STATE_HELPER_ENV, "1")
+            .env(POSIX_FD_STATE, "AAAAAAICAgA=")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("helper");
+        let mut stdout = child.stdout.take().expect("helper stdout");
+        // The helper's own budget is 20 s; this bound only keeps a broken helper from hanging
+        // the test.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while child.try_wait().expect("helper wait").is_none() {
+            if std::time::Instant::now() >= deadline {
+                let _killed = child.kill().is_ok();
+                let _reaped = child.wait().is_ok();
+                panic!("the helper did not end within 60 s");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let mut out = String::new();
+        std::io::Read::read_to_string(&mut stdout, &mut out).expect("helper output");
+        let last = out.lines().last().unwrap_or_default();
+        assert_eq!(last, "ssh ended with Some(255)", "{out}");
+    }
+
+    /// In helper mode: runs `ssh` with an unknown option through the port discovery runner
+    /// within 20 s and prints how it ended. In a normal test run it returns at once.
+    #[cfg(windows)]
+    #[test]
+    fn fd_state_helper() {
+        if std::env::var_os(FD_STATE_HELPER_ENV).is_none() {
+            return;
+        }
+        let launcher = SshLauncher::system();
+        let mut target = SshTarget::parse("127.0.0.1");
+        target.extra_options = vec!["TastyNoSuchOption=yes".into()];
+        let limits = crate::discovery::Limits::new(launcher.settings(), &target);
+        let ended = crate::system::discovery::run_capture_with_budget(
+            launcher.command(&target, &[], &[], &["exit"]),
+            Duration::from_secs(20),
+            "ssh (descriptor state)",
+            launcher.spawn_hook(),
+            limits,
+        );
+        match ended {
+            Ok(out) => println!("\nssh succeeded: {out}"),
+            Err(e) => println!("\nssh ended with {:?}", e.exit_code()),
+        }
+        std::process::exit(0);
+    }
 }
