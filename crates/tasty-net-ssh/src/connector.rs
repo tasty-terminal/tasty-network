@@ -373,8 +373,11 @@ impl SshConnector {
             let launcher = self.launcher.with_program(program);
             let argv: Vec<&str> = discovered.remote_argv.iter().map(String::as_str).collect();
             // The discovery child's own options, its session type included.
-            let forced =
-                crate::system::discovery::command_forced(&launcher, self.settings.step_timeout());
+            let forced = crate::system::discovery::command_forced(
+                &launcher,
+                self.settings.step_timeout(),
+                crate::system::discovery::ForcedStdin::Null,
+            );
             let cmd = launcher.resolve_command(target, &forced, &[], &argv);
             return crate::system::resolve::effective_target(&launcher, target, cmd, "discovery")
                 .map(Some);
@@ -489,7 +492,7 @@ impl SshConnector {
     /// Starts `command` on the backend [`Self::select`] chooses for `target`, resolved for the
     /// exec purpose (docs/design/ssh-backends.md "공개 API"). An empty command ends with
     /// [`ExecError::EmptyCommand`] before anything is chosen or connected. The system backend
-    /// gives [`ExecError::Unsupported`] until its exec is built.
+    /// runs one `ssh` child per command, the embedded one a channel on a shared session.
     pub fn exec(
         &self,
         target: &SshTarget,
@@ -500,18 +503,24 @@ impl SshConnector {
             return Err(ExecError::EmptyCommand);
         }
         let selected = self.select(target)?;
-        match selected.backend {
+        match (selected.backend, selected.program()) {
+            #[cfg(feature = "system-ssh")]
+            (Some(SshBackendKind::System), Some(program)) => crate::system::exec::exec(
+                &self.launcher.with_program(program),
+                target,
+                command,
+                options,
+            ),
             #[cfg(feature = "embedded-ssh")]
-            Some(SshBackendKind::Embedded) => {
+            (Some(SshBackendKind::Embedded), _) => {
                 crate::embedded::exec::exec(self.embedded_ctx(), target, command, options)
             }
-            Some(backend) => {
+            _ => {
                 let _ = options;
-                Err(ExecError::Unsupported { backend })
+                Err(ExecError::Backend(SshBackendError::NotFound {
+                    searched: Vec::new(),
+                }))
             }
-            None => Err(ExecError::Backend(SshBackendError::NotFound {
-                searched: Vec::new(),
-            })),
         }
     }
 

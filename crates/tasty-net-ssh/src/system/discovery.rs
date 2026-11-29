@@ -13,7 +13,7 @@ use crate::discovery::{
     sanitize_stderr,
 };
 use crate::system::cancel::kill_and_reap;
-use crate::system::spawn::{NO_FORK_AFTER_AUTHENTICATION, SESSION_TYPE_DEFAULT};
+use crate::system::spawn::{NO_FORK_AFTER_AUTHENTICATION, NO_STDIN_NULL, SESSION_TYPE_DEFAULT};
 use crate::{SpawnHook, SshLauncher, SshTarget};
 
 /// Who holds the child of [`run_capture_with_budget`]: the cancel scope when one is installed
@@ -599,17 +599,36 @@ fn run_with_budget(
 /// (docs/design/ssh-backends.md "시스템 ssh 백엔드: 기능마다 자식 하나").
 pub(crate) const DISCOVERY_FORCED_OPTIONS: [&str; 2] = ["ControlMaster=no", "ControlPath=none"];
 
+/// What a child forced by [`command_forced`] does with its stdin.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ForcedStdin {
+    /// The child's stdin is null (port discovery): the configuration's `StdinNull` changes
+    /// nothing there.
+    Null,
+    /// The child's stdin is the app's pipe (exec): `StdinNull=no` is forced as well, so the
+    /// configuration's `StdinNull=yes` cannot leave that pipe unread.
+    App,
+}
+
 /// The options a port discovery or exec child forces before the target's options
 /// (docs/design/ssh-backends.md "옵션 적용 순서" place 4). When the program knows them
 /// ([`SshLauncher::knows_session_type`], asked within `budget`; OpenSSH before 8.7 runs
-/// without them, once): the session type `SessionType=default` and
-/// `ForkAfterAuthentication=no`, which keeps `ssh` in the child this crate waits for as the
-/// tunnel does. Always: `RequestTTY=no`, so a `RequestTTY force` of the configuration opens no
-/// remote terminal that would join stderr to stdout, and no connection sharing.
-pub(crate) fn command_forced(launcher: &SshLauncher, budget: Duration) -> Vec<&'static str> {
+/// without them, once): the session type `SessionType=default`, `ForkAfterAuthentication=no`,
+/// which keeps `ssh` in the child this crate waits for as the tunnel does, and for
+/// [`ForcedStdin::App`] `StdinNull=no`. Always: `RequestTTY=no`, so a `RequestTTY force` of the
+/// configuration opens no remote terminal that would join stderr to stdout, and no connection
+/// sharing.
+pub(crate) fn command_forced(
+    launcher: &SshLauncher,
+    budget: Duration,
+    stdin: ForcedStdin,
+) -> Vec<&'static str> {
     let mut forced = Vec::new();
     if launcher.knows_session_type(budget) {
         forced.extend([SESSION_TYPE_DEFAULT, NO_FORK_AFTER_AUTHENTICATION]);
+        if stdin == ForcedStdin::App {
+            forced.push(NO_STDIN_NULL);
+        }
     }
     forced.push(NO_REQUEST_TTY);
     forced.extend(DISCOVERY_FORCED_OPTIONS);
@@ -641,7 +660,7 @@ impl RemoteRun for SystemRun<'_> {
     ) -> Result<String, PortDiscoveryError> {
         // The session type check comes out of the step's budget.
         let started = Instant::now();
-        let forced = command_forced(self.launcher, budget);
+        let forced = command_forced(self.launcher, budget, ForcedStdin::Null);
         let budget = budget.saturating_sub(started.elapsed());
         let cmd = self
             .launcher

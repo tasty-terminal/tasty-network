@@ -1,9 +1,13 @@
 //! Remote commands over SSH, the types both backends share (docs/design/ssh-backends.md "공개
 //! API", "출력 상한과 세션 수신 루프"). A backend's exec fills an [`ExecState`] from its own
-//! reader (the embedded backend's channel task) and gives the app an [`SshExec`] over it.
+//! reader (the embedded backend's channel task, the system backend's pipe threads) and gives
+//! the app an [`SshExec`] over it.
 
-// Until the system backend's exec is built (step S3b), only the embedded backend fills these.
-#![cfg_attr(not(feature = "embedded-ssh"), allow(dead_code))]
+// A build without a backend has no exec to fill these.
+#![cfg_attr(
+    not(any(feature = "system-ssh", feature = "embedded-ssh")),
+    allow(dead_code)
+)]
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -17,14 +21,20 @@ use crate::cancel::SshCancel;
 /// The options of one [`crate::SshConnector::exec`].
 #[derive(Clone, Default)]
 pub struct ExecOptions {
-    /// Environment variables for the command, sent as `env` requests after the ones of the
-    /// configuration's `SetEnv` and `SendEnv`. The server may refuse them (sshd `AcceptEnv`);
-    /// a refused one is not an error, as with `ssh`.
+    /// Environment variables for the command. The embedded backend sends them as `env`
+    /// requests after the ones of the configuration's `SetEnv` and `SendEnv`, so an option wins
+    /// over a `SetEnv` of the same name. The system backend gives them to `ssh` by `SendEnv`
+    /// and `ssh` sends the configuration's `SetEnv` after them, so there the `SetEnv` value
+    /// wins. The server may refuse them (sshd `AcceptEnv`); a refused one is not an error, as
+    /// with `ssh`.
     pub env: Vec<(String, String)>,
     /// Ends the command's stdin as soon as it starts (the command reads no input).
     pub close_stdin: bool,
     /// When the exec ends at the latest, its connection included. Past it the channel is
-    /// closed and the exec ends with [`ExecError::TimedOut`]. `None` is no deadline.
+    /// closed and the exec ends with [`ExecError::TimedOut`]. `None` is no deadline. The
+    /// embedded backend leaves the time of answering a question while it connects out of it;
+    /// the system backend measures wall time from the start of its `ssh`, the questions of
+    /// `ssh` included.
     pub deadline: Option<Instant>,
     /// A cancel that ends the exec, its connection included, like [`SshExec::cancel`]: the
     /// exec ends with [`ExecError::Cancelled`].
@@ -111,11 +121,9 @@ pub struct ExecOutput {
 pub enum ExecError {
     /// The command is empty. OpenSSH would open a shell then; this API opens none.
     EmptyCommand,
-    /// The backend gives no exec in this build stage: the system backend until its exec is
-    /// built (docs/design/ssh-backends.md "후속 작업과 미정").
-    Unsupported { backend: SshBackendKind },
-    /// The resolution refused the target, or the session or the channel did not open, or the
-    /// server refused the `exec` request.
+    /// The resolution refused the target, or the session or the channel did not open, or (on
+    /// the embedded backend) the server refused the `exec` request. The system backend gives
+    /// that refusal as the exit of its `ssh` ([`ExitStatus`]).
     Backend(SshBackendError),
     /// The app left more than `exec.output_buffer` bytes of this stream unread. The channel
     /// is closed; the bytes up to the limit can still be read.
@@ -133,13 +141,6 @@ impl fmt::Display for ExecError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyCommand => write!(f, "the remote command is empty"),
-            Self::Unsupported { backend } => {
-                write!(
-                    f,
-                    "the {} SSH backend does not run commands yet",
-                    backend.name()
-                )
-            }
             Self::Backend(e) => write!(f, "{e}"),
             Self::OutputLimitExceeded { stream } => write!(
                 f,
@@ -251,6 +252,7 @@ impl ExecState {
     }
 
     /// The error that ended the exec, if one did.
+    #[cfg(feature = "embedded-ssh")]
     pub(crate) fn error(&self) -> Option<ExecError> {
         lock(&self.inner).error.clone()
     }

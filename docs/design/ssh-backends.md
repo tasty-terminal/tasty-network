@@ -254,7 +254,7 @@ russh 0.65.4는 받은 데이터만큼 수신 창을 먼저 늘리고(`client/en
 - 한 스트림에 앱이 읽지 않은 데이터가 상한을 넘으면 그 exec만 끝낸다: 채널을 닫고(`SIGTERM`을 보내는 `signal` 요청은 하지 않는다. 서버마다 다르다) `wait`가 `ExecError::OutputLimitExceeded{stream}`을 돌려준다. 이미 쌓인 데이터는 버리지 않는다. 같은 세션의 다른 exec·SFTP 채널은 영향을 받지 않는다.
 - 경계와 관측 순서(결정됨, conductor M4 2단계 D4 (가)): 상한은 그 스트림에서 앱이 아직 읽지 않은 바이트 수에 건다. 정확히 상한까지는 성공이고, 상한을 넘는 첫 바이트가 온 때 그 exec가 끝난다. 그 조각에서 상한까지 들어가는 앞부분은 담고 나머지는 버린다. 끝난 뒤 `wait`·`wait_with_output`은 곧바로 그 오류를 주고, `next_event`는 담긴 조각을 받은 순서대로 먼저 준 뒤 그 오류를 준다(그 뒤의 호출도 같은 오류). `Read`(`stdout()`·`stderr()`)는 담긴 바이트를 모두 돌려준 뒤 다음 읽기에서 `io::Error`(안에 `ExecError::OutputLimitExceeded`)를 준다. 한 스트림의 상한은 다른 스트림의 읽지 않은 바이트와 따로다. `wait_with_output`은 기다리는 동안 읽지 않으므로 출력 전체가 상한 안이어야 한다(시험 `exec.rs`의 `output_of_exactly_the_limit_succeeds`·`the_first_byte_past_the_limit_ends_the_exec_after_the_kept_bytes_are_read`, `an_exec_that_ended_with_an_error_gives_its_pieces_then_the_error`, demo `tests/ssh_exec.rs`의 `output_of_exactly_the_limit_succeeds`·`output_past_the_limit_ends_that_exec_only`).
 - 터널 채널(`direct-tcpip`)은 받은 데이터를 로컬 TCP 연결에 쓴다. 로컬 쪽이 읽지 않으면 그 채널의 russh 큐가 차고 같은 이유로 세션 수신 루프 전체가 멈춘다. 로컬 쪽은 이 레포의 링크 읽기라 보통 늘 읽지만, 터널에는 출력 상한 같은 끊기가 없다. 알려진 한계로 둔다.
-- 시스템 백엔드도 같은 계약이다: 자식의 stdout·stderr 파이프를 늘 읽는 스레드가 같은 상한의 버퍼(같은 `ExecState`)에 쌓고, 넘치면 자식을 끝내고 같은 오류를 낸다. 두 백엔드에서 결과가 같다. 시스템 백엔드의 exec는 conductor M4 2단계 step S3b에서 들어간다. 그 전에는 `SshConnector::exec`가 시스템 백엔드를 고르면 연결 없이 `ExecError::Unsupported{backend: System}`로 끝난다.
+- 시스템 백엔드도 같은 계약이다: 자식의 stdout·stderr 파이프를 늘 읽는 스레드가 같은 상한의 버퍼(같은 `ExecState`)에 쌓고, 넘치면 자식을 끝내고 같은 오류를 낸다. 두 백엔드에서 결과가 같다(`system/exec.rs`, 시험 `system/exec/tests.rs`의 `output_of_exactly_the_limit_succeeds_and_past_it_fails`).
 - `wait`는 핸들을 빌린다(`&mut self`). 종료 상태가 오면 돌려주고, 읽지 않은 출력은 버퍼에 남아 그 뒤에도 읽을 수 있다. 출력과 상태를 한 번에 받는 `wait_with_output(self)`도 둔다.
 - SFTP는 요청·응답 방식이라 이 문제가 없다. 응답을 기다리는 요청 수가 `sftp.max_concurrent_reads`·`writes`로 묶인다.
 
@@ -264,12 +264,14 @@ russh 0.65.4는 받은 데이터만큼 수신 창을 먼저 늘리고(`client/en
 |---|---|---|
 | 터널 | `ssh <1~3> <4의 -o> -N -v -L … <5~8> <대상>`. 런처(`lib.rs`의 `push_opts`)가 강제 `-o` 다음에 용도 플래그(`system/tunnel.rs`의 `tunnel_command`: `-N -v -L …`)를 넣고, 그 뒤에 대상 옵션을 붙인다. `-v`는 [터널 준비](#터널-준비) | 지금과 같다(대상 옵션에 `SessionType`이 있던 경우만 실패하지 않게 된다) |
 | 포트 발견 | `ssh <1~3> -o SessionType=default <4의 나머지> <5~8> <대상> <명령>`. 세션 종류 고정과 세션 공유 끄기 두 옵션이 대상 옵션 앞에 있다(`system/discovery.rs`의 `command_forced`). 8.7 미만으로 판정된 실행 파일이면 `SessionType` 없이 실행 | 레코드 해석은 내장 백엔드와 같다 |
-| exec | `ssh <1~3> -o SessionType=default <4의 나머지> <5~8> <대상> -- <명령>`. 표준 입출력은 자식의 파이프. 8.7 미만 판정은 포트 발견과 같다(다시 실행하지 않는다) | 자식의 종료 코드가 0~254면 `ExitStatus::Code(n)`. 255는 원격 명령의 255와 ssh 자체 오류를 가를 수 없어 `ExitStatus::Ambiguous255`(stderr를 함께 준다). OpenSSH 클라이언트는 `exit-signal`을 처리하지 않아 신호 종료도 255로 끝나므로 신호 이름을 주지 못한다 |
+| exec | `ssh <1~3> -o SessionType=default <4의 나머지> <5~8> <대상> -- <명령>`. 표준 입출력은 자식의 파이프. 8.7 미만 판정은 포트 발견과 같다(다시 실행하지 않는다) | 자식의 종료 코드가 255가 아니면 `ExitStatus::Code(n)`. 255는 원격 명령의 255와 ssh 자체 오류를 가를 수 없어 `ExitStatus::Ambiguous255`(stderr 끝을 함께 준다). OpenSSH 클라이언트는 `exit-signal`을 처리하지 않아 신호 종료도 255로 끝나므로 신호 이름을 주지 못한다. 종료 코드 없이 끝난 자식(이쪽의 신호)은 `ExitStatus::SessionLost` |
 | SFTP | `ssh <1~3> -s <4의 나머지> <5~8> -E <임시 파일> <대상> sftp`(`-E`는 아래 오류 분류). 자식의 stdin·stdout을 tokio 쪽 스트림으로 잇고(파이프를 읽고 쓰는 스레드 둘, tokio `process` feature는 쓰지 않는다) 그 위에 russh-sftp `SftpSession::new_with_config(stream, config)` | 내장과 같은 `SftpClient` |
 
 - 위 표의 번호는 [옵션 적용 순서](#옵션-적용-순서)의 번호다. 4의 세션 종류와 세션 공유 끄기 `ControlMaster=no`·`ControlPath=none`은 대상 옵션 앞에 넣는다. 그래서 사용자 설정의 `ControlMaster auto`·`ControlPath`가 있어도 기존 다중화 소켓을 쓰지 않는다. 기존 터널 코드가 두 옵션을 함께 두는 근거와 같다(`tunnel.rs:87`–`:100`: 다중화된 연결은 이 자식이 아니라 마스터 프로세스의 것이 된다). 포트 발견·exec 자식은 `DISCOVERY_FORCED_OPTIONS`(`system/discovery.rs`)로, 터널 자식은 `TUNNEL_FORCED_OPTIONS`(`system/tunnel.rs`)로 둘을 넣는다.
 - 그래서 기능마다 SSH 세션과 인증이 따로다. 키에 passphrase가 있으면 기능마다 묻는다(agent가 있으면 묻지 않는다). 자식이 끝나면 세션도 끝난다. 내장 백엔드와 다른 점으로 둔다.
 - 4의 나머지 터널 고정 옵션(`ExitOnForwardFailure`·`ClearAllForwardings`·fork 금지)은 터널 자식에만 붙인다.
+- 시스템 백엔드 exec(`system/exec.rs`): 자식의 stdout·stderr를 읽는 스레드 둘이 늘 비우고, 스레드 하나가 자식의 끝을 `discovery.poll_min`~`discovery.poll_max` 간격으로 본다. 그 스레드가 기한(`ExecOptions.deadline`)·취소와 앱 쪽 끝(`SshExec::cancel`, 버림)에 자식을 끝내고 회수한다. 자식이 끝난 뒤 파이프는 `discovery.stderr_grace`까지만 기다린다(`ssh`의 후손이 파이프를 쥐고 있어도 exec가 끝난다). `Ambiguous255`의 `stderr_tail`은 stderr의 마지막 `discovery.stderr_detail_limit` 바이트다. 표준 입력은 자식의 파이프이고, `close_stdin`은 그 파이프를 닫아 `ssh`가 `EOF`를 보낸다(`ExecOptions.close_stdin`이면 처음부터 빈 입력). 기한은 자식 생성부터 끝까지 벽시계로 잰다(시스템 `ssh`의 질문 시간도 든다).
+- 시스템 백엔드 exec의 `ExecOptions.env`: 각 이름을 자식의 환경 변수로 두고 `-o SendEnv=<이름>`을 4의 자리 뒤(대상 옵션 앞)에 붙인다. `ssh`는 `SendEnv`에 맞는 변수를 `env` 요청으로 보내고 그 뒤에 `SetEnv`를 보낸다. 명령행 `-o SetEnv`를 쓰지 않는 이유: `SetEnv`는 처음 적용된 한 줄만 쓰므로(`readconf.c`의 `oSetEnv`) 명령행 값이 설정 파일의 `SetEnv`를 모두 지운다. 그래서 내장 백엔드와 두 가지가 다르다. 옵션 이름이 설정의 `SetEnv`에도 있으면 내장은 옵션 값이, 시스템은 `SetEnv` 값이 뒤에 가서 이긴다(sshd는 뒤의 값을 쓴다). 설정 파일의 `SendEnv -<이름>`은 명령행 뒤에 읽히므로 시스템에서는 그 이름을 지운다. 또 그 변수는 로컬 `ssh` 프로세스의 환경에도 있으므로 `ssh`가 스스로 읽는 이름(`SSH_AUTH_SOCK` 등)이면 `ssh`의 동작도 바뀐다. OpenSSH `valid_env_name`(영문자·숫자·`_`)이 아닌 이름은 `SendEnv` 패턴이 되므로 보내지 않는다(디버그 로그만 남긴다).
 - russh-sftp는 russh에 의존하지 않고 아무 `AsyncRead + AsyncWrite` 스트림을 받는다(아래 [의존 사실](#의존-사실)). 그래서 두 백엔드가 같은 SFTP 구현과 같은 설정값을 쓴다: 두 백엔드 모두 `SftpSession::new`(기본 `Config`를 쓴다, `client/session.rs:39`–`:44`)가 아니라 `new_with_config`에 `sftp.*`로 만든 `Config`를 준다. 시스템 백엔드의 SFTP는 `system-ssh`와 `embedded-ssh`가 함께 켜진 빌드에서만 russh-sftp가 들어온다. `system-ssh`만 켠 1단계 빌드에는 SFTP가 없다. 두 백엔드를 함께 켠 빌드(기본 빌드로는 [내장 폴백 활성 기준](done-criteria.md#내장-폴백-활성-기준) 뒤)의 데스크톱 소비자는 두 백엔드에서 SFTP를 쓴다. 그 전의 기본 빌드(`system-ssh`만)에는 SFTP가 없다. 그래서 `SftpClient`는 `embedded-ssh`가 켜진 빌드에만 있다([공통 항목과 백엔드 전용 항목](#공통-항목과-백엔드-전용-항목)).
 
 #### 터널 준비
@@ -300,7 +302,7 @@ enum ExecEvent { Stdout(Vec<u8>), Stderr(Vec<u8>), Exit(ExitStatus) }
 struct ExecOutput { status: ExitStatus, stdout: Vec<u8>, stderr: Vec<u8> }
 enum ExecStream { Stdout, Stderr }
 enum ExitStatus { Code(u32), Signal { name, core_dumped, message }, Ambiguous255 { stderr_tail }, SessionLost, NoStatus }   // success(): Code(0)
-#[non_exhaustive] enum ExecError { EmptyCommand, Unsupported { backend }, Backend(SshBackendError), OutputLimitExceeded { stream }, TimedOut, Cancelled, ChannelTimeout { idle } }
+#[non_exhaustive] enum ExecError { EmptyCommand, Backend(SshBackendError), OutputLimitExceeded { stream }, TimedOut, Cancelled, ChannelTimeout { idle } }
 SshConnector::sftp(&self, target: &SshTarget) -> Result<SftpClient, SftpError>   // embedded-ssh 빌드
 SftpClient: open / create / read / read_at(offset, len) / write / read_dir / metadata / symlink_metadata / read_link / set_metadata / rename / remove_file / remove_dir / create_dir / canonicalize / close
 ```
