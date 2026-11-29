@@ -797,7 +797,9 @@ fn open_through(
     if cancel.is_cancelled() {
         return Err(ConnectError::Cancelled);
     }
-    connected.map_err(ConnectError::Io)?;
+    connected
+        .or_else(|error| made_anyway(&socket, error))
+        .map_err(ConnectError::Io)?;
     // A tunnel that ended no longer holds its local port, and another process may have taken
     // it and accepted this connection. Nothing is sent before this check; the socket closes
     // with the error. The check stops most connections to an ended tunnel, not all: ssh closes
@@ -844,6 +846,26 @@ fn open_through(
         control: Arc::downgrade(&channel.control()),
     };
     Ok(channel.keep_alive(Arc::new(held) as Arc<dyn std::any::Any + Send + Sync>))
+}
+
+/// Takes a connect that returned `error` as made when the socket has a peer anyway, so the
+/// channel goes on and its end reaches the handshake like any other closed channel (and with it
+/// the listener verdict, docs/design/ssh-backends.md "리스너 판정"). This happens on macOS when
+/// the tunnel accepts the connection and closes it before the connect's wait looks: the poll
+/// reports a hang-up with no socket error, which socket2 0.6.5 (`sys/unix.rs` `poll_connect`)
+/// returns as an error ("no error set after POLLHUP"). A socket with no peer keeps the error.
+/// What this covers is the observed close (a FIN the socket reads as its end): a reset that
+/// cleared the peer before the check leaves no peer, so the connect's error goes out as it was.
+/// A timed-out connect that was made right after its wait also goes on: the timeout bounds the
+/// wait, and a connection made by then is used.
+fn made_anyway(socket: &socket2::Socket, error: io::Error) -> io::Result<()> {
+    match socket.peer_addr() {
+        Ok(_) => {
+            tracing::debug!(error = %crate::secrets::logged_io(&error), "the connect reported an error, but the channel's socket has a peer");
+            Ok(())
+        }
+        Err(_) => Err(error),
+    }
 }
 
 /// A TCP socket bound to a loopback port the OS picks, and the address it got (`None` if the OS
