@@ -21,7 +21,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::process::{Children, children_of, describe, is_running, log, terminate, wait_all_gone};
+use super::process::{
+    Children, Tracked, alive_all, children_of, children_of_unheld, describe, log, terminate,
+    wait_all_gone,
+};
 use super::russh_server::RusshServer;
 use super::{TempDir, ssh_option_path, ssh_path};
 
@@ -40,16 +43,22 @@ enum Running {
 /// server, leaves no sshd process behind.
 struct Reaped {
     child: Child,
+    /// The listener as a tracked process, read while the child handle keeps its PID.
+    tracked: Tracked,
     ended: bool,
 }
 
 /// How long ended session processes may take to go.
 const SESSION_END_LIMIT: Duration = Duration::from_secs(10);
+/// How long the sessions may take to end on their own after the clients ended.
+const STOP_SETTLE: Duration = Duration::from_secs(15);
 
 impl Reaped {
     fn new(child: Child) -> Self {
+        let tracked = Tracked::learn("sshd", child.id());
         Self {
             child,
+            tracked,
             ended: false,
         }
     }
@@ -59,30 +68,74 @@ impl Reaped {
     }
 
     /// Every process below the listener (session processes and their children) that the
-    /// listing found, with the error of a query that failed on the way. The PIDs found before
-    /// the error stay in it.
-    fn sessions(&self) -> Sessions {
-        let mut found = Vec::new();
+    /// listing found, with the error of a query that failed on the way. The sessions found
+    /// before the error stay in it. The listener's own sessions count with its noted creation
+    /// time, also after it ended: the child handle keeps its PID ([`children_of`]). A session's
+    /// children count only while that session runs as itself ([`children_of_unheld`]), as the
+    /// test keeps no handle of it. `earlier` (sessions an earlier listing found) that still run
+    /// are kept; those whose creation time is known and matches (Windows) are listed again, so
+    /// the children of a session whose own parent session ended in between are still found.
+    fn sessions(&self, earlier: &[Tracked]) -> Sessions {
+        let mut found: Vec<Tracked> = Vec::new();
         let mut error = None;
         let mut skipped = Vec::new();
-        let mut parents = vec![self.pid()];
-        while let Some(parent) = parents.pop() {
-            let Children {
-                pids,
-                error: failed,
-                skipped: not_children,
-            } = children_of(parent);
-            skipped.extend(not_children);
-            for child in pids {
-                if !found.contains(&child) {
-                    found.push(child);
-                    parents.push(child);
+        let mut walk = |parents: &mut Vec<(Tracked, bool)>,
+                        found: &mut Vec<Tracked>,
+                        error: &mut Option<String>| {
+            while let Some((parent, held)) = parents.pop() {
+                let Children {
+                    found: children,
+                    error: failed,
+                    skipped: not_children,
+                } = if held {
+                    children_of(&parent)
+                } else {
+                    children_of_unheld(&parent)
+                };
+                skipped.extend(not_children);
+                for child in children {
+                    if !found.iter().any(|f| f.same_as(&child)) {
+                        let child = child.named("sshd session");
+                        found.push(child.clone());
+                        parents.push((child, false));
+                    }
+                }
+                if let Some(e) = failed {
+                    error.get_or_insert(e);
                 }
             }
-            if let Some(e) = failed {
-                error.get_or_insert(e);
+        };
+        walk(
+            &mut vec![(self.tracked.clone(), true)],
+            &mut found,
+            &mut error,
+        );
+        let missed: Vec<Tracked> = earlier
+            .iter()
+            .filter(|s| !found.iter().any(|f| f.same_as(s)))
+            .cloned()
+            .collect();
+        let mut again = Vec::new();
+        for (t, alive) in missed.iter().zip(alive_all(&missed)) {
+            match alive {
+                Ok(false) => {}
+                Ok(true) => {
+                    found.push(t.clone());
+                    // Listed again only as the same process (its creation time matched). Without
+                    // a time (Unix) the PID may name another process by now: it is ended and
+                    // checked as before, but its children are not listed.
+                    if t.created.is_some() {
+                        again.push((t.clone(), false));
+                    }
+                }
+                Err(e) => {
+                    // It may run: it is ended with the rest; its children are not listed.
+                    found.push(t.clone());
+                    error.get_or_insert(e);
+                }
             }
         }
+        walk(&mut again, &mut found, &mut error);
         Sessions {
             found,
             error,
@@ -90,44 +143,27 @@ impl Reaped {
         }
     }
 
-    /// Ends every session process the listing found, and those of `seen` (sessions an earlier
-    /// listing found) that still run, then kills and reaps the listener, then waits until
-    /// those sessions are gone. Returns the sessions it had to end; a listing error comes out
-    /// after all of that. Calling it again does nothing.
-    fn end(&mut self, seen: &[u32]) -> Result<Vec<u32>, String> {
+    /// Ends every session process the listing found (with `seen`, sessions an earlier listing
+    /// found, that still run, and their children), then kills and reaps the listener, then
+    /// waits until those sessions are gone. Returns the sessions it had to end; a listing
+    /// error comes out after all of that. Calling it again does nothing.
+    fn end(&mut self, seen: &[Tracked]) -> Result<Vec<Tracked>, String> {
         if self.ended {
             return Ok(Vec::new());
         }
         self.ended = true;
         let Sessions {
-            mut found,
-            mut error,
+            found,
+            error,
             skipped: _,
-        } = self.sessions();
-        for pid in seen {
-            if found.contains(pid) {
-                continue;
-            }
-            match is_running(*pid) {
-                Ok(false) => {}
-                Ok(true) => found.push(*pid),
-                Err(e) => {
-                    found.push(*pid);
-                    error.get_or_insert(e);
-                }
-            }
-        }
-        for pid in &found {
-            terminate(*pid);
+        } = self.sessions(seen);
+        for t in &found {
+            terminate(t);
         }
         let _killed = self.child.kill().is_ok();
         let status = self.child.wait();
         log(&format!("sshd pid={} ended ({status:?})", self.pid()));
-        let named: Vec<_> = found
-            .iter()
-            .map(|pid| ("sshd session".to_string(), *pid))
-            .collect();
-        let left = wait_all_gone(&named, SESSION_END_LIMIT);
+        let left = wait_all_gone(&found, SESSION_END_LIMIT);
         if let Some(e) = error {
             return Err(format!(
                 "listing the sessions of sshd {} (ended the {} found): {e}",
@@ -141,12 +177,73 @@ impl Reaped {
         }
         Ok(found)
     }
+
+    /// Ends the listener after its clients left: waits up to `settle` until it has no session
+    /// left (polling every 200 ms), then ends what is left either way ([`Reaped::end`]).
+    /// Returns sshd and every session a listing saw, and an error when a session was left
+    /// (found by the last listing or by the end's own) or a listing failed: a session that
+    /// outlives its client is a failure.
+    fn stop(mut self, settle: Duration) -> (Vec<Tracked>, Result<(), String>) {
+        let pid = self.pid();
+        let mut pids = vec![self.tracked.clone()];
+        // Every listing's sessions are kept first (the first and the last, and those a
+        // listing returned with its error); only then is it judged whether to go on.
+        let deadline = Instant::now() + settle;
+        let mut sessions;
+        loop {
+            let seen = session_entries(&pids);
+            sessions = self.sessions(&seen);
+            for p in &sessions.found {
+                if !pids.iter().any(|q| q.same_as(p)) {
+                    pids.push(p.clone());
+                }
+            }
+            if sessions.error.is_some() || sessions.found.is_empty() || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        // Ends what is left either way, before a failure below is reported, with every
+        // session a listing saw.
+        let ended = self.end(&session_entries(&pids));
+        let verdict = if let Some(e) = sessions.error {
+            Err(format!(
+                "listing the sessions of sshd {pid}: {e} (ending sshd: {ended:?})"
+            ))
+        } else if !sessions.found.is_empty() {
+            Err(format!(
+                "sshd still had session processes {:?} {} s after its clients ended (ending \
+                 them: {ended:?}; not counted as sessions: {:?})",
+                sessions.found,
+                settle.as_secs(),
+                sessions.skipped
+            ))
+        } else {
+            match ended {
+                Err(e) => Err(format!("ending sshd {pid}: {e}")),
+                // Found by the listing of the end itself: they were left all the same.
+                Ok(s) if !s.is_empty() => Err(format!(
+                    "sshd still had session processes {s:?} when it ended; they were ended"
+                )),
+                Ok(_) => Ok(()),
+            }
+        };
+        (pids, verdict)
+    }
+}
+
+/// The session entries among `pids` (what [`Reaped::stop`] collected).
+fn session_entries(pids: &[Tracked]) -> Vec<Tracked> {
+    pids.iter()
+        .filter(|t| t.what == "sshd session")
+        .cloned()
+        .collect()
 }
 
 /// What [`Reaped::sessions`] found, the error of a query that failed on the way, and the
 /// processes the listing did not count as sessions ([`Children::skipped`]).
 struct Sessions {
-    found: Vec<u32>,
+    found: Vec<Tracked>,
     error: Option<String>,
     skipped: Vec<String>,
 }
@@ -230,18 +327,26 @@ impl SshServer {
         }
     }
 
+    /// The OpenSSH listener as a tracked process; the Rust server runs in the test process.
+    pub fn tracked(&self) -> Option<Tracked> {
+        match &self.running {
+            Running::OpenSsh { child, .. } => Some(child.tracked.clone()),
+            Running::Russh(_) => None,
+        }
+    }
+
     /// The OpenSSH listener's session processes as a log line (PID, parent PID, state and
     /// command line each); the Rust server has none of its own.
     pub fn session_listing(&self) -> String {
         match &self.running {
             Running::OpenSsh { child, .. } => {
-                let Sessions { found, error, .. } = child.sessions();
+                let Sessions { found, error, .. } = child.sessions(&[]);
                 let mut text = if found.is_empty() {
                     "none".to_string()
                 } else {
                     found
                         .iter()
-                        .map(|pid| describe(*pid))
+                        .map(|t| describe(t.pid))
                         .collect::<Vec<_>>()
                         .join("; ")
                 };
@@ -281,61 +386,20 @@ impl SshServer {
     /// session child left, so a session that outlives its client is a failure here. Returns
     /// the PIDs to check afterwards (sshd and the session children seen). Removes the
     /// temporary directory.
-    pub fn stop(self) -> Vec<(String, u32)> {
-        let mut pids = Vec::new();
-        match self.running {
-            Running::OpenSsh { mut child, .. } => {
-                let pid = child.pid();
-                pids.push(("sshd".to_string(), pid));
-                // The clients have ended; their sessions should follow on their own.
-                // Every listing's sessions are kept first (the first and the last, and those
-                // a listing returned with its error); only then is it judged whether to go on.
-                let deadline = Instant::now() + Duration::from_secs(15);
-                let mut sessions;
-                loop {
-                    sessions = child.sessions();
-                    for p in &sessions.found {
-                        if !pids.iter().any(|(_, q)| q == p) {
-                            pids.push(("sshd session".to_string(), *p));
-                        }
-                    }
-                    if sessions.error.is_some()
-                        || sessions.found.is_empty()
-                        || Instant::now() >= deadline
-                    {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(200));
+    pub fn stop(self) -> Vec<Tracked> {
+        let pids = match self.running {
+            Running::OpenSsh { child, .. } => {
+                let (pids, verdict) = child.stop(STOP_SETTLE);
+                if let Err(e) = verdict {
+                    panic!("{e}");
                 }
-                // Ends what is left either way, before a failure below is reported, with every
-                // session a listing saw.
-                let seen: Vec<u32> = pids
-                    .iter()
-                    .filter(|(what, _)| what == "sshd session")
-                    .map(|(_, p)| *p)
-                    .collect();
-                let ended = child.end(&seen);
-                if let Some(e) = sessions.error {
-                    panic!("listing the sessions of sshd {pid}: {e} (ending sshd: {ended:?})");
-                }
-                if !sessions.found.is_empty() {
-                    panic!(
-                        "sshd still had session processes {:?} 15 s after its clients ended \
-                         (ending them: {ended:?}; not counted as sessions: {:?})",
-                        sessions.found, sessions.skipped
-                    );
-                }
-                match ended {
-                    Err(e) => panic!("ending sshd {pid}: {e}"),
-                    // Found by the listing of the end itself: they were left all the same.
-                    Ok(s) if !s.is_empty() => panic!(
-                        "sshd still had session processes {s:?} when it ended; they were ended"
-                    ),
-                    Ok(_) => {}
-                }
+                pids
             }
-            Running::Russh(server) => server.stop(),
-        }
+            Running::Russh(server) => {
+                server.stop();
+                Vec::new()
+            }
+        };
         self.dir.remove();
         pids
     }
@@ -841,4 +905,121 @@ fn carry_through(child: &mut Child, local: u16) -> Result<(), String> {
         return Err(format!("read back {got:?}"));
     }
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::super::process::is_alive;
+    use super::super::process::tests::{EndOnDrop, orphan_of_an_ended_cmd};
+    use super::*;
+
+    /// A session process that a listener left when it ended first still names the listener's
+    /// old PID as its parent. The walk finds it through the listener's noted creation time,
+    /// and ending the listener ends it and reports it, so a left session is not missed.
+    #[test]
+    fn a_session_left_by_an_ended_listener_is_found_and_ended() {
+        let (launcher, listener, session) = orphan_of_an_ended_cmd(63);
+        let _end = EndOnDrop(session.clone());
+        assert_eq!(is_alive(&session), Ok(true), "the left session runs");
+        let mut reaped = Reaped {
+            child: launcher,
+            tracked: listener,
+            ended: false,
+        };
+
+        let listed = reaped.sessions(&[]);
+        assert_eq!(listed.error, None);
+        assert!(
+            listed.found.iter().any(|s| s.same_as(&session)),
+            "{:?} (skipped: {:?})",
+            listed.found,
+            listed.skipped
+        );
+
+        let ended = reaped.end(&[]).expect("ending the listener");
+        assert!(ended.iter().any(|s| s.same_as(&session)), "{ended:?}");
+        assert_eq!(is_alive(&session), Ok(false), "the left session was ended");
+    }
+
+    /// The stop after the clients left fails when a session is left after the listener ended
+    /// first, and still ends that session.
+    #[test]
+    fn a_session_left_by_an_ended_listener_fails_the_stop() {
+        let (launcher, listener, session) = orphan_of_an_ended_cmd(64);
+        let _end = EndOnDrop(session.clone());
+        let reaped = Reaped {
+            child: launcher,
+            tracked: listener,
+            ended: false,
+        };
+        let (pids, verdict) = reaped.stop(Duration::ZERO);
+        let error = verdict.expect_err("a left session fails the stop");
+        assert!(
+            error.starts_with("sshd still had session processes"),
+            "{error}"
+        );
+        assert!(pids.iter().any(|p| p.same_as(&session)), "{pids:?}");
+        assert_eq!(is_alive(&session), Ok(false), "the left session was ended");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::*;
+
+    /// A process this test started, killed and reaped through its own handle when dropped
+    /// (also when an assertion fails), so no other process is signalled.
+    struct Started(Child);
+
+    impl Drop for Started {
+        fn drop(&mut self) {
+            let _killed = self.0.kill().is_ok();
+            let _reaped = self.0.wait().is_ok();
+        }
+    }
+
+    fn sleeper(seconds: &str) -> Child {
+        Command::new("sleep")
+            .arg(seconds)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("starting sleep")
+    }
+
+    /// On Unix a session has no creation time, so a session an earlier listing saw is not known
+    /// to be the same process when its PID runs later: it is kept (ended and checked by PID, as
+    /// before), but the processes under that PID are not listed as sessions. The earlier
+    /// session stands for this test process, whose children here are the listener and a
+    /// `sleep`, both started by the test and ended through their handles; the listing is only
+    /// read, nothing in it is ended.
+    #[test]
+    fn an_earlier_session_without_a_time_is_kept_but_not_listed_again() {
+        let below = Started(sleeper("30"));
+        let reaped = Reaped::new(sleeper("30"));
+        let earlier = Tracked::learn("sshd session", std::process::id());
+        assert_eq!(earlier.created, None, "no creation time on Unix");
+        let listed_below = children_of(&earlier);
+        assert_eq!(listed_below.error, None);
+        assert!(
+            listed_below.found.iter().any(|c| c.pid == below.0.id()),
+            "the stand-in session has a child: {:?}",
+            listed_below.found
+        );
+
+        let listed = reaped.sessions(std::slice::from_ref(&earlier));
+        assert_eq!(listed.error, None);
+        assert!(
+            listed.found.iter().any(|s| s.same_as(&earlier)),
+            "the earlier session is kept: {:?}",
+            listed.found
+        );
+        assert_eq!(
+            listed.found.len(),
+            1,
+            "the processes under its PID are not listed: {:?}",
+            listed.found
+        );
+    }
 }

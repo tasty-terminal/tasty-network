@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::process::{
-    ChildList, Children, Proc, Transcript, children_of, describe, is_running, log, terminate,
-    try_terminate, wait_all_gone,
+    ChildList, Children, Proc, Tracked, Transcript, alive_all, children_of, describe, is_alive,
+    log, terminate, try_terminate, wait_all_gone,
 };
 use super::sshd::SshServer;
 use super::{TempDir, ssh_path};
@@ -53,7 +53,9 @@ pub struct Scene {
     sshd: Option<SshServer>,
     pub dir: Option<TempDir>,
     pub record: PathBuf,
-    tracked: Vec<(String, u32)>,
+    /// Each process with its own identity ([`Tracked`]): a PID that another process got later
+    /// is a new entry, so an entry is never checked or ended as another process.
+    tracked: Vec<Tracked>,
     /// What each dialer left to find its ssh children by, read again on drop: a test that
     /// fails while waiting for a line has not tracked the ssh children of the dialer yet.
     dialers: Vec<DialerTrace>,
@@ -62,38 +64,112 @@ pub struct Scene {
     /// Processes a listing of a dialer's children did not count as children
     /// ([`Children::skipped`]), for the failure logs.
     skipped: Vec<String>,
+    /// Entries a test made itself from a dialer's `ssh-spawned` line before the scene read
+    /// that line ([`Scene::adopt_reported`]).
+    adopted: Vec<Tracked>,
     finished: bool,
 }
 
-/// A dialer's transcript (its `ssh-spawned` lines) and the children it had when it was
-/// killed ([`Proc::track_children`]).
+/// A dialer's transcript (its `ssh-spawned` lines, of which the first `read` were tracked
+/// already) and the children it had when it was killed ([`Proc::track_children`]).
 struct DialerTrace {
     transcript: Transcript,
+    read: usize,
+    /// The transcript lines read so far (the first `read`), as the scene saw them.
+    read_lines: Vec<String>,
+    /// One entry per `ssh-spawned` line read, in the order of the lines.
+    reported: Vec<ReportedLine>,
     children: ChildList,
+}
+
+/// The scene's entry for one `ssh-spawned` line. `ended`: the process is known to have ended
+/// (a later line reported its PID for a new process), so it is neither checked nor ended; this
+/// differs from an entry without a creation time, whose state is not known and which is
+/// checked by PID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportedLine {
+    pub entry: Tracked,
+    pub ended: bool,
 }
 
 /// What [`Scene`]'s drop tracked and what still ran after it ended them, before the SSH
 /// server ended.
 pub struct DropReport {
-    pub tracked: Vec<(String, u32)>,
-    pub left: Result<Vec<(String, u32)>, String>,
+    pub tracked: Vec<Tracked>,
+    /// One entry per `ssh-spawned` line the scene read, dialer by dialer, in line order.
+    pub reported: Vec<ReportedLine>,
+    /// The transcript lines the scene had read when it reported, dialer by dialer: the lines
+    /// `reported` was made from.
+    pub lines: Vec<String>,
+    pub left: Result<Vec<Tracked>, String>,
+}
+
+/// The entries for new `ssh-spawned` lines (name, PID), one per line, and the lines whose
+/// entry still needs the time its PID has now (left `None`). A line takes the first entry of
+/// `adopted` with its PID and name (removed from it). Of two lines with the same PID the
+/// earlier one is known to have ended: no two running processes have one PID, so it ended
+/// before the later one was created. Its entry is marked `ended`, so it is neither checked by
+/// PID nor ended, while the line keeps an entry of its own.
+///
+/// The exception: a line that takes an adopted entry is not marked `ended`, even with a later
+/// line of its PID; it is checked as the identity handed over. With a creation time that
+/// check sees only that process. Without one (the test could not read it) it is checked by PID
+/// alone; on Windows the expiry assertion of the test that adopts it fails first then, and the
+/// entry ends no process ([`try_terminate`] refuses an unknown time). That failure path is the
+/// only place an adopted entry is checked by PID alone (Unix checks every PID so).
+fn entries_for_lines(
+    lines: &[(String, u32)],
+    adopted: &mut Vec<Tracked>,
+) -> (Vec<Option<ReportedLine>>, Vec<usize>) {
+    let mut entries: Vec<Option<ReportedLine>> = vec![None; lines.len()];
+    let mut to_learn = Vec::new();
+    for (n, (what, pid)) in lines.iter().enumerate() {
+        if let Some(at) = adopted
+            .iter()
+            .position(|t| t.pid == *pid && &t.what == what)
+        {
+            entries[n] = Some(ReportedLine {
+                entry: adopted.remove(at),
+                ended: false,
+            });
+        } else if lines[n + 1..].iter().any(|(_, later)| later == pid) {
+            entries[n] = Some(ReportedLine {
+                entry: Tracked::pid_only(what, *pid),
+                ended: true,
+            });
+        } else {
+            to_learn.push(n);
+        }
+    }
+    (entries, to_learn)
+}
+
+/// The entries of `lines` to check and end: all but those known to have ended.
+fn entries_to_check(lines: &[ReportedLine]) -> Vec<Tracked> {
+    lines
+        .iter()
+        .filter(|l| !l.ended)
+        .map(|l| l.entry.clone())
+        .collect()
 }
 
 /// Ends the tracked processes that run, dialers first, then ssh children, then the rest, and
-/// waits until they are gone. Returns what still runs, or the error of a failed query.
-pub fn end_in_order(pids: &[(String, u32)]) -> Result<Vec<(String, u32)>, String> {
+/// waits until they are gone. Returns what still runs, or the error of a failed query. A
+/// process that cannot be ended ([`try_terminate`]: on Windows one whose creation time is
+/// unknown) is logged with the reason and stays in what runs.
+pub fn end_in_order(procs: &[Tracked]) -> Result<Vec<Tracked>, String> {
     let rank = |what: &str| match what {
         "demo-dialer" => 0,
         w if w.starts_with("ssh ") => 1,
         _ => 2,
     };
-    let mut order = pids.to_vec();
-    order.sort_by_key(|(what, _)| rank(what));
-    for (what, pid) in &order {
+    let mut order = procs.to_vec();
+    order.sort_by_key(|t| rank(&t.what));
+    for (t, alive) in order.iter().zip(alive_all(&order)) {
         // A failed query counts as running: ending a process that is gone is harmless.
-        if is_running(*pid).unwrap_or(true) {
-            log(&format!("ending {what} {pid} left by a failed test"));
-            terminate(*pid);
+        if alive.unwrap_or(true) {
+            log(&format!("ending {t} left by a failed test"));
+            terminate(t);
         }
     }
     wait_all_gone(&order, Duration::from_secs(10))
@@ -105,15 +181,15 @@ impl Drop for Scene {
             return;
         }
         // A dialer that still runs: its children, before it is ended.
-        let dialers: Vec<u32> = self
+        let dialers: Vec<Tracked> = self
             .tracked
             .iter()
-            .filter(|(what, _)| what == "demo-dialer")
-            .map(|(_, pid)| *pid)
+            .filter(|t| t.what == "demo-dialer")
+            .cloned()
             .collect();
-        for pid in dialers {
-            if is_running(pid).unwrap_or(false) {
-                self.track_dialer_children(pid);
+        for dialer in dialers {
+            if is_alive(&dialer).unwrap_or(false) {
+                self.track_dialer_children(&dialer);
             }
         }
         self.track_ssh_children();
@@ -135,6 +211,16 @@ impl Drop for Scene {
         if let Some(report) = &self.drop_report {
             *report.lock().unwrap_or_else(PoisonError::into_inner) = Some(DropReport {
                 tracked: self.tracked.clone(),
+                reported: self
+                    .dialers
+                    .iter()
+                    .flat_map(|d| d.reported.iter().cloned())
+                    .collect(),
+                lines: self
+                    .dialers
+                    .iter()
+                    .flat_map(|d| d.read_lines.iter().cloned())
+                    .collect(),
                 left,
             });
         }
@@ -154,6 +240,7 @@ impl Scene {
             dialers: Vec::new(),
             drop_report: None,
             skipped: Vec::new(),
+            adopted: Vec::new(),
             finished: false,
         }
     }
@@ -162,10 +249,32 @@ impl Scene {
         self.sshd.as_ref().expect("the SSH server runs")
     }
 
-    pub fn track(&mut self, what: &str, pid: u32) {
-        if !self.tracked.iter().any(|(_, p)| *p == pid) {
-            self.tracked.push((what.to_string(), pid));
+    /// Tracks `t` unless the same process (same PID and creation time) is tracked already.
+    pub fn track(&mut self, t: Tracked) {
+        if !self.tracked.iter().any(|known| known.same_as(&t)) {
+            self.tracked.push(t);
         }
+    }
+
+    /// Makes `t`, an entry a test made itself from a dialer's `ssh-spawned` line (with the
+    /// creation time it read then), the scene's entry for that line, so the scene does not read
+    /// the PID's time again when it reads the line later: the test and the scene's cleanup use
+    /// the same entry. It goes to the first line read later with its PID and name.
+    pub fn adopt_reported(&mut self, t: Tracked) {
+        self.adopted.push(t);
+    }
+
+    /// The tunnel ssh with `pid` as the scene tracked it from the dialer's `ssh-spawned` line
+    /// (with the creation time read then, on Windows). The latest such entry, as a PID that was
+    /// reported again names a new process. A test ends a tunnel through this entry, not through
+    /// a time read when it ends it, so a process that got the PID in between is left alone.
+    pub fn tracked_tunnel(&self, pid: u32) -> Tracked {
+        self.tracked
+            .iter()
+            .rev()
+            .find(|t| t.pid == pid && t.what == "ssh tunnel")
+            .cloned()
+            .unwrap_or_else(|| panic!("the scene tracked no tunnel ssh {pid}: {:?}", self.tracked))
     }
 
     pub fn start_server(&mut self) -> (Proc, Ready) {
@@ -181,7 +290,7 @@ impl Scene {
             .args(["--read-timeout-ms", READ_TIMEOUT_MS])
             .args(args);
         let mut server = Proc::spawn("demo-server", command);
-        self.track("demo-server", server.pid());
+        self.track(server.tracked().clone());
         let line = server.expect_prefix("server ready ", LOCAL_STEP);
         let ready = Ready {
             pid: number(&line, "pid"),
@@ -222,10 +331,13 @@ impl Scene {
         }
         command.args(args).envs(env.iter().copied());
         let mut dialer = Proc::spawn("demo-dialer", command);
-        self.track("demo-dialer", dialer.pid());
+        self.track(dialer.tracked().clone());
         let children = dialer.track_children();
         self.dialers.push(DialerTrace {
             transcript: dialer.transcript.clone(),
+            read: 0,
+            read_lines: Vec::new(),
+            reported: Vec::new(),
             children,
         });
         let line = dialer.expect_prefix("dialer pid=", LOCAL_STEP);
@@ -285,46 +397,74 @@ impl Scene {
         }
     }
 
-    /// Tracks the running children of the dialer `pid` (its ssh children).
-    pub fn track_dialer_children(&mut self, pid: u32) {
+    /// Tracks the running children of `dialer` (its ssh children).
+    pub fn track_dialer_children(&mut self, dialer: &Tracked) {
         let Children {
-            pids,
+            found,
             error,
             skipped,
-        } = children_of(pid);
+        } = children_of(dialer);
         self.keep_skipped(skipped);
-        for child in pids {
-            self.track("ssh child", child);
+        for child in found {
+            self.track(child.named("ssh child"));
         }
         if let Some(e) = error {
-            log(&format!("listing the children of demo-dialer {pid}: {e}"));
+            log(&format!("listing the children of {dialer}: {e}"));
         }
     }
 
     /// Tracks every ssh child the dialers reported so far, and the children a killed dialer
     /// had.
     pub fn track_ssh_children(&mut self) {
-        let lines: Vec<String> = self
-            .dialers
-            .iter()
-            .flat_map(|d| d.transcript.lines())
-            .collect();
-        for line in lines {
-            if line.starts_with("dialer ssh-spawned ") {
-                let role = field(&line, "role").unwrap_or("?").to_string();
-                if let Some(pid) = field(&line, "pid").and_then(|p| p.parse().ok()) {
-                    self.track(&format!("ssh {role}"), pid);
+        // Each `ssh-spawned` line is read once, when it is new, and gets an entry of its own
+        // (kept per line in `DialerTrace::reported`): the entry a test adopted for it, or the
+        // creation time its PID has now (Windows). Of two new lines with the same PID only the
+        // later one can be the process under the PID now; the earlier one had ended by then,
+        // so it is kept for its line but marked ended: neither checked nor ended.
+        let mut new: Vec<(usize, String, u32)> = Vec::new();
+        for (index, dialer) in self.dialers.iter_mut().enumerate() {
+            let lines = dialer.transcript.lines();
+            for line in lines.iter().skip(dialer.read) {
+                if line.starts_with("dialer ssh-spawned ") {
+                    let role = field(line, "role").unwrap_or("?").to_string();
+                    if let Some(pid) = field(line, "pid").and_then(|p| p.parse::<u32>().ok()) {
+                        new.push((index, format!("ssh {role}"), pid));
+                    }
                 }
             }
+            dialer.read = lines.len();
+            dialer.read_lines = lines;
+        }
+        let lines: Vec<(String, u32)> = new.iter().map(|(_, w, p)| (w.clone(), *p)).collect();
+        let (mut entries, to_learn) = entries_for_lines(&lines, &mut self.adopted);
+        let asked: Vec<(String, u32)> = to_learn
+            .iter()
+            .map(|&n| (new[n].1.clone(), new[n].2))
+            .collect();
+        for (&n, t) in to_learn.iter().zip(Tracked::learn_all(&asked)) {
+            entries[n] = Some(ReportedLine {
+                entry: t,
+                ended: false,
+            });
+        }
+        let entries: Vec<ReportedLine> = entries
+            .into_iter()
+            .map(|e| e.expect("every new line got an entry"))
+            .collect();
+        for t in entries_to_check(&entries) {
+            self.track(t);
+        }
+        for ((index, _, _), line) in new.iter().zip(entries) {
+            self.dialers[*index].reported.push(line);
         }
         // After the reported ones, so those keep their role in the name.
-        let killed: Vec<u32> = self
+        let killed: Vec<Tracked> = self
             .dialers
             .iter()
-            .flat_map(|d| d.children.pids())
+            .flat_map(|d| d.children.found())
             .collect();
-        for pid in killed {
-            self.track("ssh child", pid);
+        for child in killed {
+            self.track(child.named("ssh child"));
         }
         let skipped: Vec<String> = self
             .dialers
@@ -346,13 +486,13 @@ impl Scene {
     pub fn before_quit(&mut self, dialer: &Proc) {
         self.track_ssh_children();
         let Children {
-            pids,
+            found,
             error,
             skipped,
-        } = children_of(dialer.pid());
+        } = children_of(dialer.tracked());
         self.keep_skipped(skipped);
-        for child in pids {
-            self.track("ssh child", child);
+        for child in found {
+            self.track(child.named("ssh child"));
         }
         // After tracking what was found, so the drop ends it.
         if let Some(e) = error {
@@ -377,10 +517,10 @@ impl Scene {
     /// session, behind. Logs what is left (with its parent PID) and the sshd sessions, then
     /// fails.
     pub fn check_ssh_ended_with(&self, dialer: &Proc) {
-        let ssh: Vec<(String, u32)> = self
+        let ssh: Vec<Tracked> = self
             .tracked
             .iter()
-            .filter(|(what, _)| what.starts_with("ssh "))
+            .filter(|t| t.what.starts_with("ssh "))
             .cloned()
             .collect();
         let left = wait_all_gone(&ssh, SSH_END_AFTER_QUIT)
@@ -388,12 +528,12 @@ impl Scene {
         if left.is_empty() {
             return;
         }
-        for (what, pid) in &left {
-            log(&format!("left after quit: {what}: {}", describe(*pid)));
+        for t in &left {
+            log(&format!("left after quit: {}: {}", t.what, describe(t.pid)));
         }
         self.log_skipped();
         log(&format!("sshd sessions: {}", self.sshd().session_listing()));
-        let pids: Vec<String> = left.iter().map(|(_, pid)| pid.to_string()).collect();
+        let pids: Vec<String> = left.iter().map(|t| t.pid.to_string()).collect();
         panic!(
             "the dialer left ssh {} after quit\n--- demo-dialer transcript ---\n{}",
             pids.join(", "),
@@ -428,7 +568,7 @@ impl Scene {
             self.tracked.len(),
             self.tracked
                 .iter()
-                .map(|(what, pid)| format!("{what} {pid}"))
+                .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(", "),
             if errors.is_empty() {
@@ -439,18 +579,14 @@ impl Scene {
         ));
         // What still ran, or could not be checked, is asked to end and checked again.
         let mut to_end = left.clone();
-        to_end.extend(
-            errors
-                .iter()
-                .map(|(pid, _)| ("unchecked".to_string(), *pid)),
-        );
+        to_end.extend(errors.iter().map(|(t, _)| t.clone()));
         let mut end_errors = Vec::new();
-        for (what, pid) in &to_end {
+        for t in &to_end {
             // A process that went between the check and the end command is not a failure.
-            if let Err(e) = try_terminate(*pid)
-                && is_running(*pid).unwrap_or(true)
+            if let Err(e) = try_terminate(t)
+                && is_alive(t).unwrap_or(true)
             {
-                end_errors.push(format!("{what}: {e}"));
+                end_errors.push(e);
             }
         }
         let after_end = if to_end.is_empty() {
@@ -496,22 +632,22 @@ impl Scene {
 /// What [`check_all_gone`] found: the PIDs that still ran, and the PIDs whose last query
 /// failed with its error (they may run).
 pub struct GoneCheck {
-    pub left: Vec<(String, u32)>,
-    pub errors: Vec<(u32, String)>,
+    pub left: Vec<Tracked>,
+    pub errors: Vec<(Tracked, String)>,
 }
 
-/// Waits up to `timeout` until none of `pids` runs, checking each PID every round even when
+/// Waits up to `timeout` until none of `procs` runs, checking each one every round even when
 /// the query of another fails.
-pub fn check_all_gone(pids: &[(String, u32)], timeout: Duration) -> GoneCheck {
+pub fn check_all_gone(procs: &[Tracked], timeout: Duration) -> GoneCheck {
     let deadline = Instant::now() + timeout;
     loop {
         let mut left = Vec::new();
         let mut errors = Vec::new();
-        for (what, pid) in pids {
-            match is_running(*pid) {
-                Ok(true) => left.push((what.clone(), *pid)),
+        for (t, alive) in procs.iter().zip(alive_all(procs)) {
+            match alive {
+                Ok(true) => left.push(t.clone()),
                 Ok(false) => {}
-                Err(e) => errors.push((*pid, e)),
+                Err(e) => errors.push((t.clone(), e)),
             }
         }
         if (left.is_empty() && errors.is_empty()) || Instant::now() >= deadline {
@@ -584,4 +720,65 @@ pub fn decoded(line: &str, key: &str) -> String {
     field(line, key)
         .and_then(decode_value)
         .unwrap_or_else(|| panic!("no {key}= value in {line:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(what: &str, pid: u32) -> (String, u32) {
+        (what.to_string(), pid)
+    }
+
+    /// One entry per line: of two lines with one PID the earlier is marked ended and only the
+    /// later one is read; an adopted entry goes to the first line with its PID and name. An
+    /// ended entry is not checked: here its PID is this test's own, which runs, and still it
+    /// is not among the entries to check.
+    #[test]
+    fn each_reported_line_keeps_its_own_entry() {
+        let fixed = Tracked {
+            what: "ssh tunnel".into(),
+            pid: 9,
+            created: Some(5000),
+        };
+        let mut adopted = vec![fixed.clone()];
+        let running = std::process::id();
+        let lines = [
+            line("ssh discovery", running),
+            line("ssh tunnel", 9),
+            line("ssh tunnel", running),
+            line("ssh tunnel", 9),
+        ];
+        let (entries, to_learn) = entries_for_lines(&lines, &mut adopted);
+        assert_eq!(entries.len(), 4);
+        let ended = ReportedLine {
+            entry: Tracked::pid_only("ssh discovery", running),
+            ended: true,
+        };
+        assert_eq!(entries[0], Some(ended.clone()));
+        assert_eq!(
+            entries[1],
+            Some(ReportedLine {
+                entry: fixed,
+                ended: false
+            })
+        );
+        assert_eq!(entries[2], None);
+        assert_eq!(entries[3], None);
+        assert_eq!(to_learn, vec![2, 3]);
+        assert!(adopted.is_empty());
+
+        // Checked by PID, the ended entry would count as running (its PID runs).
+        assert_eq!(is_alive(&ended.entry), Ok(true));
+        let unknown = ReportedLine {
+            entry: Tracked::pid_only("ssh tunnel", running),
+            ended: false,
+        };
+        let check = entries_to_check(&[ended, unknown.clone()]);
+        assert_eq!(
+            check,
+            vec![unknown.entry],
+            "only the entry of unknown state"
+        );
+    }
 }

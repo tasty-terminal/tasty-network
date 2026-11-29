@@ -7,7 +7,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use super::TempDir;
-use super::process::{Proc, log};
+use super::process::{Proc, Tracked, log};
 use super::rendezvous::Rendezvous;
 use super::scene::check_all_gone;
 use tasty_net_demo::field;
@@ -43,7 +43,7 @@ pub struct Device {
 /// directories are removed.
 pub struct P2pScene {
     server: Option<Rendezvous>,
-    tracked: Vec<(String, u32)>,
+    tracked: Vec<Tracked>,
     devices: Vec<TempDir>,
 }
 
@@ -120,7 +120,7 @@ impl P2pScene {
         let mut command = link_command(&args);
         command.envs(env.iter().copied());
         let proc = Proc::spawn(name, command);
-        self.tracked.push((name.to_string(), proc.pid()));
+        self.tracked.push(proc.tracked().named(name));
         proc
     }
 

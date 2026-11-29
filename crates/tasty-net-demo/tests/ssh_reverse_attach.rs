@@ -189,7 +189,7 @@ fn reconnect_after_tunnel_kill() {
     held_echo(&mut server, &mut dialer, 1, "hello-1");
 
     log(&format!("ending the tunnel ssh pid={before}"));
-    terminate(before);
+    terminate(&scene.tracked_tunnel(before));
     let lost = dialer.expect_prefix("dialer lost ", LOCAL_STEP);
     let failure = field(&lost, "failure").unwrap_or("");
     log(&format!("the dialer classified the loss as {failure}"));
@@ -381,7 +381,7 @@ fn connection_table_reports_ssh_role_reversed() {
     );
 
     log(&format!("ending the tunnel ssh pid={before}"));
-    terminate(before);
+    terminate(&scene.tracked_tunnel(before));
     dialer.expect_prefix("dialer lost ", LOCAL_STEP);
     let after = reversed_attach(&mut scene, &mut server, &ready, &mut dialer, 2);
     assert_ne!(before, after, "a new tunnel ssh");

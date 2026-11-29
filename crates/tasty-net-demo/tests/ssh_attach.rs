@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(feature = "embedded-ssh")]
 use support::process::Proc;
-use support::process::{Transcript, is_running, log, terminate, wait_all_gone};
+use support::process::{Tracked, is_alive, log, terminate, wait_all_gone};
 use support::scene::{
     DropReport, LOCAL_STEP, SSH_STEP, Scene, connect_and_check, decoded, echo, number,
     one_at_a_time,
@@ -64,7 +64,7 @@ fn reconnect_after_tunnel_kill() {
     let before = connect_and_check(&mut scene, &mut server, &ready, &mut dialer);
 
     log(&format!("ending the tunnel ssh pid={before}"));
-    terminate(before);
+    terminate(&scene.tracked_tunnel(before));
     let lost = dialer.expect_prefix("dialer lost ", LOCAL_STEP);
     let failure = field(&lost, "failure").unwrap_or("");
     log(&format!("the dialer classified the loss as {failure}"));
@@ -175,7 +175,7 @@ fn connection_table_reports_ssh_forward() {
     );
 
     log(&format!("ending the tunnel ssh pid={before}"));
-    terminate(before);
+    terminate(&scene.tracked_tunnel(before));
     dialer.expect_prefix("dialer lost ", LOCAL_STEP);
     let line = scene.connected(&mut dialer);
     assert_ne!(
@@ -281,27 +281,31 @@ fn wrong_token_is_rejected(
 #[test]
 fn a_failed_wait_leaves_no_ssh_behind() {
     let _one = one_at_a_time();
-    let mut dialer_lines: Option<Transcript> = None;
-    let mut others: Vec<(String, u32)> = Vec::new();
-    let mut tunnel: Option<u32> = None;
-    let mut tunnel_ran_at_expiry: Option<bool> = None;
+    let mut others: Vec<Tracked> = Vec::new();
+    let mut tunnel: Option<Tracked> = None;
+    let mut tunnel_ran_at_expiry: Option<Result<bool, String>> = None;
     let report: Arc<Mutex<Option<DropReport>>> = Arc::default();
     let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut scene = Scene::new();
         scene.drop_report = Some(Arc::clone(&report));
-        if let Some(pid) = scene.sshd().pid() {
-            others.push(("sshd".into(), pid));
+        if let Some(sshd) = scene.sshd().tracked() {
+            others.push(sshd);
         }
         let (server, ready) = scene.start_server();
-        others.push(("demo-server".into(), ready.pid));
+        assert_eq!(server.pid(), ready.pid);
+        others.push(server.tracked().clone());
         let record = scene.record.clone();
         let mut dialer = scene.start_dialer(&record);
-        dialer_lines = Some(dialer.transcript.clone());
         let line = dialer.expect("\"role=tunnel\"", SSH_STEP, |l| {
             l.starts_with("dialer ssh-spawned ") && l.ends_with("role=tunnel")
         });
+        // The tunnel as the process it is now, read when the test gets its line, and handed to
+        // the scene for that line: the checks below and the scene's cleanup follow this one
+        // entry, so a process that gets the PID later is not taken for it.
         let pid: u32 = number(&line, "pid");
-        tunnel = Some(pid);
+        let fixed = Tracked::learn("ssh tunnel", pid);
+        scene.adopt_reported(fixed.clone());
+        tunnel = Some(fixed.clone());
         // Never matches: this wait runs out, and the test body panics with its message.
         let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             dialer.expect("that never comes", Duration::from_secs(3), |_| false)
@@ -309,8 +313,15 @@ fn a_failed_wait_leaves_no_ssh_behind() {
         let Err(expiry) = waited else {
             unreachable!("a wait that matches nothing returned")
         };
-        tunnel_ran_at_expiry =
-            Some(is_running(pid).unwrap_or_else(|e| panic!("checking the tunnel ssh {pid}: {e}")));
+        // On Windows a tunnel without its creation time could only be checked by PID, which
+        // another process may have by now: that does not show the tunnel ran.
+        tunnel_ran_at_expiry = Some(if cfg!(windows) && fixed.created.is_none() {
+            Err(format!(
+                "the creation time of the tunnel ssh {fixed} was not read when it was reported"
+            ))
+        } else {
+            is_alive(&fixed).map_err(|e| format!("checking the tunnel ssh {fixed}: {e}"))
+        });
         let _kept = (server, dialer);
         std::panic::resume_unwind(expiry);
     }));
@@ -318,7 +329,7 @@ fn a_failed_wait_leaves_no_ssh_behind() {
     let tunnel = tunnel.expect("the dialer started a tunnel ssh");
     assert_eq!(
         tunnel_ran_at_expiry,
-        Some(true),
+        Some(Ok(true)),
         "the tunnel ssh {tunnel} ran when the wait ran out"
     );
 
@@ -328,10 +339,14 @@ fn a_failed_wait_leaves_no_ssh_behind() {
         .unwrap_or_else(PoisonError::into_inner)
         .take()
         .expect("the scene's drop reported");
+    // The drop read the tunnel's line after the kept dialer ended, and used the entry the test
+    // handed it for that line.
     assert!(
-        seen.tracked.iter().any(|(_, pid)| *pid == tunnel),
-        "the scene's drop tracked the tunnel ssh {tunnel}: {:?}",
-        seen.tracked
+        seen.reported
+            .iter()
+            .any(|l| !l.ended && l.entry.what == tunnel.what && l.entry.same_as(&tunnel)),
+        "the scene's drop used the tunnel entry {tunnel:?}: {:?}",
+        seen.reported
     );
     let left_before_sshd = seen
         .left
@@ -341,17 +356,47 @@ fn a_failed_wait_leaves_no_ssh_behind() {
         "still running before sshd ended: {left_before_sshd:?}"
     );
 
-    let lines = dialer_lines.expect("the dialer started").lines();
+    // The lines the drop had read when it reported, so they are the lines its entries were made
+    // from (the dialer's stdout reader may add lines to the transcript later).
+    let lines = seen.lines;
+    // The transcript's PIDs, each as the process the drop tracked for that line (with its
+    // creation time on Windows): the drop kept one entry per `ssh-spawned` line, in line order.
+    // An entry known to have ended (a later line reported its PID again) is not checked.
+    let spawned: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.starts_with("dialer ssh-spawned "))
+        .collect();
+    assert_eq!(
+        spawned.len(),
+        seen.reported.len(),
+        "the drop kept one entry per ssh-spawned line: {spawned:?} {:?}",
+        seen.reported
+    );
     let mut pids = others;
     for line in &lines {
         if line.starts_with("dialer pid=") {
-            pids.push(("demo-dialer".into(), number(line, "pid")));
-        } else if line.starts_with("dialer ssh-spawned ") {
-            let role = field(line, "role").unwrap_or("?");
-            pids.push((format!("ssh {role}"), number(line, "pid")));
+            let pid: u32 = number(line, "pid");
+            let dialer = seen
+                .tracked
+                .iter()
+                .find(|t| t.pid == pid && t.what == "demo-dialer")
+                .unwrap_or_else(|| panic!("the drop tracked the dialer {pid}: {:?}", seen.tracked));
+            pids.push(dialer.clone());
         }
     }
-    let tunnels = pids.iter().filter(|(what, _)| what == "ssh tunnel").count();
+    for (line, reported) in spawned.iter().zip(&seen.reported) {
+        let what = format!("ssh {}", field(line, "role").unwrap_or("?"));
+        let pid: u32 = number(line, "pid");
+        let entry = &reported.entry;
+        assert!(
+            entry.pid == pid && entry.what == what,
+            "the drop's entry {entry:?} is for the line {line:?}"
+        );
+        if !reported.ended {
+            pids.push(entry.clone());
+        }
+    }
+    let tunnels = pids.iter().filter(|t| t.what == "ssh tunnel").count();
     assert!(tunnels >= 1, "the dialer started a tunnel ssh: {lines:?}");
     let left = wait_all_gone(&pids, Duration::from_secs(15))
         .unwrap_or_else(|e| panic!("checking the processes: {e}"));
@@ -363,12 +408,12 @@ fn a_failed_wait_leaves_no_ssh_behind() {
         tunnels,
         seen.tracked.len(),
         pids.iter()
-            .map(|(what, pid)| format!("{what} {pid}"))
+            .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(", ")
     ));
-    for (_, pid) in &left {
-        terminate(*pid);
+    for t in &left {
+        terminate(t);
     }
     assert!(
         left.is_empty(),
