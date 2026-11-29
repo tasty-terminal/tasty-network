@@ -40,16 +40,28 @@ impl Transcript {
     }
 }
 
-/// The child PIDs a [`Proc`] saw right before it was killed (see [`Proc::track_children`]).
+/// The child PIDs a [`Proc`] saw right before it was killed (see [`Proc::track_children`]),
+/// and the processes that listing did not count as children ([`Children::skipped`]).
 #[derive(Clone, Default)]
-pub struct ChildList(Arc<Mutex<Vec<u32>>>);
+pub struct ChildList(Arc<Mutex<ChildRecord>>);
+
+#[derive(Default)]
+struct ChildRecord {
+    pids: Vec<u32>,
+    skipped: Vec<String>,
+}
 
 impl ChildList {
-    fn add(&self, pids: Vec<u32>) {
+    fn add(&self, pids: Vec<u32>, skipped: Vec<String>) {
         let mut list = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         for pid in pids {
-            if !list.contains(&pid) {
-                list.push(pid);
+            if !list.pids.contains(&pid) {
+                list.pids.push(pid);
+            }
+        }
+        for line in skipped {
+            if !list.skipped.contains(&line) {
+                list.skipped.push(line);
             }
         }
     }
@@ -58,6 +70,15 @@ impl ChildList {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .pids
+            .clone()
+    }
+
+    pub fn skipped(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .skipped
             .clone()
     }
 }
@@ -262,8 +283,12 @@ impl Proc {
     pub fn kill(&mut self) {
         if self.status.is_none() {
             if let Some(list) = &self.children {
-                let Children { pids, error } = children_of(self.pid());
-                list.add(pids);
+                let Children {
+                    pids,
+                    error,
+                    skipped,
+                } = children_of(self.pid());
+                list.add(pids, skipped);
                 if let Some(e) = error {
                     log(&format!("listing the children of {}: {e}", self.name));
                 }
@@ -389,59 +414,137 @@ pub fn is_running(pid: u32) -> Result<bool, String> {
 }
 
 /// What [`children_of`] found: the children it saw, and the error of a query that failed on
-/// the way. The PIDs found before (or apart from) the error stay in it.
+/// the way. The PIDs found before (or apart from) the error stay in it. `skipped` holds the
+/// processes that only named `pid` as their parent, with the reason, for a failure log.
 pub struct Children {
     pub pids: Vec<u32>,
     pub error: Option<String>,
+    pub skipped: Vec<String>,
 }
 
-/// The running children of `pid`. A query that fails is an error; `pgrep`'s "no match"
-/// (exit 1) is an empty list, and its exit 2 or more an error. When the state of one child
-/// cannot be read, the child stays in the list (it may run) with the error, and the others
-/// are still checked.
+/// The child PIDs a query listed for one parent, and the listed processes that are not its
+/// children (with the reason).
+struct Listed {
+    pids: Vec<u32>,
+    skipped: Vec<String>,
+    /// A part of the output that could not be read; the PIDs read apart from it stay.
+    error: Option<String>,
+}
+
+/// `pgrep -P`: its "no match" (exit 1) is an empty list, its exit 2 or more an error. A Unix
+/// parent PID is never stale: an orphan gets a new parent (init or a subreaper).
+#[cfg(unix)]
+fn list_children(pid: u32) -> Result<Listed, String> {
+    let mut pgrep = Command::new("pgrep");
+    pgrep.args(["-P", &pid.to_string()]);
+    let (_, stdout) = query(pgrep, &[0, 1], no_stderr)?;
+    let mut pids = Vec::new();
+    let mut error = None;
+    for word in stdout.split_whitespace() {
+        match word.parse::<u32>() {
+            Ok(child) => pids.push(child),
+            Err(_) => {
+                error.get_or_insert_with(|| format!("unexpected child PID {word:?} of {pid}"));
+            }
+        }
+    }
+    Ok(Listed {
+        pids,
+        skipped: Vec::new(),
+        error,
+    })
+}
+
+/// The processes whose `ParentProcessId` is `pid`, and the process that has `pid` now, with
+/// their creation times. Windows keeps a process's `ParentProcessId` after the parent ended,
+/// and gives the PID to a new process later, so a process that names `pid` is a child of the
+/// process that has `pid` now only when that one runs and was created no later than it
+/// (docs/design/testing.md "SSH 통합 시험의 sshd" 알려진 한계).
+#[cfg(windows)]
+fn list_children(pid: u32) -> Result<Listed, String> {
+    // `$ErrorActionPreference = 'Stop'` turns a failed query into exit 1, so the exit code
+    // alone tells success. stderr is not read: Windows PowerShell can write progress records
+    // there (a module's first load) on a query that worked, and `$ProgressPreference` keeps
+    // most of them away. One line `P <creation>` (or `P -` with no such process), then one
+    // line `C <pid> <creation> <name>` per process that names `pid` as its parent; a creation
+    // time is a UTC file time.
+    let mut ps = Command::new("powershell");
+    ps.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        &format!(
+            "$ProgressPreference = 'SilentlyContinue'; $ErrorActionPreference = 'Stop'; \
+             $p = Get-CimInstance Win32_Process -Filter 'ProcessId={pid}'; \
+             if ($p) {{ 'P ' + $p.CreationDate.ToFileTimeUtc() }} else {{ 'P -' }}; \
+             Get-CimInstance Win32_Process -Filter 'ParentProcessId={pid}' | \
+             ForEach-Object {{ 'C ' + $_.ProcessId + ' ' + $_.CreationDate.ToFileTimeUtc() + ' ' + $_.Name }}"
+        ),
+    ]);
+    let (_, stdout) = query(ps, &[0], |_| true)?;
+    parse_windows_listing(pid, &stdout)
+}
+
+/// Reads the output of the Windows query of [`list_children`]. Built on every OS so that its
+/// tests run everywhere.
+fn parse_windows_listing(pid: u32, stdout: &str) -> Result<Listed, String> {
+    let bad = |line: &str| format!("unexpected line {line:?} listing the children of {pid}");
+    let mut lines = stdout.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next().ok_or_else(|| bad(""))?;
+    let parent: Option<u64> = match first.strip_prefix("P ") {
+        Some("-") => None,
+        Some(time) => Some(time.parse().map_err(|_| bad(first))?),
+        None => return Err(bad(first)),
+    };
+    let mut listed = Listed {
+        pids: Vec::new(),
+        skipped: Vec::new(),
+        error: None,
+    };
+    for line in lines {
+        let mut words = line.splitn(4, ' ');
+        let (Some("C"), Some(child), Some(created)) = (words.next(), words.next(), words.next())
+        else {
+            return Err(bad(line));
+        };
+        let child: u32 = child.parse().map_err(|_| bad(line))?;
+        let created: u64 = created.parse().map_err(|_| bad(line))?;
+        let name = words.next().unwrap_or("?");
+        match parent {
+            Some(parent) if created >= parent => listed.pids.push(child),
+            Some(_) => listed.skipped.push(format!(
+                "{child} {name}: created before process {pid}, so its parent was an earlier \
+                 process with that PID"
+            )),
+            None => listed.skipped.push(format!(
+                "{child} {name}: no process has PID {pid} now, so its parent has ended"
+            )),
+        }
+    }
+    Ok(listed)
+}
+
+/// The running children of `pid`. A query that fails is an error. When the state of one
+/// child cannot be read, the child stays in the list (it may run) with the error, and the
+/// others are still checked. On Windows, a process that names `pid` as its parent but was
+/// created before the process that has `pid` now (or names a `pid` no process has) is not a
+/// child; it goes to [`Children::skipped`].
 pub fn children_of(pid: u32) -> Children {
-    #[cfg(unix)]
-    let listed = {
-        let mut pgrep = Command::new("pgrep");
-        pgrep.args(["-P", &pid.to_string()]);
-        query(pgrep, &[0, 1], no_stderr)
-    };
-    #[cfg(windows)]
-    let listed = {
-        // `$ErrorActionPreference = 'Stop'` turns a failed query into exit 1, so the exit
-        // code alone tells success. stderr is not read: Windows PowerShell can write progress
-        // records there (a module's first load) on a query that worked, and
-        // `$ProgressPreference` keeps most of them away.
-        let mut ps = Command::new("powershell");
-        ps.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &format!(
-                "$ProgressPreference = 'SilentlyContinue'; $ErrorActionPreference = 'Stop'; \
-                 (Get-CimInstance Win32_Process -Filter 'ParentProcessId={pid}').ProcessId"
-            ),
-        ]);
-        query(ps, &[0], |_| true)
-    };
     let mut found = Children {
         pids: Vec::new(),
         error: None,
+        skipped: Vec::new(),
     };
-    let stdout = match listed {
-        Ok((_, stdout)) => stdout,
+    let listed = match list_children(pid) {
+        Ok(listed) => listed,
         Err(e) => {
             found.error = Some(e);
             return found;
         }
     };
-    for word in stdout.split_whitespace() {
-        let Ok(child) = word.parse::<u32>() else {
-            found
-                .error
-                .get_or_insert_with(|| format!("unexpected child PID {word:?} of {pid}"));
-            continue;
-        };
+    found.error = listed.error;
+    found.skipped = listed.skipped;
+    for child in listed.pids {
         match is_running(child) {
             Ok(true) => found.pids.push(child),
             Ok(false) => {}
@@ -454,8 +557,9 @@ pub fn children_of(pid: u32) -> Children {
     found
 }
 
-/// One line about `pid` for a failure log: its PID, parent PID, state and command line, or
-/// what the query said when there is no such process or the query failed.
+/// One line about `pid` for a failure log: its PID, parent PID, state and command line (on
+/// Windows: PID, parent PID, name, creation time and command line), or what the query said
+/// when there is no such process or the query failed.
 pub fn describe(pid: u32) -> String {
     #[cfg(unix)]
     let mut command = {
@@ -473,7 +577,8 @@ pub fn describe(pid: u32) -> String {
             &format!(
                 "$ProgressPreference = 'SilentlyContinue'; \
                  Get-CimInstance Win32_Process -Filter 'ProcessId={pid}' | \
-                 ForEach-Object {{ \"$($_.ProcessId) $($_.ParentProcessId) $($_.CommandLine)\" }}"
+                 ForEach-Object {{ \"$($_.ProcessId) $($_.ParentProcessId) $($_.Name) \
+                 created=$($_.CreationDate.ToUniversalTime().ToString('o')) $($_.CommandLine)\" }}"
             ),
         ]);
         ps
@@ -509,5 +614,141 @@ pub fn wait_all_gone(
             return Ok(left);
         }
         std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A process that names a PID no process has is the child of an ended process, not of a
+    /// later process that gets that PID.
+    #[test]
+    fn a_listing_without_the_parent_counts_no_child() {
+        let listed = parse_windows_listing(
+            704,
+            "P -\r\nC 716 1000 csrss.exe\r\nC 840 1001 wininit.exe\r\n",
+        )
+        .expect("parsed");
+        assert!(listed.pids.is_empty(), "{:?}", listed.pids);
+        assert_eq!(listed.skipped.len(), 2, "{:?}", listed.skipped);
+        assert!(listed.skipped[0].starts_with("716 csrss.exe: no process has PID 704"));
+    }
+
+    /// Only a process created no earlier than the process that has the PID now is its child.
+    #[test]
+    fn a_process_older_than_the_parent_is_not_its_child() {
+        let listed = parse_windows_listing(
+            7052,
+            "P 5000\nC 6776 4999 csrss.exe\nC 7524 5000 ssh.exe\nC 2572 6000 ssh.exe\n",
+        )
+        .expect("parsed");
+        assert_eq!(listed.pids, vec![7524, 2572]);
+        assert_eq!(listed.skipped.len(), 1, "{:?}", listed.skipped);
+        assert!(
+            listed.skipped[0].starts_with("6776 csrss.exe: created before process 7052"),
+            "{:?}",
+            listed.skipped
+        );
+    }
+
+    /// A parent without children is an empty list; output of another form is an error, not an
+    /// empty list.
+    #[test]
+    fn a_listing_of_another_form_is_an_error() {
+        let listed = parse_windows_listing(1, "P 5\n").expect("parsed");
+        assert!(listed.pids.is_empty() && listed.skipped.is_empty());
+        for bad in [
+            "",
+            "1234\n",
+            "P x\n",
+            "P 5\nC 12\n",
+            "P 5\nC x 6 a.exe\n",
+            "P 5\nD 1 6 a\n",
+        ] {
+            assert!(parse_windows_listing(1, bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Ends a process by PID when dropped, so a failed assertion leaves no ping behind.
+    #[cfg(windows)]
+    struct EndOnDrop(u32);
+
+    #[cfg(windows)]
+    impl Drop for EndOnDrop {
+        fn drop(&mut self) {
+            let _ended = try_terminate(self.0).is_ok();
+        }
+    }
+
+    /// The PIDs of the processes that name `parent` as their parent and are called `name`,
+    /// read straight from `ParentProcessId` (what `children_of` read before it compared
+    /// creation times).
+    #[cfg(windows)]
+    fn named_with_parent(parent: u32, name: &str) -> Vec<u32> {
+        let mut ps = Command::new("powershell");
+        ps.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!(
+                "$ProgressPreference = 'SilentlyContinue'; $ErrorActionPreference = 'Stop'; \
+                 (Get-CimInstance Win32_Process -Filter 'ParentProcessId={parent}' | \
+                 Where-Object {{ $_.Name -eq '{name}' }}).ProcessId"
+            ),
+        ]);
+        let (_, stdout) = query(ps, &[0], |_| true).expect("the process query");
+        stdout
+            .split_whitespace()
+            .map(|w| w.parse().expect("a PID"))
+            .collect()
+    }
+
+    /// An orphan keeps the PID of its ended parent as `ParentProcessId`; `children_of` of
+    /// that PID does not count it (it is in `skipped`), while a running child of a running
+    /// parent is counted.
+    #[cfg(windows)]
+    #[test]
+    fn an_orphan_is_not_a_child_of_its_parents_pid() {
+        // cmd starts a ping without waiting for it and exits.
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/c", "start", "", "/b", "ping", "-n", "60", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut launcher = cmd.spawn().expect("starting cmd");
+        let parent = launcher.id();
+        assert!(launcher.wait().expect("waiting for cmd").success());
+        let orphans = named_with_parent(parent, "PING.EXE");
+        let _end: Vec<EndOnDrop> = orphans.iter().map(|p| EndOnDrop(*p)).collect();
+        assert_eq!(orphans.len(), 1, "the ping cmd started: {orphans:?}");
+        let orphan = orphans[0];
+        assert_eq!(is_running(orphan), Ok(true), "the orphan ping runs");
+
+        let found = children_of(parent);
+        assert_eq!(found.error, None);
+        assert!(!found.pids.contains(&orphan), "{:?}", found.pids);
+        assert!(
+            found
+                .skipped
+                .iter()
+                .any(|l| l.starts_with(&format!("{orphan} PING.EXE: "))),
+            "{:?}",
+            found.skipped
+        );
+
+        // A child of this test process, which runs, is its child.
+        let mut child = Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("starting ping");
+        let found = children_of(std::process::id());
+        let _killed = child.kill().is_ok();
+        let _reaped = child.wait().is_ok();
+        assert_eq!(found.error, None);
+        assert!(found.pids.contains(&child.id()), "{:?}", found.pids);
     }
 }

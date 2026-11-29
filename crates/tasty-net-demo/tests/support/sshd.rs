@@ -64,12 +64,15 @@ impl Reaped {
     fn sessions(&self) -> Sessions {
         let mut found = Vec::new();
         let mut error = None;
+        let mut skipped = Vec::new();
         let mut parents = vec![self.pid()];
         while let Some(parent) = parents.pop() {
             let Children {
                 pids,
                 error: failed,
+                skipped: not_children,
             } = children_of(parent);
+            skipped.extend(not_children);
             for child in pids {
                 if !found.contains(&child) {
                     found.push(child);
@@ -80,7 +83,11 @@ impl Reaped {
                 error.get_or_insert(e);
             }
         }
-        Sessions { found, error }
+        Sessions {
+            found,
+            error,
+            skipped,
+        }
     }
 
     /// Ends every session process the listing found, and those of `seen` (sessions an earlier
@@ -95,6 +102,7 @@ impl Reaped {
         let Sessions {
             mut found,
             mut error,
+            skipped: _,
         } = self.sessions();
         for pid in seen {
             if found.contains(pid) {
@@ -135,10 +143,12 @@ impl Reaped {
     }
 }
 
-/// What [`Reaped::sessions`] found, and the error of a query that failed on the way.
+/// What [`Reaped::sessions`] found, the error of a query that failed on the way, and the
+/// processes the listing did not count as sessions ([`Children::skipped`]).
 struct Sessions {
     found: Vec<u32>,
     error: Option<String>,
+    skipped: Vec<String>,
 }
 
 impl Drop for Reaped {
@@ -225,7 +235,7 @@ impl SshServer {
     pub fn session_listing(&self) -> String {
         match &self.running {
             Running::OpenSsh { child, .. } => {
-                let Sessions { found, error } = child.sessions();
+                let Sessions { found, error, .. } = child.sessions();
                 let mut text = if found.is_empty() {
                     "none".to_string()
                 } else {
@@ -311,8 +321,8 @@ impl SshServer {
                 if !sessions.found.is_empty() {
                     panic!(
                         "sshd still had session processes {:?} 15 s after its clients ended \
-                         (ending them: {ended:?})",
-                        sessions.found
+                         (ending them: {ended:?}; not counted as sessions: {:?})",
+                        sessions.found, sessions.skipped
                     );
                 }
                 match ended {

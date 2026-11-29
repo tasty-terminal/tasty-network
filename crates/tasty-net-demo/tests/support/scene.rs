@@ -59,6 +59,9 @@ pub struct Scene {
     dialers: Vec<DialerTrace>,
     /// Filled on drop, before the SSH server ends, for a test of the failure path.
     pub drop_report: Option<Arc<Mutex<Option<DropReport>>>>,
+    /// Processes a listing of a dialer's children did not count as children
+    /// ([`Children::skipped`]), for the failure logs.
+    skipped: Vec<String>,
     finished: bool,
 }
 
@@ -124,7 +127,10 @@ impl Drop for Scene {
         }
         match &left {
             Ok(left) if left.is_empty() => {}
-            other => log(&format!("still running after a failed test: {other:?}")),
+            other => {
+                log(&format!("still running after a failed test: {other:?}"));
+                self.log_skipped();
+            }
         }
         if let Some(report) = &self.drop_report {
             *report.lock().unwrap_or_else(PoisonError::into_inner) = Some(DropReport {
@@ -147,6 +153,7 @@ impl Scene {
             tracked: Vec::new(),
             dialers: Vec::new(),
             drop_report: None,
+            skipped: Vec::new(),
             finished: false,
         }
     }
@@ -262,9 +269,30 @@ impl Scene {
         line
     }
 
+    /// Keeps `lines` (processes a listing did not count as children) for the failure logs.
+    fn keep_skipped(&mut self, lines: Vec<String>) {
+        for line in lines {
+            if !self.skipped.contains(&line) {
+                self.skipped.push(line);
+            }
+        }
+    }
+
+    /// Logs what the listings of the dialers' children did not count as children.
+    fn log_skipped(&self) {
+        for line in &self.skipped {
+            log(&format!("not counted as a child of a dialer: {line}"));
+        }
+    }
+
     /// Tracks the running children of the dialer `pid` (its ssh children).
     pub fn track_dialer_children(&mut self, pid: u32) {
-        let Children { pids, error } = children_of(pid);
+        let Children {
+            pids,
+            error,
+            skipped,
+        } = children_of(pid);
+        self.keep_skipped(skipped);
         for child in pids {
             self.track("ssh child", child);
         }
@@ -298,6 +326,12 @@ impl Scene {
         for pid in killed {
             self.track("ssh child", pid);
         }
+        let skipped: Vec<String> = self
+            .dialers
+            .iter()
+            .flat_map(|d| d.children.skipped())
+            .collect();
+        self.keep_skipped(skipped);
     }
 
     /// Ends the dialer with `quit` and checks a clean exit.
@@ -311,7 +345,12 @@ impl Scene {
     /// Before the dialer's `quit`: tracks its ssh children (reported and listed).
     pub fn before_quit(&mut self, dialer: &Proc) {
         self.track_ssh_children();
-        let Children { pids, error } = children_of(dialer.pid());
+        let Children {
+            pids,
+            error,
+            skipped,
+        } = children_of(dialer.pid());
+        self.keep_skipped(skipped);
         for child in pids {
             self.track("ssh child", child);
         }
@@ -352,6 +391,7 @@ impl Scene {
         for (what, pid) in &left {
             log(&format!("left after quit: {what}: {}", describe(*pid)));
         }
+        self.log_skipped();
         log(&format!("sshd sessions: {}", self.sshd().session_listing()));
         let pids: Vec<String> = left.iter().map(|(_, pid)| pid.to_string()).collect();
         panic!(
