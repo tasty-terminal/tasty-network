@@ -1,14 +1,15 @@
 //! The system ssh backend: everything that starts the system `ssh` client as a child process.
 //!
 //! The program to run ([`resolve_ssh_path`], [`spawn`]), registering and reaping the children
-//! ([`cancel`]), port discovery ([`discovery`]), remote commands ([`exec`]) and the `-L` tunnel
-//! ([`tunnel`]) live here, so
+//! ([`cancel`]), port discovery ([`discovery`]), remote commands ([`exec`]) with the output
+//! ends they read ([`output`]) and the `-L` tunnel ([`tunnel`]) live here, so
 //! the code that runs another program stays in this folder
 //! (docs/design/mobile.md "다른 프로그램 실행 금지").
 
 pub(crate) mod cancel;
 pub(crate) mod discovery;
 pub(crate) mod exec;
+pub(crate) mod output;
 pub(crate) mod resolve;
 pub(crate) mod spawn;
 pub(crate) mod tunnel;
@@ -72,6 +73,7 @@ mod tests {
             ("cancel.rs", include_str!("cancel.rs")),
             ("discovery.rs", include_str!("discovery.rs")),
             ("exec.rs", include_str!("exec.rs")),
+            ("output.rs", include_str!("output.rs")),
             ("spawn.rs", include_str!("spawn.rs")),
             ("tunnel.rs", include_str!("tunnel.rs")),
             ("../cancel.rs", include_str!("../cancel.rs")),
@@ -92,9 +94,9 @@ mod tests {
                 }
             }
         }
-        // The scan sees the events: there are twenty-six (one in this file, two in cancel.rs,
-        // six in discovery.rs, five in exec.rs, one in spawn.rs, six in tunnel.rs, one in
-        // ../cancel.rs, four in ../discovery.rs).
-        assert!(events >= 26, "{events} events found");
+        // The scan sees the events: there are twenty-seven (one in this file, two in
+        // cancel.rs, six in discovery.rs, five in exec.rs, one in output.rs, one in spawn.rs,
+        // six in tunnel.rs, one in ../cancel.rs, four in ../discovery.rs).
+        assert!(events >= 27, "{events} events found");
     }
 }

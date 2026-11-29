@@ -41,7 +41,7 @@ base64 = { version = "=0.23.1", default-features = false, features = ["alloc"], 
 
 [target.'cfg(windows)'.dependencies]
 # The system backend's exec on Windows reads the child's stdout and stderr from overlapped named
-# pipes with a read timeout (src/system/exec.rs), with no unsafe code here. The same version
+# pipes with a read timeout (src/system/output.rs), with no unsafe code here. The same version
 # tokio brings in.
 mio = { version = "1", default-features = false, features = ["os-ext"], optional = true }
 # The flags the child's end of each of those pipes is opened with (identification only to the
