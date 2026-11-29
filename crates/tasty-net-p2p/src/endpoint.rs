@@ -1019,7 +1019,8 @@ async fn accept_loop(core: Arc<Core>) {
             let conn = match conn {
                 Ok(Ok(c)) => c,
                 Ok(Err(e)) => {
-                    debug!(error = %e, %addr, "incoming QUIC handshake failed");
+                    let error = crate::conn::logged_connection(&e);
+                    debug!(%error, %addr, "incoming QUIC handshake failed");
                     let cause = match crate::server::incoming_tls_stage(&e) {
                         Some(crate::server::TlsStage::KeyRefused) => {
                             Some(Cause::named("peer_identity_mismatch"))
@@ -1115,7 +1116,7 @@ pub(crate) async fn watch_connection(
     let mut shutdown = core.shutdown.subscribe();
     let cause = loop {
         tokio::select! {
-            e = quic.closed() => break close_cause(&e, &conn),
+            e = quic.closed() => break close_cause(&e, || conn.close_reason()),
             _ = shut_down(&mut shutdown) => {
                 conn.close(P2pCloseReason::Closed);
                 break Cause::named("endpoint_off");
@@ -1153,7 +1154,10 @@ pub(crate) async fn refuse_uni_streams(quic: quinn::Connection) {
     }
 }
 
-fn close_cause(e: &ConnectionError, conn: &ConnInner) -> Cause {
+fn close_cause(
+    e: &ConnectionError,
+    local_reason: impl FnOnce() -> Option<P2pCloseReason>,
+) -> Cause {
     match e {
         ConnectionError::ApplicationClosed(c) => Cause::with(
             "closed_by_peer",
@@ -1161,14 +1165,14 @@ fn close_cause(e: &ConnectionError, conn: &ConnInner) -> Cause {
         ),
         ConnectionError::LocallyClosed => Cause::with(
             "closed_by_local",
-            CauseDetail::Close(conn.close_reason().unwrap_or(P2pCloseReason::Closed)),
+            CauseDetail::Close(local_reason().unwrap_or(P2pCloseReason::Closed)),
         ),
         ConnectionError::TimedOut => Cause::named("idle_timeout"),
         other => Cause::with(
             "closed_by_peer",
             CauseDetail::Io {
                 kind: crate::conn::connection_error_kind(other),
-                what: other.to_string(),
+                what: crate::conn::logged_connection(other),
             },
         ),
     }
@@ -1197,6 +1201,30 @@ pub(crate) const RENDEZVOUS_ALPN: &[u8] = ALPN_RENDEZVOUS;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A connection the peer's QUIC stack closed gives its endpoint event cause the class and
+    /// the code, not the peer's close words.
+    #[test]
+    fn a_close_cause_has_no_peer_words() {
+        let words = format!("revoked {}", "AB".repeat(32));
+        let aborted = ConnectionError::ConnectionClosed(quinn::ConnectionClose {
+            error_code: quinn::TransportErrorCode::PROTOCOL_VIOLATION,
+            frame_type: None,
+            reason: words.clone().into_bytes().into(),
+        });
+        assert!(aborted.to_string().contains(&words), "{aborted}");
+        let cause = close_cause(&aborted, || None);
+        assert_eq!(cause.name, "closed_by_peer");
+        match &cause.detail {
+            Some(CauseDetail::Io { kind, what }) => {
+                assert_eq!(*kind, std::io::ErrorKind::ConnectionReset);
+                assert_eq!(what, &crate::conn::logged_connection(&aborted));
+            }
+            other => panic!("expected an I/O detail: {other:?}"),
+        }
+        let shown = format!("{cause:?} {cause}");
+        assert!(!shown.contains("revoked"), "{shown}");
+    }
 
     /// Phases one after another as (from, to) of the queued endpoint events.
     fn chain(events: &Events) -> Vec<(Option<Phase>, Phase)> {

@@ -322,6 +322,7 @@ impl RequestServer {
             }
         }
         if let Err(error) = self.writer.half_close() {
+            let error = crate::secrets::logged_io(&error);
             tracing::debug!(%error, "request channel: closing the sending direction failed");
         }
         Ok(())

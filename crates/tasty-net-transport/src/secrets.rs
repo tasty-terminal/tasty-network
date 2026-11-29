@@ -50,6 +50,15 @@ pub(crate) fn logged_connect(error: &ConnectError) -> String {
     }
 }
 
+/// A P2P error as [`logged_io`] shows it: the kind and OS code of an I/O error, and otherwise
+/// its fixed kind (a connect error carries texts from the network).
+pub(crate) fn logged_p2p(error: &P2pError) -> String {
+    match error {
+        P2pError::Io(e) => logged_io(e),
+        other => format!("{:?}", crate::connection_table::P2pFailureKind::from(other)),
+    }
+}
+
 /// What a connection token becomes in a masked text.
 pub(crate) const TOKEN_MASK: &str = "[token]";
 
@@ -312,6 +321,25 @@ mod tests {
         Secrets::of_auth(&DialAuth::Token(
             ConnectionToken::from_str(hex).expect("token"),
         ))
+    }
+
+    /// The logged form of an I/O error or a P2P error has its kind and code, not its text: a
+    /// transport's error text can carry the peer's words.
+    #[test]
+    fn a_logged_error_has_no_peer_words() {
+        let words = format!("closed by peer: revoked {}", "AB".repeat(32));
+        let io = io::Error::new(io::ErrorKind::ConnectionReset, words.clone());
+        assert_eq!(logged_io(&io), "ConnectionReset (os error None)");
+        assert_eq!(
+            logged_p2p(&P2pError::Io(io)),
+            "ConnectionReset (os error None)"
+        );
+        assert_eq!(logged_p2p(&P2pError::Closed), "Closed");
+        let reset = io::Error::from_raw_os_error(104);
+        assert_eq!(
+            logged_io(&reset),
+            format!("{:?} (os error Some(104))", reset.kind())
+        );
     }
 
     #[test]

@@ -382,6 +382,7 @@ fn accept_connections(
                 watch(state, Some(Arc::downgrade(queue)), poll);
             }
             Err(error) => {
+                let error = crate::secrets::logged_p2p(&error);
                 tracing::debug!(%error, "the P2P endpoint stopped taking connections");
                 break;
             }

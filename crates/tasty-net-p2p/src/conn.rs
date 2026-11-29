@@ -155,10 +155,34 @@ pub(crate) fn connection_error_kind(e: &ConnectionError) -> io::ErrorKind {
     }
 }
 
+/// A lost connection as an error text or a debug event shows it: its class and, for a close,
+/// its code, not quinn's text, which carries the peer's close words. Every link on the
+/// connection shares that close, so the words can hold another link's secrets, which no link
+/// can mask (docs/design/transport.md "상대 글의 비밀 가림").
+pub(crate) fn logged_connection(e: &ConnectionError) -> String {
+    match e {
+        ConnectionError::ApplicationClosed(c) => format!("closed by peer (code {})", c.error_code),
+        ConnectionError::ConnectionClosed(c) => format!("aborted by peer (code {})", c.error_code),
+        ConnectionError::TransportError(t) => format!("transport error (code {})", t.code),
+        ConnectionError::VersionMismatch
+        | ConnectionError::Reset
+        | ConnectionError::TimedOut
+        | ConnectionError::LocallyClosed
+        | ConnectionError::CidsExhausted => e.to_string(),
+    }
+}
+
+/// A lost connection as an I/O error: its class ([`connection_error_kind`]) and the fixed text
+/// of [`logged_connection`]. The quinn error is not kept as the inner error: its text and its
+/// `Debug` hold the peer's close words.
+fn connection_io(e: ConnectionError) -> io::Error {
+    io::Error::new(connection_error_kind(&e), logged_connection(&e))
+}
+
 fn read_error(e: ReadError) -> io::Error {
-    let kind = match &e {
+    let kind = match e {
+        ReadError::ConnectionLost(c) => return connection_io(c),
         ReadError::Reset(_) => io::ErrorKind::ConnectionReset,
-        ReadError::ConnectionLost(c) => connection_error_kind(c),
         ReadError::ClosedStream => io::ErrorKind::NotConnected,
         ReadError::IllegalOrderedRead => io::ErrorKind::InvalidInput,
         ReadError::ZeroRttRejected => io::ErrorKind::ConnectionRefused,
@@ -167,17 +191,13 @@ fn read_error(e: ReadError) -> io::Error {
 }
 
 fn write_error(e: WriteError) -> io::Error {
-    let kind = match &e {
+    let kind = match e {
+        WriteError::ConnectionLost(c) => return connection_io(c),
         WriteError::Stopped(_) => io::ErrorKind::BrokenPipe,
-        WriteError::ConnectionLost(c) => connection_error_kind(c),
         WriteError::ClosedStream => io::ErrorKind::NotConnected,
         WriteError::ZeroRttRejected => io::ErrorKind::ConnectionRefused,
     };
     io::Error::new(kind, e)
-}
-
-fn connection_io(e: ConnectionError) -> io::Error {
-    io::Error::new(connection_error_kind(&e), e)
 }
 
 /// Run `fut` with an optional time limit, ended early by `cancel`.
@@ -337,13 +357,7 @@ impl P2pConnection {
             return Err(aborted());
         }
         let (send, recv) = self.block(bounded(
-            async {
-                self.inner
-                    .conn
-                    .open_bi()
-                    .await
-                    .map_err(|e| io::Error::new(connection_error_kind(&e), e))
-            },
+            async { self.inner.conn.open_bi().await.map_err(connection_io) },
             limit,
             cancel,
         ))?;
@@ -354,13 +368,7 @@ impl P2pConnection {
     pub fn accept_bi(&self, limit: Option<Duration>) -> io::Result<P2pStream> {
         let cancel = P2pCancel::new();
         let (send, recv) = self.block(bounded(
-            async {
-                self.inner
-                    .conn
-                    .accept_bi()
-                    .await
-                    .map_err(|e| io::Error::new(connection_error_kind(&e), e))
-            },
+            async { self.inner.conn.accept_bi().await.map_err(connection_io) },
             limit,
             &cancel,
         ))?;
@@ -578,5 +586,190 @@ impl io::Read for P2pRecvStream {
             &self.cancel,
         );
         self.life.core.block(fut).map_err(blocked)?
+    }
+}
+
+#[cfg(test)]
+mod logged_tests {
+    use super::*;
+
+    /// A close of the peer (by its application or its QUIC stack) is logged by its class and
+    /// code, without the peer's close words.
+    #[test]
+    fn a_close_is_logged_without_the_peers_words() {
+        let words = format!("revoked {}", "AB".repeat(32));
+        let application = ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+            error_code: VarInt::from_u32(7),
+            reason: words.clone().into_bytes().into(),
+        });
+        let aborted = ConnectionError::ConnectionClosed(quinn::ConnectionClose {
+            error_code: quinn::TransportErrorCode::PROTOCOL_VIOLATION,
+            frame_type: None,
+            reason: words.clone().into_bytes().into(),
+        });
+        assert!(application.to_string().contains(&words), "{application}");
+        assert!(aborted.to_string().contains(&words), "{aborted}");
+        assert_eq!(logged_connection(&application), "closed by peer (code 7)");
+        let logged = logged_connection(&aborted);
+        assert!(logged.starts_with("aborted by peer (code "), "{logged}");
+        assert!(!logged.contains("revoked"), "{logged}");
+        assert_eq!(
+            logged_connection(&ConnectionError::TimedOut),
+            ConnectionError::TimedOut.to_string()
+        );
+    }
+
+    /// Fails when `error`, its text, its `Debug` or any of its sources shows `words`.
+    fn assert_no_words(what: &str, error: &(dyn std::error::Error + 'static), words: &str) {
+        let mut current = Some(error);
+        while let Some(e) = current {
+            for text in [e.to_string(), format!("{e:?}")] {
+                assert!(!text.contains(words), "{what} shows the words: {text}");
+            }
+            current = e.source();
+        }
+    }
+
+    /// A read, a write or a stream opening on a connection the peer closed with its words
+    /// fails with the class of the close (`ConnectionReset`, which the transport reads as the
+    /// peer's end) and the fixed text of [`logged_connection`], with no inner quinn error: the
+    /// words, which can hold another link's secrets on the same connection, are nowhere in it.
+    #[test]
+    fn a_lost_connection_error_has_no_peer_words() {
+        let words = format!("revoked {}", "AB".repeat(32));
+        let application = || {
+            ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+                error_code: VarInt::from_u32(7),
+                reason: words.clone().into_bytes().into(),
+            })
+        };
+        let aborted = || {
+            ConnectionError::ConnectionClosed(quinn::ConnectionClose {
+                error_code: quinn::TransportErrorCode::PROTOCOL_VIOLATION,
+                frame_type: None,
+                reason: words.clone().into_bytes().into(),
+            })
+        };
+        let cases = [
+            (
+                "read",
+                read_error(ReadError::ConnectionLost(application())),
+                application(),
+            ),
+            (
+                "write",
+                write_error(WriteError::ConnectionLost(aborted())),
+                aborted(),
+            ),
+            (
+                "read aborted",
+                read_error(ReadError::ConnectionLost(aborted())),
+                aborted(),
+            ),
+            (
+                "write closed",
+                write_error(WriteError::ConnectionLost(application())),
+                application(),
+            ),
+            ("opening", connection_io(aborted()), aborted()),
+        ];
+        for (what, error, lost) in cases {
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionReset, "{what}");
+            assert_eq!(error.to_string(), logged_connection(&lost), "{what}");
+            assert!(
+                error
+                    .get_ref()
+                    .is_some_and(|inner| inner.source().is_none()),
+                "{what}"
+            );
+            assert_no_words(what, &error, &words);
+        }
+    }
+
+    /// Two links share one QUIC connection: the peer closes it with link A's bulk credential in
+    /// its words. Link B's stream read and write and its next stream opening (a bulk channel)
+    /// fail on the real quinn errors without the words, so no link's errors carry another
+    /// link's secret that its own masking cannot know.
+    #[test]
+    fn a_shared_connection_closed_with_one_links_secret_shows_it_on_no_link() {
+        use std::sync::Arc;
+        use tasty_net_identity::DeviceKey;
+        use tasty_net_rendezvous::quic;
+        use tasty_net_rendezvous::tls::{self, TlsOptions};
+        use tasty_net_rendezvous::wire::ALPN_P2P;
+
+        let words = format!("revoked {}", "AB".repeat(32));
+        let p = crate::settings::P2pSettings::new()
+            .resolve()
+            .expect("settings");
+        let options = TlsOptions {
+            max_fragment_size: None,
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let errors = rt.block_on(async {
+            let server_key = DeviceKey::from_seed([41; 32]);
+            let client_key = DeviceKey::from_seed([42; 32]);
+            let tls = tls::server_config(&server_key, ALPN_P2P, options).expect("server TLS");
+            let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).expect("crypto");
+            let server = quinn::Endpoint::server(
+                quic::server_config(&p.quic, crypto),
+                "127.0.0.1:0".parse().expect("addr"),
+            )
+            .expect("server");
+            let addr = server.local_addr().expect("server addr");
+            let close_words = words.clone();
+            let peer = tokio::spawn(async move {
+                let c = server
+                    .accept()
+                    .await
+                    .expect("incoming")
+                    .await
+                    .expect("conn");
+                // Both links' streams arrive, then the peer closes the whole connection.
+                for _ in 0..2 {
+                    let (_send, mut recv) = c.accept_bi().await.expect("stream");
+                    let mut byte = [0u8; 1];
+                    recv.read_exact(&mut byte).await.expect("first byte");
+                }
+                c.close(VarInt::from_u32(7), close_words.as_bytes());
+                server.wait_idle().await;
+            });
+            let client =
+                quinn::Endpoint::client("127.0.0.1:0".parse().expect("addr")).expect("client");
+            let tls = tls::client_config(&client_key, server_key.id(), ALPN_P2P, options)
+                .expect("client TLS");
+            let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).expect("crypto");
+            let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+            config.transport_config(Arc::new(quic::transport_config(&p.quic)));
+            let conn = client
+                .connect_with(config, addr, tls::SERVER_NAME)
+                .expect("connect")
+                .await
+                .expect("handshake");
+            let (mut send_a, _recv_a) = conn.open_bi().await.expect("link A");
+            send_a.write_all(b"a").await.expect("link A byte");
+            let (mut send_b, mut recv_b) = conn.open_bi().await.expect("link B");
+            send_b.write_all(b"b").await.expect("link B byte");
+            let lost = conn.closed().await;
+            assert!(lost.to_string().contains(&words), "{lost}");
+            let mut buf = [0u8; 8];
+            let read = recv_b.read(&mut buf).await.expect_err("link B read");
+            let write = send_b.write(b"more").await.expect_err("link B write");
+            let opening = conn.open_bi().await.expect_err("link B bulk");
+            peer.await.expect("peer");
+            [
+                ("read", read_error(read)),
+                ("write", write_error(write)),
+                ("bulk opening", connection_io(opening)),
+            ]
+        });
+        for (what, error) in errors {
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionReset, "{what}");
+            assert_eq!(error.to_string(), "closed by peer (code 7)", "{what}");
+            assert_no_words(what, &error, &words);
+        }
     }
 }

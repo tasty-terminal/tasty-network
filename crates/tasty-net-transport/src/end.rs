@@ -246,6 +246,7 @@ impl LinkCloser {
         if let Some(first) = self.inner.first.upgrade()
             && let Err(error) = first.shutdown_write()
         {
+            let error = crate::secrets::logged_io(&error);
             tracing::debug!(%error, "ending the sending direction of the first channel failed");
         }
         for child in self.children() {

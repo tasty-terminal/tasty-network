@@ -750,6 +750,7 @@ impl Outbox {
                 PingResult::Sent
             }
             Err(error) => {
+                let error = crate::secrets::logged_io(&error);
                 tracing::debug!(%error, "heartbeat write failed");
                 state.failed = true;
                 PingResult::Stopped
@@ -828,6 +829,7 @@ impl ChannelWriter {
     /// the link both ways, which also wakes the reader.
     pub fn finish(&mut self) -> Finish {
         if let Err(error) = self.half_close() {
+            let error = crate::secrets::logged_io(&error);
             tracing::debug!(%error, "half-closing the channel failed");
         }
         if self.shared.wait_reader_end(self.drain_cap) {

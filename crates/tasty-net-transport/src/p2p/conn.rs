@@ -492,6 +492,9 @@ fn serve(state: &Arc<ConnState>, queue: Option<&Weak<Queue>>, poll: Duration) {
             Ok(stream) => take(state, queue, stream),
             Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {}
             Err(error) => {
+                // A connection's watch does not know the secrets of the links on it, and a
+                // transport's error text can carry the peer's words: its kind only.
+                let error = crate::secrets::logged_io(&error);
                 tracing::debug!(%error, "a P2P connection stopped taking streams");
                 return;
             }

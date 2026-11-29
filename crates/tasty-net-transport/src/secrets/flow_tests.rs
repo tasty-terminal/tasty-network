@@ -2294,3 +2294,68 @@ fn the_close_words_of_a_peer_are_masked_in_the_errors_of_an_established_channel(
         assert_chain_clean(what, &write, &credential);
     }
 }
+
+/// A control whose ending of the sending direction fails with the peer's `words`, as a
+/// transport that puts the peer's words in its errors as text would.
+struct ShutsWithWords(String);
+
+impl crate::channel::ChannelControl for ShutsWithWords {
+    fn set_read_timeout(&self, _timeout: Option<Duration>) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn set_write_timeout(&self, _timeout: Option<Duration>) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn shutdown_write(&self) -> std::io::Result<()> {
+        Err(std::io::Error::other(format!("closed by peer: {}", self.0)))
+    }
+
+    fn shutdown_and_wake(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A framed channel whose sending direction ends with the peer's close words in its error
+/// gets the link's secrets masked in the half close's error, and the debug event of the
+/// writer's end shows the error's kind only, not the words.
+#[test]
+fn the_close_words_at_the_writers_end_are_not_logged() {
+    let words = format!("revoked {} {}", hex().to_uppercase(), token_bytes());
+    let framed = || {
+        RawChannel::new(
+            Box::new(std::io::empty()),
+            Box::new(std::io::sink()),
+            Arc::new(ShutsWithWords(words.clone())),
+            crate::transport::TransportKind::P2p,
+        )
+        .with_secrets(super::Secrets::of_token(Some(&token())))
+        .framed(&quiet_timeouts().channel(crate::heartbeat::HeartbeatPolicy::WhenIdle))
+        .expect("framed")
+    };
+    let mut half = framed();
+    let error = half.writer.half_close().expect_err("the half close fails");
+    assert_eq!(
+        error.to_string(),
+        format!("closed by peer: revoked {TOKEN_MASK} {TOKEN_MASK}")
+    );
+    let mut ended = framed();
+    drop(ended.reader);
+    let events = Events::default();
+    let finish = tracing::subscriber::with_default(events.clone(), || ended.writer.finish());
+    assert_eq!(finish, crate::channel::Finish::ReaderEnded);
+    let events = events.0.lock().expect("events").clone();
+    let marker = "half-closing the channel failed";
+    assert!(
+        events.iter().any(|e| e.contains(marker)),
+        "no event with {marker:?} in {events:?}"
+    );
+    for event in &events {
+        assert!(
+            !event.contains("revoked"),
+            "the event shows the words: {event}"
+        );
+        assert_clean("event", event, None);
+    }
+}
