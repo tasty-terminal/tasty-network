@@ -87,9 +87,9 @@ pub use domain::{
 };
 pub use end::{EndReason, LinkCloser};
 pub use handshake::{
-    AcceptConfig, Accepted, DEFAULT_MAX_HANDSHAKES, DialConfig, FirstLineError,
-    InvalidCapabilities, InvalidInstanceId, RoleProposal, accept_handshake, accept_p2p_handshake,
-    dial_handshake, dial_request, read_first_line,
+    AcceptConfig, Accepted, DialConfig, FirstLineError, InvalidCapabilities, InvalidInstanceId,
+    RoleProposal, accept_handshake, accept_p2p_handshake, dial_handshake, dial_request,
+    read_first_line,
 };
 pub use heartbeat::HeartbeatPolicy;
 pub use link::{BulkChannel, Link, LinkTimeouts, PeerInfo};
@@ -102,7 +102,7 @@ pub use request::{
     RESPONSE_TOO_LARGE, RequestClient, RequestError, RequestHandler, RequestServer, ServeError,
 };
 pub use role::{Holder, Roles, Side, roles};
-pub use settings::DEFAULT_DRAIN_CAP;
+pub use settings::{DEFAULT_DRAIN_CAP, DEFAULT_MAX_HANDSHAKES};
 #[cfg(feature = "ssh")]
 pub use ssh::{FORWARDED_SEPARATOR, LOCAL_CONNECT_TIMEOUT, SshTransport};
 pub use transport::{

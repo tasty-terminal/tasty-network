@@ -51,6 +51,16 @@ pub const LINK_DRAIN_CAP: &str = "link.drain_cap";
 /// setting of its own.
 pub const LINK_HEARTBEAT_EFFECTIVE_INTERVAL: &str = "link.heartbeat_effective_interval";
 
+/// `accept.max_handshakes`: the handshakes one accepting end runs at once.
+pub const ACCEPT_MAX_HANDSHAKES: &str = "accept.max_handshakes";
+/// `accept.proposal_poll`: how long one look at the channel waits while a role proposal waits
+/// for the consumer.
+pub const ACCEPT_PROPOSAL_POLL: &str = "accept.proposal_poll";
+
+/// The default of `accept.max_handshakes`
+/// ([`AcceptConfig::with_max_handshakes`](crate::AcceptConfig::with_max_handshakes)).
+pub const DEFAULT_MAX_HANDSHAKES: usize = 64;
+
 /// The default of `link.drain_cap` ([`ChannelConfig::drain_cap`](crate::ChannelConfig::drain_cap),
 /// [`LinkTimeouts::drain_cap`](crate::LinkTimeouts::drain_cap)).
 pub const DEFAULT_DRAIN_CAP: Duration = Duration::from_secs(2);
@@ -162,6 +172,14 @@ pub const DEFAULTS: &[DefaultSetting] = &[
         SettingValue::Duration(Duration::from_secs(60)),
     ),
     entry("link.drain_cap", SettingValue::Duration(DEFAULT_DRAIN_CAP)),
+    entry(
+        "accept.max_handshakes",
+        SettingValue::Count(DEFAULT_MAX_HANDSHAKES as u64),
+    ),
+    entry(
+        "accept.proposal_poll",
+        SettingValue::Duration(Duration::from_millis(50)),
+    ),
     entry("connections.history_limit", SettingValue::Count(32)),
     entry("connections.keep_closed", SettingValue::Count(16)),
     entry("connections.event_queue_limit", SettingValue::Count(256)),
@@ -288,6 +306,11 @@ pub(crate) fn link_timeouts(timeouts: &crate::LinkTimeouts) -> Vec<Setting> {
         source,
     });
     shown
+}
+
+/// A `usize` bound as a count; one past `u64` is the largest count.
+pub(crate) fn count_of(n: usize) -> SettingValue {
+    SettingValue::Count(u64::try_from(n).unwrap_or(u64::MAX))
 }
 
 /// A count as a `usize` bound; a count past `usize` is the largest bound.

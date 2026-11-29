@@ -1663,3 +1663,26 @@ fn an_approval_after_the_approval_deadline_registers_nothing() {
     ));
     assert_eq!(s.policy.attach_calls.load(Ordering::SeqCst), 0);
 }
+
+/// A zero `accept.proposal_poll` runs as 1 ms, and the getter and `settings()` show that
+/// value, still `configured`.
+#[test]
+fn a_zero_proposal_poll_shows_as_it_runs() {
+    let config = AcceptConfig::new(key(2), "acceptor-1", None, Arc::new(TestPolicy::default()))
+        .expect("valid")
+        .with_proposal_poll(Duration::ZERO);
+    let ms = Duration::from_millis(1);
+    assert_eq!(config.proposal_poll(), ms);
+    let row = config
+        .settings()
+        .into_iter()
+        .find(|s| s.key == "accept.proposal_poll")
+        .expect("listed");
+    assert_eq!(
+        (row.value, row.source.as_str()),
+        (
+            tasty_net_transport::settings::SettingValue::Duration(ms),
+            "configured"
+        )
+    );
+}

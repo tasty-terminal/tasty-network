@@ -15,12 +15,14 @@ use tasty_net_transport::{
 /// Every setting the link timeouts, the connection table, a redialer and a P2P listener show.
 fn shown(
     link: &LinkTimeouts,
+    accept: &AcceptConfig,
     table: &ConnectionTable,
     redialer: &Redialer,
     listener: &P2pListener,
 ) -> Vec<Setting> {
     link.settings()
         .into_iter()
+        .chain(accept.settings())
         .chain(table.settings())
         .chain(redialer.settings())
         .chain(listener.settings())
@@ -46,16 +48,21 @@ impl DomainPolicy for NoPolicy {
     }
 }
 
+/// An accepting end that takes nothing.
+fn accept(seed: u8) -> AcceptConfig {
+    let key = tasty_net_identity::DeviceKey::from_seed([seed; 32]);
+    AcceptConfig::new(key, "settings", None, Arc::new(NoPolicy)).expect("instance ID")
+}
+
 /// A P2P listener on an endpoint that is off (it takes nothing), with `settings`.
 fn listener(seed: u8, settings: P2pListenerConfig) -> std::io::Result<P2pListener> {
     let key = tasty_net_identity::DeviceKey::from_seed([seed; 32]);
     let off = tasty_net_p2p::P2pEndpoint::bind(tasty_net_p2p::P2pConfig::new(
-        key.clone(),
+        key,
         Arc::new(tasty_net_p2p::PairingList::new()),
     ))
     .expect("an endpoint that is off");
-    let accept = AcceptConfig::new(key, "settings", None, Arc::new(NoPolicy)).expect("instance ID");
-    P2pListener::with_config(off, accept, settings)
+    P2pListener::with_config(off, accept(seed), settings)
 }
 
 #[test]
@@ -65,14 +72,15 @@ fn settings_list_matches_query() {
     let redialer = Redialer::new(&table, RedialerConfig::new()).expect("defaults");
     let untouched = listener(1, P2pListenerConfig::new()).expect("defaults");
     let link = LinkTimeouts::new();
+    let acceptor = accept(4);
     let listed: Vec<_> = DEFAULTS.iter().map(|d| (d.key, d.value)).collect();
-    let queried: Vec<_> = shown(&link, &table, &redialer, &untouched)
+    let queried: Vec<_> = shown(&link, &acceptor, &table, &redialer, &untouched)
         .iter()
         .map(|s| (s.key, s.value))
         .collect();
     assert_eq!(queried, listed);
     assert!(
-        shown(&link, &table, &redialer, &untouched)
+        shown(&link, &acceptor, &table, &redialer, &untouched)
             .iter()
             .all(|s| s.source == SettingSource::Default)
     );
@@ -80,7 +88,12 @@ fn settings_list_matches_query() {
 
     // Each value given: that key is configured with the value, the others stay default. A
     // value equal to its default is configured too (link.handshake_timeout).
-    let given: [(&str, SettingValue); 8] = [
+    let given: [(&str, SettingValue); 10] = [
+        ("accept.max_handshakes", SettingValue::Count(64)),
+        (
+            "accept.proposal_poll",
+            SettingValue::Duration(Duration::from_millis(5)),
+        ),
         (
             "link.read_timeout",
             SettingValue::Duration(Duration::from_millis(600)),
@@ -137,7 +150,17 @@ fn settings_list_matches_query() {
         link.effective_heartbeat_interval(),
         Duration::from_millis(100)
     );
-    let queried = shown(&link, &table, &redialer, &given_listener);
+    let acceptor = accept(5)
+        .with_max_handshakes(64)
+        .with_proposal_poll(Duration::from_millis(5));
+    assert_eq!(
+        acceptor.max_handshakes(),
+        64,
+        "the same value as the default"
+    );
+    assert_eq!(acceptor.proposal_poll(), Duration::from_millis(5));
+    assert_eq!(accept(6).proposal_poll(), Duration::from_millis(50));
+    let queried = shown(&link, &acceptor, &table, &redialer, &given_listener);
     assert_eq!(
         queried.iter().map(|s| s.key).collect::<Vec<_>>(),
         DEFAULTS.iter().map(|d| d.key).collect::<Vec<_>>()

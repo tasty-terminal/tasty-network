@@ -34,6 +34,10 @@ use crate::reject::{HandshakeError, RejectReason, TooOldEvidence};
 use crate::request::{RequestClient, RequestServer};
 use crate::role::{Holder, Side};
 use crate::secrets::{Secrets, logged_io};
+use crate::settings::{
+    ACCEPT_MAX_HANDSHAKES, ACCEPT_PROPOSAL_POLL, DEFAULT_MAX_HANDSHAKES, SMALLEST_TIMEOUT, Setting,
+    count_of, default_duration, shown, shown_duration, socket_timeout,
+};
 use crate::transport::{Connection, DialAuth, TransportKind};
 use crate::wire::{
     Ack, Greeting, MAX_HANDSHAKE_LINE, OpenIn, OpenOut, PROTO, Path, Purpose, Reply, Signer,
@@ -218,9 +222,6 @@ impl Limit {
     }
 }
 
-/// Default bound on handshakes running at once on one accepting end.
-pub const DEFAULT_MAX_HANDSHAKES: usize = 64;
-
 /// The accepting end's identity, token and checks. One value serves every channel of the
 /// end: it holds the bulk credentials the end issued.
 #[derive(Clone)]
@@ -237,6 +238,10 @@ pub struct AcceptConfig {
     tofu: Option<Tofu>,
     bulk: BulkRegistry,
     limit: Limit,
+    /// `accept.max_handshakes` when given ([`AcceptConfig::with_max_handshakes`]).
+    max_handshakes: Option<usize>,
+    /// `accept.proposal_poll` when given ([`AcceptConfig::with_proposal_poll`]).
+    proposal_poll: Option<Duration>,
     connections: Option<ConnectionTable>,
 }
 
@@ -288,6 +293,8 @@ impl AcceptConfig {
                 active: Arc::new(AtomicUsize::new(0)),
                 max: DEFAULT_MAX_HANDSHAKES,
             },
+            max_handshakes: None,
+            proposal_poll: None,
             connections: None,
         })
     }
@@ -332,13 +339,45 @@ impl AcceptConfig {
         self
     }
 
-    /// The bound on handshakes running at once; above it a channel is refused with `busy`.
+    /// `accept.max_handshakes`: the bound on handshakes running at once; above it a channel is
+    /// refused with `busy`.
     pub fn with_max_handshakes(mut self, max: usize) -> Self {
         self.limit = Limit {
             active: Arc::new(AtomicUsize::new(0)),
             max,
         };
+        self.max_handshakes = Some(max);
         self
+    }
+
+    /// `accept.proposal_poll`: while a role proposal waits for the consumer, how long one look
+    /// at the channel (did the dialer close it?) waits before the answer and a cancel are
+    /// looked at again. A zero poll is the smallest socket timeout, 1 ms.
+    pub fn with_proposal_poll(mut self, poll: Duration) -> Self {
+        self.proposal_poll = Some(poll);
+        self
+    }
+
+    /// The `accept.max_handshakes` in use.
+    pub fn max_handshakes(&self) -> usize {
+        self.limit.max
+    }
+
+    /// The `accept.proposal_poll` in use (a zero one is 1 ms, as the socket takes it).
+    pub fn proposal_poll(&self) -> Duration {
+        socket_timeout(
+            self.proposal_poll
+                .unwrap_or_else(|| default_duration(ACCEPT_PROPOSAL_POLL)),
+        )
+    }
+
+    /// This end's own values with their sources, in the order of the design table. The link
+    /// timeouts it gives its links are [`LinkTimeouts::settings`].
+    pub fn settings(&self) -> Vec<Setting> {
+        vec![
+            shown(ACCEPT_MAX_HANDSHAKES, self.max_handshakes.map(count_of)),
+            shown_duration(ACCEPT_PROPOSAL_POLL, self.proposal_poll.map(socket_timeout)),
+        ]
     }
 
     /// Reports every loopback TCP channel this end accepts on the SSH path in `table`: one
@@ -1156,6 +1195,10 @@ fn inbound_entry(config: &AcceptConfig, ch: &RawChannel) -> Option<EntryRef> {
         held: false,
         path_fixed: true,
     }))
+    .inspect(|entry| {
+        let applied = config.settings();
+        entry.update(|info| info.applied.extend(applied));
+    })
 }
 
 /// The address pair of a channel that is an `ssh_inbound` connection: TCP accepted on a
@@ -1517,6 +1560,7 @@ fn accept_checked(
                     handler,
                     &peer,
                     config.timeouts.role_proposal_timeout(),
+                    config.proposal_poll(),
                 )?;
                 // The wait is not part of the handshake timeout.
                 io.deadline = io
@@ -1709,9 +1753,6 @@ fn challenge(
     Ok(verified.then_some(dialer_id))
 }
 
-/// How long one look at the channel waits while a role proposal is pending.
-const PROPOSAL_POLL: Duration = Duration::from_millis(50);
-
 /// Hands the proposal to the consumer and waits for its answer or the proposal timeout,
 /// measured from the call of the consumer's handler (docs/design/handshake.md "역할 반전 승인의
 /// 기한"). While it waits it watches the channel: the dialer sends nothing until the ACK, so
@@ -1723,6 +1764,7 @@ fn await_proposal(
     handler: &ProposalHandler,
     peer: &PeerInfo,
     limit: Duration,
+    poll: Duration,
 ) -> Result<RoleDecision, HandshakeError> {
     let deadline = deadline_after(limit)?;
     let (tx, rx) = mpsc::channel();
@@ -1746,7 +1788,7 @@ fn await_proposal(
                 if given >= deadline {
                     return Ok(RoleDecision::Refused);
                 }
-                peer_still_there(io, Duration::from_millis(1))?;
+                peer_still_there(io, SMALLEST_TIMEOUT)?;
                 if io.cancel.is_cancelled() {
                     return Err(HandshakeError::Cancelled);
                 }
@@ -1766,10 +1808,10 @@ fn await_proposal(
             continue;
         }
         #[cfg(test)]
-        if deadline - now <= PROPOSAL_POLL {
+        if deadline - now <= poll {
             before_last_watch(deadline);
         }
-        peer_still_there(io, (deadline - now).min(PROPOSAL_POLL))?;
+        peer_still_there(io, (deadline - now).min(poll))?;
     }
 }
 
@@ -1799,7 +1841,7 @@ fn before_last_watch(deadline: Instant) {
 fn peer_still_there(io: &mut Io<'_>, wait: Duration) -> Result<(), HandshakeError> {
     io.ch
         .control()
-        .set_read_timeout(Some(wait.max(Duration::from_millis(1))))
+        .set_read_timeout(Some(wait.max(SMALLEST_TIMEOUT)))
         .map_err(|e| io.option_failed(e))?;
     let mut byte = [0u8; 1];
     match io.ch.read(&mut byte) {
@@ -1923,7 +1965,13 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(5),
             cancel: &cancel,
         };
-        let decision = await_proposal(&mut io, &handler, &peer, Duration::from_millis(40));
+        let decision = await_proposal(
+            &mut io,
+            &handler,
+            &peer,
+            Duration::from_millis(40),
+            Duration::from_millis(50),
+        );
         let deadline = approval_deadline
             .get()
             .expect("the wait entered its last watch");
@@ -1997,7 +2045,14 @@ mod tests {
                 let keep = Arc::clone(&kept);
                 let open: ProposalHandler =
                     Arc::new(move |proposal| keep.lock().expect("lock").push(proposal));
-                await_proposal(io, &open, peer, Duration::from_secs(5)).map(drop)
+                await_proposal(
+                    io,
+                    &open,
+                    peer,
+                    Duration::from_secs(5),
+                    Duration::from_millis(50),
+                )
+                .map(drop)
             }),
             ("control read", |io, _| io.read_control().map(drop)),
             ("control write", |io, _| io.write_control(b"{}")),
@@ -2075,7 +2130,14 @@ mod tests {
                 let keep = Arc::clone(&kept);
                 let open: ProposalHandler =
                     Arc::new(move |proposal| keep.lock().expect("lock").push(proposal));
-                await_proposal(io, &open, peer, Duration::from_secs(5)).map(drop)
+                await_proposal(
+                    io,
+                    &open,
+                    peer,
+                    Duration::from_secs(5),
+                    Duration::from_millis(50),
+                )
+                .map(drop)
             }),
             ("control read", |io, _| io.read_control().map(drop)),
             ("control write", |io, _| io.write_control(b"{}")),
@@ -2186,7 +2248,14 @@ mod tests {
                 let keep = Arc::clone(&kept);
                 let open: ProposalHandler =
                     Arc::new(move |proposal| keep.lock().expect("lock").push(proposal));
-                await_proposal(io, &open, peer, Duration::from_secs(5)).map(drop)
+                await_proposal(
+                    io,
+                    &open,
+                    peer,
+                    Duration::from_secs(5),
+                    Duration::from_millis(50),
+                )
+                .map(drop)
             }),
             ("control read", |io, _| io.read_control().map(drop)),
             ("control write", |io, _| io.write_control(b"{}")),
