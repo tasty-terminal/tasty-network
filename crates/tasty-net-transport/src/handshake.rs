@@ -1043,7 +1043,7 @@ fn dial_request_on(
 pub(crate) fn dial_bulk(link: &Link, ext: Option<&str>) -> Result<BulkChannel, HandshakeError> {
     let bulk = link.bulk.as_ref().ok_or(HandshakeError::NotBulkCapable)?;
     // The link's token and bulk credential, masked in every text of the peer this returns,
-    // the opening's error included (a QUIC close carries the peer's words).
+    // the opening's error included (a transport can put the peer's words in its error text).
     let secrets = Secrets::of_auth(&bulk.auth).with_credential(&bulk.credential);
     let cancel = AttemptCancel::new();
     let mut ch = bulk

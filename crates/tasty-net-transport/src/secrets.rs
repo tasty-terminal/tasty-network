@@ -196,8 +196,8 @@ impl Secrets {
     }
 
     /// The peer's error with the texts it filled masked: a refusal's reason, sentence and
-    /// `ext`, and the text of an I/O error (a QUIC close carries the peer's words); every other
-    /// error carries no peer text.
+    /// `ext`, and the text of an I/O error (a transport can put the peer's words in it); every
+    /// other error carries no peer text.
     pub(crate) fn error(&self, error: HandshakeError) -> HandshakeError {
         match error {
             HandshakeError::Rejected { reason, error, ext } => HandshakeError::Rejected {
@@ -212,8 +212,8 @@ impl Secrets {
     }
 
     /// An opening error with the text of its I/O error masked, also inside a P2P error (a
-    /// stream that a closed QUIC connection could not open carries the peer's close words);
-    /// the other kinds carry no peer text.
+    /// transport can put the peer's words in the text of a failed opening); the other kinds
+    /// carry no peer text.
     pub(crate) fn connect(&self, error: ConnectError) -> ConnectError {
         match error {
             ConnectError::Io(e) => ConnectError::Io(self.io(e)),
