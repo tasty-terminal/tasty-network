@@ -178,7 +178,7 @@ struct ConfigNote { keyword, file, line, action: Shown | Refused | Ignored, clas
 | 1 | 런처 고정 | `BatchMode=no` | `forced` |
 | 2 | 설정값 | `ServerAliveInterval`·`ServerAliveCountMax`(`ssh.server_alive_*`) | `setting:<키>` |
 | 3 | 확인 모드 | `with_verify`면 `StrictHostKeyChecking=accept-new` | `forced` |
-| 4 | 용도 고정 | 세션 종류: 터널 `-N`, SFTP `-s`, 포트 발견·exec `-o SessionType=default`(그 `ssh`가 아는 경우만, 아래 8.7 미만 처리). 세션 공유 끄기 `ControlMaster=no`·`ControlPath=none`(모든 용도). 터널만: `ExitOnForwardFailure=yes`, `ClearAllForwardings=no`와 fork 금지 옵션(`tunnel.rs:95`) | `forced` |
+| 4 | 용도 고정 | 세션 종류: 터널 `-N`, SFTP `-s`, 포트 발견·exec `-o SessionType=default`(그 `ssh`가 아는 경우만, 아래 8.7 미만 처리). 세션 공유 끄기 `ControlMaster=no`·`ControlPath=none`(모든 용도). 터널만: `ExitOnForwardFailure=yes`, `ClearAllForwardings=no`와 fork 금지 옵션(`tunnel.rs:95`), 플래그 `-v`([터널 준비](#터널-준비)) | `forced` |
 | 5 | 대상 | `SshTarget`의 포트(`-p`), 키 파일(`-i`) | `target` |
 | 6 | 대상 | `SshTarget.extra_options` | `target` |
 | 7 | 설정값 | `ssh.overrides`(`지시어=값` 목록) | `override` |
@@ -262,7 +262,7 @@ russh 0.65.4는 받은 데이터만큼 수신 창을 먼저 늘리고(`client/en
 
 | 용도 | 자식 명령 | 결과 |
 |---|---|---|
-| 터널 | `ssh <1~3> -N <4의 -o> <5~8> -L … <대상>`. 지금 명령에서 `-N`의 자리만 대상 옵션 앞으로 옮긴다 | 지금과 같다(대상 옵션에 `SessionType`이 있던 경우만 실패하지 않게 된다) |
+| 터널 | `ssh <1~3> <4의 -o> -N -v -L … <5~8> <대상>`. 런처(`lib.rs`의 `push_opts`)가 강제 `-o` 다음에 용도 플래그(`system/tunnel.rs`의 `tunnel_command`: `-N -v -L …`)를 넣고, 그 뒤에 대상 옵션을 붙인다. `-v`는 [터널 준비](#터널-준비) | 지금과 같다(대상 옵션에 `SessionType`이 있던 경우만 실패하지 않게 된다) |
 | 포트 발견 | `ssh <1~3> -o SessionType=default <4의 나머지> <5~8> <대상> <명령>`. 지금 명령에 세션 공유 끄기 두 옵션과 세션 종류 고정이 더해진다. 8.7 미만으로 판정된 실행 파일이면 `SessionType` 없이 실행 | 지금과 같다 |
 | exec | `ssh <1~3> -o SessionType=default <4의 나머지> <5~8> <대상> -- <명령>`. 표준 입출력은 자식의 파이프. 8.7 미만 판정은 포트 발견과 같다(다시 실행하지 않는다) | 자식의 종료 코드가 0~254면 `ExitStatus::Code(n)`. 255는 원격 명령의 255와 ssh 자체 오류를 가를 수 없어 `ExitStatus::Ambiguous255`(stderr를 함께 준다). OpenSSH 클라이언트는 `exit-signal`을 처리하지 않아 신호 종료도 255로 끝나므로 신호 이름을 주지 못한다 |
 | SFTP | `ssh <1~3> -s <4의 나머지> <5~8> -E <임시 파일> <대상> sftp`(`-E`는 아래 오류 분류). 자식의 stdin·stdout을 tokio 쪽 스트림으로 잇고(파이프를 읽고 쓰는 스레드 둘, tokio `process` feature는 쓰지 않는다) 그 위에 russh-sftp `SftpSession::new_with_config(stream, config)` | 내장과 같은 `SftpClient` |
@@ -271,6 +271,18 @@ russh 0.65.4는 받은 데이터만큼 수신 창을 먼저 늘리고(`client/en
 - 그래서 기능마다 SSH 세션과 인증이 따로다. 키에 passphrase가 있으면 기능마다 묻는다(agent가 있으면 묻지 않는다). 자식이 끝나면 세션도 끝난다. 내장 백엔드와 다른 점으로 둔다.
 - 4의 나머지 터널 고정 옵션(`ExitOnForwardFailure`·`ClearAllForwardings`·fork 금지)은 터널 자식에만 붙인다.
 - russh-sftp는 russh에 의존하지 않고 아무 `AsyncRead + AsyncWrite` 스트림을 받는다(아래 [의존 사실](#의존-사실)). 그래서 두 백엔드가 같은 SFTP 구현과 같은 설정값을 쓴다: 두 백엔드 모두 `SftpSession::new`(기본 `Config`를 쓴다, `client/session.rs:39`–`:44`)가 아니라 `new_with_config`에 `sftp.*`로 만든 `Config`를 준다. 시스템 백엔드의 SFTP는 `system-ssh`와 `embedded-ssh`가 함께 켜진 빌드에서만 russh-sftp가 들어온다. `system-ssh`만 켠 1단계 빌드에는 SFTP가 없다. 두 백엔드를 함께 켠 빌드(기본 빌드로는 [내장 폴백 활성 기준](done-criteria.md#내장-폴백-활성-기준) 뒤)의 데스크톱 소비자는 두 백엔드에서 SFTP를 쓴다. 그 전의 기본 빌드(`system-ssh`만)에는 SFTP가 없다. 그래서 `SftpClient`는 `embedded-ssh`가 켜진 빌드에만 있다([공통 항목과 백엔드 전용 항목](#공통-항목과-백엔드-전용-항목)).
+
+#### 터널 준비
+
+시스템 백엔드는 로컬 포트를 `127.0.0.1:0`으로 예약했다가 ssh를 띄우기 전에 놓고(`system/tunnel.rs`의 `reserve_local_port`), ssh는 인증을 마친 뒤에 그 포트를 bind한다. 그 사이 다른 프로세스가 포트를 잡으면 그 프로세스가 준비 확인 연결을 받고, 첫 채널의 토큰도 받는다([위협 모델](threat-model.md) T2). 결정(2026-11-29):
+
+- 터널 자식을 `-v`로 띄운다. 이 터널의 로컬 포트 P에 대한 `debug1: Local forwarding listening on 127.0.0.1 port P.` 줄을 먼저 읽고, 그 **뒤에** 온 `debug1: Entering interactive session.` 줄을 읽은 뒤의 연결만 준비로 본다. ssh는 앞 줄을 그 포트를 bind하기 직전에 쓰고, 뒷 줄을 포워드를 다 연 뒤 세션 루프에서 쓴다. `ExitOnForwardFailure=yes`라 bind에 실패한 ssh는 뒷 줄을 쓰지 않고 끝난다. 두 줄은 글자까지 같을 때만 맞는다(줄 끝 CRLF의 CR 하나는 줄 나누기에서 빠진다). 다른 포트의 listening 줄, listening 줄보다 앞선 준비 줄은 세지 않는다. 줄의 정본은 `listener.rs`의 `forwarding_listening_line`·`FORWARDING_READY_LINE`이고, OpenSSH 7.6p1·8.2p1·9.6p1·10.5p1과 OpenSSH for Windows 9.5p2에서 같은 문자열이다. 줄이 바뀐 판에서는 준비가 오지 않아 `ReadyTimeout`으로 끝난다.
+- 순서를 보는 까닭은 `ProxyJump`다. 홉의 ssh는 터널 ssh의 `-v`를 물려받고 stderr도 같이 쓴다. 홉 ssh도 자기 세션 루프에서 준비 줄을 쓰는데, 그때는 터널 ssh가 아직 대상에 인증하지 않았고 포트도 bind하지 않았다. 홉 ssh는 `-L`이 없어서 listening 줄은 쓰지 않는다(시험 `system/tunnel.rs`의 `a_hop_ready_line_before_the_listening_line_is_not_ready`, demo `tests/ssh_attach.rs`의 `a_taken_local_port_behind_a_proxy_jump_is_not_a_ready_tunnel`).
+- 위협 범위: 사용자가 정한 `ProxyCommand`가 stderr에 아무 줄이나 쓰는 경우는 사용자 자신의 설정이라 위협 밖이다. 서버의 인증 배너와 키보드 대화형 안내는 인증 중에, 그러니까 터널 ssh의 listening 줄보다 앞에 나온다. 그래서 그 안의 준비 줄 하나로는 준비가 되지 않는다. 배너가 두 줄을 차례로 흉내 내려면 세 조건이 함께 있어야 한다. 서버가 악의적이어야 하고, 서버에 보내지 않는 로컬 포트 번호를 맞혀야 하고, 같은 머신의 다른 프로세스가 그 포트를 먼저 잡고 있어야 한다. 대상 서버가 그렇게 하면 새는 토큰은 그 서버에서 읽은 연결 레코드의 토큰이라 서버가 이미 가진 것이다. 점프 서버의 배너도 같은 흉내를 낼 수 있는데, 그때 새는 토큰은 점프 서버의 것이 아니라 대상의 것이다. 이 경우는 남는 위험으로 둔다([위협 모델](threat-model.md) T2).
+- 쓰지 않은 방법: ssh가 포트를 고르는 `-L 0`은 위 다섯 판이 모두 거절했다. ControlMaster `-O forward -L 0`은 Linux·macOS의 네 판(7.6p1·8.2p1·9.6p1·10.5p1)이 거절했고, OpenSSH for Windows 9.5p2에서는 돌리지 않았다. 유닉스 소켓 포워드(`-L <경로>:…`)는 OpenSSH for Windows 9.5p2가 거절했다. 그 실험은 드라이브 문자가 든 절대 경로 한 종류였다.
+- `-v`는 명령행 값이라 대상 옵션·`ssh.overrides`·설정 파일의 `LogLevel`보다 앞선다. 그래서 사용자가 정한 `LogLevel`은 터널 자식에서 쓰이지 않는다. ssh의 `debug1:` 줄은 준비 판정(listening 줄·준비 줄)에만 읽고, 앱 stderr로도 tracing으로도 내지 않고 버린다. 많은 `debug1:` 줄에 서버가 고른 글이 실린다(`kex_exchange_identification: banner line N: …`, `Remote protocol version …, remote software version …`, `compat_banner: no match: …`, `Remote: …`, `client_input_global_request: rtype …`). 문구가 OpenSSH 판마다 달라 거부 목록으로는 연결 토큰을 막을 수 없기 때문이다([위협 모델](threat-model.md) T1). 이 결정 전에는 터널이 `LogLevel`을 강제하지 않았고 stderr 중계도 줄을 거르지 않았다. 기본 `LogLevel`(INFO)에서는 이 줄들이 없었으므로 잃는 진단이 없다. 다만 설정 파일이나 `ssh.overrides`로 `LogLevel`을 DEBUG 이상으로 정한 사용자는 전에는 터널 ssh의 debug 줄을 앱 stderr에서 봤고, 이제는 보지 못한다(`-v`가 그 값을 이기고 `debug1:` 줄은 모두 버려진다). 나머지 줄은 그대로 내므로 기본 `LogLevel`에서 보이지 않던 VERBOSE 줄(`Authenticated to …`)이 나온다. 그래서 대상 서버가 고른 글 중 `debug1:`로 시작하지 않는 줄은 앱 stderr로 간다. 예: 사용자 인증 배너, 채널 거절 문구(`channel N: open failed: connect failed: <서버 문구>`), 연결 종료 사유(클라이언트는 받은 `SSH_MSG_DISCONNECT`의 사유 문자열을 ERROR 수준의 `Received disconnect from …` 줄에 넣는다. 기본 INFO에서도 나온다), 여러 줄 SSH debug 메시지의 둘째 줄 이후(`Remote:` 접두는 첫 줄에만 붙어 `debug1:` 거르기를 지나간다). 앞의 셋은 이 결정 전에도 기본 `LogLevel`에서 앱 stderr로 가던 경로다. 넷째는 기본 `LogLevel`에서는 `-v`로 새로 생겼고, DEBUG 이상으로 정한 사용자에게는 전에도 있었다. 조건과 남는 위험은 [위협 모델](threat-model.md) T1에 적었다. 내보내기는 따로 도는 쓰기 스레드가 하므로, 읽기와 줄 판정은 앱 stderr 쓰기를 기다리지 않는다(앱 stderr가 아무도 읽지 않는 가득 찬 파이프여도 준비가 온다). 쓰기를 기다리는 바이트는 `tunnel.stderr_relay_buffer`까지 쌓고, 넘는 바이트는 버린다([전송 추상화](transport.md)의 SSH 크레이트 설정값). 터널의 `ssh -G`에는 `-v`를 넣지 않는다(기록만 바뀐다).
+- 터널이 끝나면 포트가 다시 빈다. transport의 채널 열기는 접속한 뒤에도 터널이 살아 있는지 보고, 끝났으면 아무것도 보내지 않고 닫는다(`tasty-net-transport/src/ssh.rs`의 `open_through`). 두 백엔드에 같다. 이 확인은 터널이 끝난 뒤의 연결을 대부분 막지만 모두 막지는 못한다. ssh는 리스너를 닫은 뒤 전송 통계를 쓰고 끝나고, 내장 백엔드는 리스너를 쥔 accept 작업이 리스너를 놓은 뒤에 끝난 것으로 보인다. 그래서 포트가 풀린 뒤 프로세스 종료가 보이기 전의 짧은 창은 남는다. 같은 OS의 다른 사용자가 그 순간 bind해야 한다.
+- 내장 백엔드는 리스너를 직접 잡고 놓지 않으므로 처음 준비에는 이 경쟁이 없다.
 
 ### 공개 API (`tasty-net-ssh`)
 

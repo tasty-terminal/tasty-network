@@ -123,6 +123,8 @@ quit
 | `wrong_token_is_rejected_without_retry` | 틀린 토큰은 `token_invalid`로 거절되고 dialer는 시도 한 번으로 끝난다 |
 | `connection_table_reports_ssh_forward` | attach·bulk·요청 채널을 나르는 터널 하나가 dialer에서는 항목 하나(구간 셋, `ssh` 경유, rendezvous 없음), 서버에서는 채널마다 `ssh_inbound` 항목(bulk는 `parent`)이다. 터널을 끊으면 옛 항목은 원인과 함께 `disconnected`, 새 항목은 새 ID로 옛 ID를 가리키고 `reconnecting`에서 `connected`가 된다 |
 | `channel_lines_encode_their_values` | 공백·`=`·`%`·`"`가 든 서버 인스턴스 ID(`--instance-id`)와 요청 메서드(`--also-call`)가 `server ready`·`dialer connected`·`dialer channels-open`의 `instance=`와 `dialer call`·`server request`의 `method=`에서 인코딩되어 그대로 되읽힌다. 두 요청 줄은 서버 stdout에서 부른 순서대로 나온다 |
+| `a_taken_local_port_is_not_a_ready_tunnel` | 터널 ssh가 bind하기 전에 다른 프로세스가 로컬 포트를 잡으면 ssh가 bind에 실패해 끝나고 터널은 준비되지 않는다. 그 프로세스는 연결을 받지 않는다([SSH 백엔드](design/ssh-backends.md#터널-준비)) |
+| `a_taken_local_port_behind_a_proxy_jump_is_not_a_ready_tunnel` | 같은 시험 서버를 점프 호스트로 쓰는 `ProxyJump` 대상에서 로컬 포트를 먼저 잡으면, 홉 ssh가 먼저 쓰는 준비 줄로 준비되지 않고 ssh가 bind에 실패해 끝난다. 그 프로세스는 연결을 받지 않는다. 포트를 잡지 않은 같은 대상은 준비된다([SSH 백엔드](design/ssh-backends.md#터널-준비)) |
 
 `crates/tasty-net-demo/tests/ssh_reverse_attach.rs`는 역할 반전을 같은 방식으로 확인한다(D3). 세 시험 파일은 같은 시험 도우미(`tests/support/`)를 쓴다.
 
