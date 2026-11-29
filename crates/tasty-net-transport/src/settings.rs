@@ -379,4 +379,19 @@ mod tests {
         assert_eq!(SettingValue::Ratio(0.2).to_string(), "0.2");
         assert_eq!(SettingValue::Ratio(2.0).to_string(), "2");
     }
+
+    /// The default read timeout leaves a margin over the default Ping interval: a peer is gone
+    /// only after it missed six Pings in a row, so a brief stall or jitter does not end a link.
+    #[test]
+    fn the_default_read_timeout_is_six_heartbeats() {
+        let interval = default_duration(LINK_HEARTBEAT_INTERVAL);
+        let read_timeout = default_duration(LINK_READ_TIMEOUT);
+        assert!(read_timeout >= interval * 2);
+        assert_eq!(read_timeout, interval * PINGS_PER_READ_TIMEOUT);
+        assert_eq!(
+            effective_heartbeat(interval, read_timeout),
+            (interval, false),
+            "the defaults run at the interval asked for"
+        );
+    }
 }

@@ -174,7 +174,7 @@ A                         서버                          B
 - idle timeout 45 s는 keepalive의 세 배다. keepalive PING은 확인 응답을 요구하는 패킷이라 잃으면 손실 복구(PTO)로 다시 보낸다. 그래서 보통은 PING 두 번을 잃어도 연결이 남지만, 실제 여유는 손실 양상과 PTO에 달렸고 보장은 아니다.
 - `quic.idle_timeout`은 설정값이고, 연결이 실제로 끝나는 시각은 [RFC 9000](https://www.rfc-editor.org/rfc/rfc9000) §10.1의 규칙으로 정해진다. 협상값은 양쪽 값 중 작은 쪽이고, 한쪽이 0(끔)이면 다른 쪽 값이다. 타이머 길이는 협상값과 현재 PTO의 세 배 중 큰 쪽이다. 타이머는 상대 패킷을 받을 때와, 마지막 수신 뒤 처음 보내는 ack-eliciting 패킷 때 다시 시작한다(quinn-proto `reset_idle_timeout`). 그래서 두 끝의 종료 시각은 서로 다를 수 있고, 설정값 45 s가 양쪽의 종료 시각인 것은 아니다. 시험은 종료 원인이 `idle_timeout`인지와 상한 시간 안에 끝나는지만 본다. 상한은 마지막 타이머 재시작 시각(마지막 유효 수신, 또는 그 뒤 첫 ack-eliciting 송신 중 늦은 쪽) + 유효 idle timeout(그때의 max(협상값, 3 × PTO)) + 여유다.
 - EIM NAT에서는 서버 연결의 keepalive가 같은 매핑을 살리지만, 상대 주소에 대한 필터 상태는 상대와 주고받는 패킷만 살린다. 그래서 펀칭된 경로에도 따로 keepalive를 둔다.
-- 링크의 heartbeat와의 관계: attach 링크는 프레임 heartbeat(`HEARTBEAT_INTERVAL` 5 s, `read_timeout` 기본 30 s, [전송 추상화](transport.md#heartbeat와-읽기-시간-제한))를 그대로 쓴다. 링크가 살아 있는 동안은 heartbeat가 먼저 끊김을 본다(기본값에서 30 s < 45 s. 설정을 바꿔 이 순서가 뒤집혀도 동작은 맞고, 끊김을 먼저 보는 쪽만 바뀐다). QUIC keepalive는 링크가 없거나 조용한 연결(요청 채널만 있는 연결, 다음 채널을 기다리는 연결)의 매핑을 살린다. QUIC idle timeout으로 끝난 연결의 읽기는 `TimedOut`으로 분류된다([전송 추상화](transport.md#읽기-실패-분류)).
+- 링크의 heartbeat와의 관계: attach 링크는 프레임 heartbeat(`link.heartbeat_interval` 기본 5 s, `link.read_timeout` 기본 30 s, [전송 추상화](transport.md#heartbeat와-읽기-시간-제한))를 그대로 쓴다. 링크가 살아 있는 동안은 heartbeat가 먼저 끊김을 본다(기본값에서 30 s < 45 s. 설정을 바꿔 이 순서가 뒤집혀도 동작은 맞고, 끊김을 먼저 보는 쪽만 바뀐다). QUIC keepalive는 링크가 없거나 조용한 연결(요청 채널만 있는 연결, 다음 채널을 기다리는 연결)의 매핑을 살린다. QUIC idle timeout으로 끝난 연결의 읽기는 `TimedOut`으로 분류된다([전송 추상화](transport.md#읽기-실패-분류)).
 
 ## 재시도와 포기
 

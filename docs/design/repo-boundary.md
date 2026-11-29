@@ -13,7 +13,7 @@
 
 | 영역 | 크레이트 | 내용 |
 |---|---|---|
-| 프레임 | `tasty-net-frame` | `write_frame`·`read_frame`, `StreamTag`, `FRAME_HEADER_LEN`·`MAX_FRAME_LEN`, `HEARTBEAT_INTERVAL`·`HEARTBEAT_TIMEOUT`, `ReadFailure`, mesh 청크, bulk 청크, `encode_mux`·`decode_mux` |
+| 프레임 | `tasty-net-frame` | `write_frame`·`read_frame`, `StreamTag`, `FRAME_HEADER_LEN`·`MAX_FRAME_LEN`, `ReadFailure`, mesh 청크, bulk 청크, `encode_mux`·`decode_mux` |
 | SSH 실행 | `tasty-net-ssh` | `ssh` 경로 찾기, 공통 옵션, `-L` 터널, 포트 발견, 셸 감지, 취소, backoff, 리스너 판정 |
 | 전송·handshake | `tasty-net-transport` | 전송 trait, 논리 채널, handshake v2 양쪽 함수, 역할, 거절 사유, bulk 자격, 요청 채널, heartbeat, 시도 취소, 강제 종료와 읽기 깨우기 |
 | 기기 ID·토큰 | `tasty-net-identity` | 기기 키 생성·저장·로드, 서명, 연결 토큰, 권한 걸린 파일, TOFU 판정 |
@@ -36,7 +36,7 @@
 
 | tasty 파일 | 이 레포로 | tasty에 남김 |
 |---|---|---|
-| `tasty:crates/tasty-ipc/src/stream.rs` | 프레임 헤더·상한·heartbeat 상수, `StreamTag`, `StreamFrame`, `write_frame`·`read_frame`, mux·bulk 청크 → frame. `STREAM_OPEN_METHOD`·`STREAM_PROTO`·`StreamOpenParams`·`StreamAck` → transport handshake v2가 대신함 | `StreamControl`, `StructuralOp`, `ForceDetachNotice`, `*_CAPABILITY`, descriptor 형식, `SharedHeartbeatTimeout`(heartbeat 시간 설정 값을 새 연결에 나눠 주는 저장소. 이 레포는 그 값을 연결마다 `LinkTimeouts`로 받는다, [전송 추상화](transport.md) "heartbeat와 읽기 시간 제한") |
+| `tasty:crates/tasty-ipc/src/stream.rs` | 프레임 헤더·상한, `StreamTag`, `StreamFrame`, `write_frame`·`read_frame`, mux·bulk 청크 → frame. heartbeat 상수 → transport 설정값 `link.heartbeat_interval`·`link.read_timeout`([전송 추상화](transport.md) "전송 설정값"). `STREAM_OPEN_METHOD`·`STREAM_PROTO`·`StreamOpenParams`·`StreamAck` → transport handshake v2가 대신함 | `StreamControl`, `StructuralOp`, `ForceDetachNotice`, `*_CAPABILITY`, descriptor 형식, `SharedHeartbeatTimeout`(heartbeat 시간 설정 값을 새 연결에 나눠 주는 저장소. 이 레포는 그 값을 연결마다 `LinkTimeouts`로 받는다, [전송 추상화](transport.md) "heartbeat와 읽기 시간 제한") |
 | `tasty:crates/tasty-ipc/src/stream/read_failure.rs` | 전부 → frame | — |
 | `tasty:crates/tasty-ipc/src/stream/inherit_cwd.rs` | — | 전부 |
 | `tasty:crates/tasty-ipc/src/mesh_stream.rs` | 전부 → frame | — |

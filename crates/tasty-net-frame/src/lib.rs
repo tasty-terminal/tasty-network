@@ -7,8 +7,9 @@
 //! This crate also owns the payload layouts that sit inside a frame without knowing the
 //! attach domain: the surface mux prefix ([`encode_mux`]), bulk file chunks
 //! ([`encode_bulk_chunk`]) and mesh chunks ([`split_mesh_frame`], [`MeshFrameAssembler`]).
-//! The read failure classification ([`ReadFailure`]) and the heartbeat constants are here
-//! because every transport uses the same ones.
+//! The read failure classification ([`ReadFailure`]) is here because every transport uses the
+//! same one. The heartbeat interval and the read timeout are settings of `tasty-net-transport`
+//! (`link.heartbeat_interval`, `link.read_timeout`), where the heartbeat runs.
 #![forbid(unsafe_code)]
 
 mod bulk;
@@ -16,7 +17,6 @@ mod mesh;
 mod read_failure;
 
 use std::io::{self, Read, Write};
-use std::time::Duration;
 
 pub use bulk::{BULK_CHUNK_HEADER_LEN, decode_bulk_chunk, encode_bulk_chunk};
 pub use mesh::{
@@ -34,18 +34,6 @@ pub const FRAME_HEADER_LEN: usize = 5;
 /// field before allocating, so a corrupt or hostile header cannot make the reader
 /// allocate an arbitrary buffer.
 pub const MAX_FRAME_LEN: u32 = 1 << 20;
-
-/// Interval between [`StreamTag::Ping`] heartbeats.
-///
-/// Whether a side sends a Ping only after this long without other traffic or on a fixed
-/// period is the transport's policy. Any received frame counts as liveness.
-pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
-
-/// Default read timeout of a stream: six heartbeats.
-///
-/// The slack keeps a brief stall or jitter from looking like a dead peer; a peer is
-/// declared gone only after it missed several heartbeats in a row.
-pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Frame type tag, the first byte of every frame.
 ///
@@ -251,12 +239,6 @@ mod tests {
         let mut w = FlushFlag(false);
         write_frame(&mut w, StreamTag::Ping, &[]).unwrap();
         assert!(w.0);
-    }
-
-    #[test]
-    fn heartbeat_timeout_has_jitter_margin_over_interval() {
-        assert!(HEARTBEAT_TIMEOUT >= HEARTBEAT_INTERVAL * 2);
-        assert_eq!(HEARTBEAT_TIMEOUT, HEARTBEAT_INTERVAL * 6);
     }
 
     #[test]
