@@ -192,10 +192,10 @@ P2P에서 두 endpoint 사이의 QUIC 연결 하나를 그 위의 모든 링크�
 | `discovery.step_timeout` | 20 s | 1 s ~ 1 h | 포트 발견 한 단계(생성 훅, 자식 대기, 출력 수집)의 상한. 지나면 자식을 끝내고 회수한다. 기본값은 `ConnectTimeout`(기본 10 s)으로 끝나는 연결 실패가 이 상한 전에 스스로 끝나도록 그보다 길게 골랐다. 시스템 백엔드가 실행 파일마다 처음 한 번 하는 `SessionType` 확인(`ssh -G`)의 상한이기도 하다(포트 발견은 그 단계의 상한 안, exec는 `ExecOptions.deadline`과 둘 중 먼저 오는 쪽) |
 | `discovery.total_timeout` | 45 s | 1 s ~ 1 h | 한 발견 호출의 단계들이 나눠 쓰는 예산. 단계마다 단계 상한과 남은 예산 중 짧은 쪽을 받고, 다 쓰면 새 ssh를 띄우지 않는다. 기본값은 기본 단계 상한의 세 배(Auto의 세 단계)보다 짧게 골라 전체 대기가 단계 수만큼 늘지 않는다 |
 | `discovery.output_limit` | 64 KiB | 1 KiB ~ 1 MiB | 발견 명령 stdout의 상한. 레코드는 작다. 넘으면 읽기를 멈추고, 자식이 `discovery.overflow_exit_grace` 안에 스스로 끝나지 않으면 끊는다. 자식이 0이 아닌 자기 종료 코드로 끝났으면 그 코드가 분류를 정하고(3이면 `RemoteInstanceExited`), 성공 종료·신호 종료·끊김이면 `PortParseFailed`다([레포 경계](repo-boundary.md) "포트 발견의 tasty 관례"). identity `max_secret_bytes`의 위 끝이 이 기본값이다([기기 키·토큰](identity.md#설정값)) |
-| `discovery.stderr_limit` | 16 KiB | 1 KiB ~ 1 MiB | 진단에 남기는 stderr 앞부분. 나머지는 읽어서 버린다(ssh가 닫힌 파이프에 막히지 않게) |
-| `discovery.stderr_detail_limit` | 512 | 64 ~ 65 536 | 실패 detail에 남기는 stderr 글자 수(자른 표시 `...` 포함). 시스템 백엔드 exec의 `ExitStatus::Ambiguous255`가 싣는 stderr 끝의 바이트 수이기도 하다 |
+| `discovery.stderr_limit` | 16 KiB | 1 KiB ~ 1 MiB | 진단에 남기는 stderr 앞부분. 나머지는 읽어서 버린다(ssh가 닫힌 파이프에 막히지 않게). 시스템 백엔드의 8.7 미만 판정은 이 상한 안의 stderr 원문에서 옵션 거절을 찾는다 |
+| `discovery.stderr_detail_limit` | 512 | 64 ~ 65 536 | 실패 detail에 남기는 stderr 글자 수(자른 표시 `...` 포함). 시스템 백엔드 exec의 `ExitStatus::Ambiguous255`가 싣는 stderr 끝의 바이트 수이기도 하다. 8.7 미만 판정에는 쓰지 않는다 |
 | `discovery.overflow_exit_grace` | 100 ms | 0 ms ~ 10 s | stdout이 상한을 넘은 자식이 스스로 끝나기를 기다리는 시간. 대개 막 닫힌 파이프에 쓰다 실패해 끝나고, 그 종료 코드(3 등)가 분류를 정한다 |
-| `discovery.stderr_grace` | 500 ms | 0 ms ~ 10 s | 실패한 명령의 stderr를 종료 뒤 기다리는 시간(마감 안). stderr는 진단용이라 후손이 열어 두어도 발견을 붙잡지 않는다. 시스템 백엔드 exec가 `ssh`가 끝난 뒤 그 stdout·stderr 파이프가 닫히기를 기다리는 시간이기도 하다(`ssh`가 쓴 것은 끝나기 전에 파이프에 들어 있다) |
+| `discovery.stderr_grace` | 500 ms | 0 ms ~ 10 s | 실패한 명령의 stderr를 종료 뒤 기다리는 시간(마감 안). stderr는 진단용이라 후손이 열어 두어도 발견을 붙잡지 않는다. 시스템 백엔드 exec가 `ssh`가 끝난 뒤 그 stdout·stderr 파이프가 닫히기를 기다리는 시간이기도 하다(`ssh`가 쓴 것은 끝나기 전에 파이프에 들어 있다). 그 기다림도 exec의 기한과 취소 안이다 |
 | `discovery.poll_min` | 5 ms | 1 ms ~ 1 s | 발견 자식의 종료를 보는 폴링의 첫 간격. 두 배씩 `discovery.poll_max`까지 늘린다. 보통 경로(수백 ms)의 지연이 적고 긴 대기의 깨어남이 적다. 상한을 넘은 뒤 유예 동안의 폴링 간격이기도 하다. 시스템 백엔드 exec의 자식도 같은 간격으로 본다 |
 | `discovery.poll_max` | 50 ms | 1 ms ~ 1 s | 그 폴링의 가장 긴 간격. 출력을 기다리는 동안 취소를 보는 간격이기도 하다. 두 백엔드의 exec(`ExecOptions.cancel`, 시스템 백엔드는 기한도)가 취소를 보는 간격도 이 값이다 |
 | `tunnel.ready_timeout` | 5 s | 100 ms ~ 10 min | 터널의 로컬 끝이 연결을 받을 때까지 기다리는 시간(시스템 백엔드는 ssh가 포워드를 열었다고 알린 뒤의 연결만 센다, [SSH 백엔드](ssh-backends.md#터널-준비)). 준비 대기는 취소를 받지 않아, 새 터널 준비 중 취소도 이만큼 뒤에 돌아온다(위 "터널 수명과 재연결") |
