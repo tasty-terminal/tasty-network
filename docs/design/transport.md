@@ -219,9 +219,9 @@ P2P에서 두 endpoint 사이의 QUIC 연결 하나를 그 위의 모든 링크�
 | `discovery.stderr_limit` | 16 KiB | 1 KiB ~ 1 MiB | 진단에 남기는 stderr 앞부분. 나머지는 읽어서 버린다(ssh가 닫힌 파이프에 막히지 않게). 시스템 백엔드의 8.7 미만 판정은 이 상한 안의 stderr 원문에서 옵션 거절을 찾는다 |
 | `discovery.stderr_detail_limit` | 512 | 64 ~ 65 536 | 실패 detail에 남기는 stderr 글자 수(자른 표시 `...` 포함). 시스템 백엔드 exec의 `ExitStatus::Ambiguous255`가 싣는 stderr 끝의 바이트 수이기도 하다. 8.7 미만 판정에는 쓰지 않는다 |
 | `discovery.overflow_exit_grace` | 100 ms | 0 ms ~ 10 s | stdout이 상한을 넘은 자식이 스스로 끝나기를 기다리는 시간. 대개 막 닫힌 파이프에 쓰다 실패해 끝나고, 그 종료 코드(3 등)가 분류를 정한다 |
-| `discovery.stderr_grace` | 500 ms | 0 ms ~ 10 s | 실패한 명령의 stderr를 종료 뒤 기다리는 시간(마감 안). stderr는 진단용이라 후손이 열어 두어도 발견을 붙잡지 않는다. 시스템 백엔드 exec가 `ssh`가 끝난 뒤 그 stdout·stderr 파이프가 닫히기를 기다리는 시간이기도 하다(`ssh`가 쓴 것은 끝나기 전에 파이프에 들어 있다). 그 기다림도 exec의 기한과 취소 안이다 |
+| `discovery.stderr_grace` | 500 ms | 0 ms ~ 10 s | 실패한 명령의 stderr를 종료 뒤 기다리는 시간(마감 안). stderr는 진단용이라 후손이 열어 두어도 발견을 붙잡지 않는다. 시스템 백엔드 exec가 `ssh`가 끝난 뒤 그 stdout·stderr가 닫히기를 기다리는 시간이기도 하다. 그 기다림은 자식의 끝을 본 시각 + 이 시간까지다. 다만 `ssh`가 쓴 출력을 다 읽기 전에는 끝내지 않으므로 0 ms여도 출력은 빠지지 않는다(Windows는 두 쪽 어디에도 이 시간, 짧아도 `discovery.poll_max` 동안 새 출력이 없으면 두 쪽을 함께 다 읽은 것으로 본다. [SSH 백엔드](ssh-backends.md)의 시스템 exec 문단). 그 기다림도 exec의 기한과 취소 안이다 |
 | `discovery.poll_min` | 5 ms | 1 ms ~ 1 s | 발견 자식의 종료를 보는 폴링의 첫 간격. 두 배씩 `discovery.poll_max`까지 늘린다. 보통 경로(수백 ms)의 지연이 적고 긴 대기의 깨어남이 적다. 상한을 넘은 뒤 유예 동안의 폴링 간격이기도 하다. 시스템 백엔드 exec의 자식도 같은 간격으로 본다 |
-| `discovery.poll_max` | 50 ms | 1 ms ~ 1 s | 그 폴링의 가장 긴 간격. 출력을 기다리는 동안 취소를 보는 간격이기도 하다. 두 백엔드의 exec(`ExecOptions.cancel`, 시스템 백엔드는 기한도)가 취소를 보는 간격도 이 값이다 |
+| `discovery.poll_max` | 50 ms | 1 ms ~ 1 s | 그 폴링의 가장 긴 간격. 출력을 기다리는 동안 취소를 보는 간격이기도 하다. 두 백엔드의 exec(`ExecOptions.cancel`, 시스템 백엔드는 기한도)가 취소를 보는 간격도 이 값이다. Unix의 시스템 백엔드 exec가 출력을 읽는 한 번의 제한시간이기도 하다. 자식의 끝을 본 뒤 새로 시작한 한 번의 읽기가 이 시간 동안 아무것도 받지 못하면, 그 쪽은 다 읽은 것으로 쪽마다 한 번 표시한다. exec의 끝이 정해진 뒤에는 이 제한시간을 없앤다 |
 | `tunnel.ready_timeout` | 5 s | 100 ms ~ 10 min | 터널의 로컬 끝이 연결을 받을 때까지 기다리는 시간(시스템 백엔드는 ssh가 포워드를 열었다고 알린 뒤의 연결만 센다, [SSH 백엔드](ssh-backends.md#터널-준비)). 준비 대기는 취소를 받지 않아, 새 터널 준비 중 취소도 이만큼 뒤에 돌아온다(위 "터널 수명과 재연결") |
 | `tunnel.ready_poll` | 50 ms | 1 ms ~ 1 s | 그 확인 간격 |
 | `tunnel.stderr_drain_limit` | 500 ms | 0 ms ~ 10 s | 준비 전에 끝난 ssh의 마지막 stderr(인증 거절 등)를 오류보다 먼저 넘기려고 기다리는 시간. ssh가 끝나면 파이프가 닫히지만 파이프를 물려받은 다른 프로세스(ProxyCommand 등)가 열어 둘 수 있어 상한을 둔다 |
