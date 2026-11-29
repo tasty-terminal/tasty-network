@@ -66,7 +66,7 @@
 
 | 항목 | 지금 자리 | 비고 |
 |---|---|---|
-| `SshTransport`, `FORWARDED_SEPARATOR`, `LOCAL_CONNECT_TIMEOUT` | `src/ssh.rs`, `src/lib.rs` 다시 내보내기 | |
+| `SshTransport`, `FORWARDED_SEPARATOR`, `LOCAL_CONNECT_TIMEOUT` | `src/ssh.rs`(`SshTransport`·`FORWARDED_SEPARATOR`), `src/settings.rs`(`LOCAL_CONNECT_TIMEOUT`), `src/lib.rs` 다시 내보내기 | `LOCAL_CONNECT_TIMEOUT`은 `ssh_transport.local_connect_timeout`의 기본값이다. 크레이트 루트와 `settings::LOCAL_CONNECT_TIMEOUT` 두 경로로 보인다 |
 | `AttemptCancel::ssh_cancel` | `src/cancel.rs:97` | |
 | `ConnectError::Discovery(PortDiscoveryError)`, `ConnectError::Tunnel(TunnelError)` | `src/transport.rs:202`·`:205` | `ConnectError`는 `#[non_exhaustive]`(`:194`) |
 | `ConnectError::Backend(SshBackendError)` | 2단계에서 새로 생긴다 | 같다 |

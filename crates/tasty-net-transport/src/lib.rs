@@ -33,7 +33,7 @@
 //! | [`ConnectionTable`] · [`ConnectionTableConfig`] · [`ConnectionInfo`] · [`ConnectionId`] · [`ConnectionEvent`] · [`ConnectionState`] · [`ConnectionPeer`] · [`PathKind`] · [`Direction`] · [`Phase`] · [`Cause`] · [`P2pFailureKind`] · [`Segment`] · [`Via`] · [`HistoryEntry`] · [`LinkInfo`] · [`EdgeTransport`] · [`RedialProgress`] · [`settings`] · [`Redialer`] · [`RedialerConfig`] · [`RedialError`] | consumers that show which devices this one is connected with, over which path and addresses (docs/design/transport.md "연결 목록") |
 #![cfg_attr(
     feature = "ssh",
-    doc = "| [`SshTransport`] · [`LOCAL_CONNECT_TIMEOUT`] | consumers that reach a peer over SSH (port discovery, shared `-L` tunnel, loopback TCP channels); only with the `system-ssh` feature, which is on by default |"
+    doc = "| [`SshTransport`] · [`LOCAL_CONNECT_TIMEOUT`] | consumers that reach a peer over SSH (port discovery, shared `-L` tunnel, loopback TCP channels); only with the `ssh` feature (`system-ssh` or `embedded-ssh`, `system-ssh` on by default) |"
 )]
 //! | [`P2pTransport`] · [`P2pListener`] · [`P2pInbound`] | consumers that reach a peer over a direct P2P connection (`tasty-net-p2p`: punched QUIC, one connection per device pair shared by its links and channels) |
 //! | [`memory_channel_pair`] · [`memory_transport`] · [`MemoryTransport`] · [`MemoryListener`] | tests that run channels without sockets |
@@ -102,9 +102,11 @@ pub use request::{
     RESPONSE_TOO_LARGE, RequestClient, RequestError, RequestHandler, RequestServer, ServeError,
 };
 pub use role::{Holder, Roles, Side, roles};
+#[cfg(feature = "ssh")]
+pub use settings::LOCAL_CONNECT_TIMEOUT;
 pub use settings::{DEFAULT_DRAIN_CAP, DEFAULT_MAX_HANDSHAKES};
 #[cfg(feature = "ssh")]
-pub use ssh::{FORWARDED_SEPARATOR, LOCAL_CONNECT_TIMEOUT, SshTransport};
+pub use ssh::{FORWARDED_SEPARATOR, SshTransport};
 pub use transport::{
     AcceptError, ConnectError, ConnectOptions, Connection, DialAuth, Endpoint, EndpointHandle,
     Listener, Transport, TransportKind,

@@ -164,8 +164,8 @@ P2P에서 두 endpoint 사이의 QUIC 연결 하나를 그 위의 모든 링크�
 
 `tasty-net-transport`의 시간·횟수·상한은 [크레이트 구성](crates.md#설정값-규칙)의 규칙을 따른다. 기본값의 원천은 코드의 기본값 표 하나다(`tasty_net_transport::settings::DEFAULTS`). 시험이 아래 표와 "보관 상한과 재연결 도우미"·"P2P 받는 쪽 대기 상한" 표를 읽어 코드와 키·값을 대조한다([CI와 시험 환경](testing.md#설정값-시험)). heartbeat 간격과 기본 읽기 시간 제한은 `tasty-net-frame`의 상수였던 것을 이 표로 옮겼다. 그 값을 쓰는 곳이 transport의 heartbeat 송수신과 `LinkTimeouts`이기 때문이다. 아래 표 범위 칸의 하한(0은 1 ms)과 상한은 실행값이다. getter와 `settings()`, 연결 목록의 `applied`도 준 값이 아니라 그 실행값을 보이고, 출처는 준 그대로 `configured`다.
 
-- 바꾸기: `link.*`는 `LinkTimeouts::new().with_read_timeout(…)`처럼 값마다 `with_*`로 주고 `DialConfig::with_timeouts`·`AcceptConfig::with_timeouts`에 넘긴다. `accept.*`는 `AcceptConfig::with_max_handshakes`·`with_proposal_poll`로 준다. 주지 않은 값은 기본값이다.
-- 조회: `LinkTimeouts::settings()`와 `AcceptConfig::settings()`가 `{key, value, source}`를 돌려준다. `with_*`로 준 값만 `configured`이고, 기본값과 같은 값을 준 경우도 `configured`다. 받는 쪽이 만든 항목(`ssh_inbound`, P2P 받는 쪽)의 `applied`에는 `accept.*`도 실린다. 연결 목록 항목과 링크 행의 `applied`에 같은 값이 실리고, 그 뒤에 링크가 실제로 쓰는 Ping 간격 `link.heartbeat_effective_interval`이 붙는다. 그 값은 `link.heartbeat_interval`과 `link.read_timeout`의 6분의 1 중 짧은 쪽(1 ms 하한)이고, 출처는 그 값을 정한 키의 출처다. 이 키는 설정이 아니라 표에 없다.
+- 바꾸기: `link.*`는 `LinkTimeouts::new().with_read_timeout(…)`처럼 값마다 `with_*`로 주고 `DialConfig::with_timeouts`·`AcceptConfig::with_timeouts`에 넘긴다. `accept.*`는 `AcceptConfig::with_max_handshakes`·`with_proposal_poll`로 준다. `ssh_transport.*`는 `SshTransport::with_local_connect_timeout` 등으로 준다(`ssh` feature(`system-ssh`·`embedded-ssh`) 빌드에만). 주지 않은 값은 기본값이다.
+- 조회: `LinkTimeouts::settings()`, `AcceptConfig::settings()`, `SshTransport::settings()`가 `{key, value, source}`를 돌려준다. `with_*`로 준 값만 `configured`이고, 기본값과 같은 값을 준 경우도 `configured`다. 받는 쪽이 만든 항목(`ssh_inbound`, P2P 받는 쪽)의 `applied`에는 `accept.*`도 실린다. SSH를 띄운 쪽 항목의 `applied`에는 `ssh_transport.*`가 실린다. 연결 목록 항목과 링크 행의 `applied`에 같은 값이 실리고, 그 뒤에 링크가 실제로 쓰는 Ping 간격 `link.heartbeat_effective_interval`이 붙는다. 그 값은 `link.heartbeat_interval`과 `link.read_timeout`의 6분의 1 중 짧은 쪽(1 ms 하한)이고, 출처는 그 값을 정한 키의 출처다. 이 키는 설정이 아니라 표에 없다.
 - 범위: 링크가 기한을 계산하는 `link.*` 시간 값(handshake, 역할 제안, 읽기·쓰기 시간 제한, `link.drain_cap`)은 지금 시각에 더할 수 있어야 한다. 넘으면 handshake가 `InvalidTimeouts`로 거절한다(`link.handshake_timeout`은 `link.role_proposal_timeout`을 더한 값으로 본다). 읽기·쓰기 시간 제한 0은 소켓 API에서 "제한 없음"이라 1 ms로 쓴다. 그 밖의 값은 이 검사를 받지 않고 아래 표의 범위 칸대로 돈다.
 
 | 키 | 기본 | 범위 | 근거 |
@@ -178,6 +178,7 @@ P2P에서 두 endpoint 사이의 QUIC 연결 하나를 그 위의 모든 링크�
 | `link.drain_cap` | 2 s | 0 이상 | writer가 reader의 끝을 기다리는 안전 상한(위 "종료 순서"). P2P에서 받는 쪽이 dialer의 종료를 기다리는 시간과, 채널 링크가 서기 전 스트림의 종료 대기도 이 기본값이다 |
 | `accept.max_handshakes` | 64 | 0 이상(0이면 모든 채널을 `busy`로 거절) | 받는 쪽 하나가 동시에 돌리는 handshake 수. 넘는 채널은 `busy`(다시 걸 수 있음)로 거절한다. 인증 전의 상대가 스레드와 소켓을 끝없이 붙잡지 못하게 한다. `p2p.accept_queue_limit`의 기본과 같은 64다 |
 | `accept.proposal_poll` | 50 ms | 0 이상(0은 1 ms) | 역할 반전 승인을 기다리는 동안 채널을 한 번 보는 시간. 그 사이마다 소비자의 답과 시도 취소를 본다. 승인과 상대 닫음이 사람이 느끼지 못할 만큼 늦게 보이고, 기다리는 스레드가 1초에 20번만 깬다 |
+| `ssh_transport.local_connect_timeout` | 5 s | 0 이상(0은 1 ms) | 터널 로컬 포트로 여는 루프백 연결 하나의 상한. 루프백 연결은 바로 맺어지므로 이 상한은 막힌 터널에서 시도가 끝없이 기다리지 않게 하는 것뿐이다. 터널 준비 기한 `tunnel.ready_timeout`의 기본과 같다 |
 
 ## SSH 크레이트 설정값
 

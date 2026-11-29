@@ -29,13 +29,14 @@ use crate::lock::lock;
 use crate::reject::TooOldEvidence;
 use crate::role::{Holder, Side};
 use crate::secrets::Secrets;
+use crate::settings::{
+    SMALLEST_TIMEOUT, SSH_TRANSPORT_LOCAL_CONNECT_TIMEOUT, Setting, default_duration, put_applied,
+    shown_duration, socket_timeout,
+};
 use crate::transport::{
     ConnectError, ConnectOptions, Connection, DialAuth, Endpoint, EndpointHandle, Transport,
     TransportKind,
 };
-
-/// Bound of one loopback connect to the tunnel's local port.
-pub const LOCAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What makes two connections share a tunnel: the same target, the same discovery result and
 /// the same backend choice (the backend and, for the system backend, the file it runs). A new
@@ -78,6 +79,8 @@ type Published = Arc<Mutex<HashMap<TunnelKey, Weak<TunnelHold>>>>;
 struct TunnelHold {
     tunnel: Arc<SshTunnel>,
     entry: Option<EntryRef>,
+    /// `ssh_transport.local_connect_timeout` of the transport that opened the tunnel.
+    local_connect_timeout: Duration,
     /// The selection and session of the attempt that opened the tunnel. A reconnection that
     /// joins the tunnel shows these, since its channel passes through this tunnel and not
     /// through one of its own selection (the selection can name other files looked at).
@@ -151,6 +154,8 @@ pub struct SshTransport {
     mode: PortMode,
     published: Published,
     connections: Option<ConnectionTable>,
+    /// `ssh_transport.local_connect_timeout` when given.
+    local_connect_timeout: Option<Duration>,
 }
 
 impl fmt::Debug for SshTransport {
@@ -177,6 +182,7 @@ impl SshTransport {
             mode,
             published: Arc::new(Mutex::new(HashMap::new())),
             connections: None,
+            local_connect_timeout: None,
         }
     }
 
@@ -205,6 +211,32 @@ impl SshTransport {
     /// The table this transport reports in.
     pub fn connections(&self) -> Option<&ConnectionTable> {
         self.connections.as_ref()
+    }
+
+    /// `ssh_transport.local_connect_timeout`: the bound of one loopback connect to a tunnel's
+    /// local port. A tunnel keeps the value of the transport that opened it.
+    pub fn with_local_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.local_connect_timeout = Some(timeout);
+        self
+    }
+
+    /// The `ssh_transport.local_connect_timeout` in use (a zero one is 1 ms, as the socket
+    /// takes it).
+    pub fn local_connect_timeout(&self) -> Duration {
+        crate::settings::socket_timeout(
+            self.local_connect_timeout
+                .unwrap_or_else(|| default_duration(SSH_TRANSPORT_LOCAL_CONNECT_TIMEOUT)),
+        )
+    }
+
+    /// This transport's own values with their sources, in the order of the design table
+    /// (docs/design/transport.md "전송 설정값"). The settings of its connector are
+    /// [`SshConnector::settings`]; an entry's `applied` shows this transport's.
+    pub fn settings(&self) -> Vec<Setting> {
+        vec![shown_duration(
+            SSH_TRANSPORT_LOCAL_CONNECT_TIMEOUT,
+            self.local_connect_timeout.map(socket_timeout),
+        )]
     }
 
     /// How many shared tunnels are alive now.
@@ -376,10 +408,12 @@ impl SshTransport {
             target: ssh_target_text(target),
             remote_port: None,
         };
+        let applied = self.settings();
         if let Some(pending) = &options.pending {
             pending.update(|info| {
                 info.segments = segments;
                 info.via = via;
+                put_applied(&mut info.applied, applied);
             });
             if let Some(holder) = options.holder {
                 pending.choose_path(holder);
@@ -412,6 +446,7 @@ impl SshTransport {
             held: false,
             path_fixed: options.holder.is_some(),
         }))
+        .inspect(|entry| entry.update(|info| put_applied(&mut info.applied, applied)))
     }
 
     /// Discovers the record, reuses or starts the tunnel, and opens the channel.
@@ -489,6 +524,7 @@ impl SshTransport {
                     ssh: tunnel_info(&selected, &tunnel),
                     tunnel: Arc::clone(&tunnel),
                     entry: entry.cloned(),
+                    local_connect_timeout: self.local_connect_timeout(),
                 });
                 // A cancel from here on finds the tunnel registered, or is refused by the
                 // registration, which reaps it.
@@ -584,7 +620,11 @@ fn open_through(
     // The verdict names this connection before the tunnel can accept it, so a refusal code is
     // only of this channel.
     let named = bound.map(|bound| (bound, verdict.clone().for_local(bound)));
-    let connected = socket.connect_timeout(&addr.into(), LOCAL_CONNECT_TIMEOUT);
+    // A zero timeout is refused by the socket API: the smallest one is used instead.
+    let connected = socket.connect_timeout(
+        &addr.into(),
+        hold.local_connect_timeout.max(SMALLEST_TIMEOUT),
+    );
     if cancel.is_cancelled() {
         return Err(ConnectError::Cancelled);
     }
@@ -1168,7 +1208,7 @@ mod tunnel_key_tests {
             assert_eq!(bound.ip(), Ipv4Addr::LOCALHOST);
             assert_ne!(bound.port(), u16::MIN, "a port is picked at the bind");
             socket
-                .connect_timeout(&addr.into(), LOCAL_CONNECT_TIMEOUT)
+                .connect_timeout(&addr.into(), crate::LOCAL_CONNECT_TIMEOUT)
                 .expect("connect");
             let (_accepted, peer) = listener.accept().expect("accept");
             assert_eq!(peer, bound);
@@ -1359,6 +1399,7 @@ mod ended_tunnel_tests {
             ssh: tunnel_info(tunnel.backend(), &tunnel),
             tunnel: Arc::clone(&tunnel),
             entry: None,
+            local_connect_timeout: crate::LOCAL_CONNECT_TIMEOUT,
         });
         // The check before the channel passed while ssh ran; now it ends and the port is free.
         assert!(hold.tunnel.is_alive());

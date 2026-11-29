@@ -12,17 +12,55 @@ use tasty_net_transport::{
     LinkTimeouts, P2pListener, P2pListenerConfig, Redialer, RedialerConfig,
 };
 
-/// Every setting the link timeouts, the connection table, a redialer and a P2P listener show.
+/// An SSH transport whose attempts never run: only its settings are read.
+#[cfg(feature = "ssh")]
+fn ssh_transport() -> tasty_net_transport::SshTransport {
+    tasty_net_transport::SshTransport::from_connector(
+        tasty_net_ssh::SshConnector::new(tasty_net_ssh::SshSettings::new()),
+        tasty_net_ssh::PortDiscoveryConfig {
+            remote_program: "netprog".into(),
+            remote_args: vec!["port".into()],
+            data_dir: ".netprog".into(),
+            port_file: "record".into(),
+            explicit_port_file: None,
+        },
+        tasty_net_ssh::PortMode::FileUnix,
+    )
+}
+
+/// The settings of an SSH transport: `configured` with `transport`, else every default.
+#[cfg(feature = "ssh")]
+fn ssh_shown(transport: Option<tasty_net_transport::SshTransport>) -> Vec<Setting> {
+    transport.unwrap_or_else(ssh_transport).settings()
+}
+
+/// Without SSH there is no SSH transport: its keys are left out of the comparison.
+#[cfg(not(feature = "ssh"))]
+fn ssh_shown(_: Option<()>) -> Vec<Setting> {
+    Vec::new()
+}
+
+/// The defaults this build can show.
+fn defaults() -> impl Iterator<Item = &'static tasty_net_transport::settings::DefaultSetting> {
+    DEFAULTS
+        .iter()
+        .filter(|d| cfg!(feature = "ssh") || !d.key.starts_with("ssh_transport."))
+}
+
+/// Every setting the link timeouts, the accepting end, the connection table, a redialer, a P2P
+/// listener and an SSH transport show, in the order of [`DEFAULTS`].
 fn shown(
     link: &LinkTimeouts,
     accept: &AcceptConfig,
     table: &ConnectionTable,
     redialer: &Redialer,
     listener: &P2pListener,
+    ssh: Vec<Setting>,
 ) -> Vec<Setting> {
     link.settings()
         .into_iter()
         .chain(accept.settings())
+        .chain(ssh)
         .chain(table.settings())
         .chain(redialer.settings())
         .chain(listener.settings())
@@ -73,22 +111,40 @@ fn settings_list_matches_query() {
     let untouched = listener(1, P2pListenerConfig::new()).expect("defaults");
     let link = LinkTimeouts::new();
     let acceptor = accept(4);
-    let listed: Vec<_> = DEFAULTS.iter().map(|d| (d.key, d.value)).collect();
-    let queried: Vec<_> = shown(&link, &acceptor, &table, &redialer, &untouched)
-        .iter()
-        .map(|s| (s.key, s.value))
-        .collect();
+    let listed: Vec<_> = defaults().map(|d| (d.key, d.value)).collect();
+    let queried: Vec<_> = shown(
+        &link,
+        &acceptor,
+        &table,
+        &redialer,
+        &untouched,
+        ssh_shown(None),
+    )
+    .iter()
+    .map(|s| (s.key, s.value))
+    .collect();
     assert_eq!(queried, listed);
     assert!(
-        shown(&link, &acceptor, &table, &redialer, &untouched)
-            .iter()
-            .all(|s| s.source == SettingSource::Default)
+        shown(
+            &link,
+            &acceptor,
+            &table,
+            &redialer,
+            &untouched,
+            ssh_shown(None)
+        )
+        .iter()
+        .all(|s| s.source == SettingSource::Default)
     );
     assert_eq!(link, LinkTimeouts::default());
 
     // Each value given: that key is configured with the value, the others stay default. A
     // value equal to its default is configured too (link.handshake_timeout).
-    let given: [(&str, SettingValue); 10] = [
+    let given: [(&str, SettingValue); 11] = [
+        (
+            "ssh_transport.local_connect_timeout",
+            SettingValue::Duration(Duration::from_millis(700)),
+        ),
         ("accept.max_handshakes", SettingValue::Count(64)),
         (
             "accept.proposal_poll",
@@ -160,10 +216,22 @@ fn settings_list_matches_query() {
     );
     assert_eq!(acceptor.proposal_poll(), Duration::from_millis(5));
     assert_eq!(accept(6).proposal_poll(), Duration::from_millis(50));
-    let queried = shown(&link, &acceptor, &table, &redialer, &given_listener);
+    #[cfg(feature = "ssh")]
+    let ssh = {
+        let given = ssh_transport().with_local_connect_timeout(Duration::from_millis(700));
+        assert_eq!(given.local_connect_timeout(), Duration::from_millis(700));
+        assert_eq!(
+            ssh_transport().local_connect_timeout(),
+            Duration::from_secs(5)
+        );
+        ssh_shown(Some(given))
+    };
+    #[cfg(not(feature = "ssh"))]
+    let ssh = ssh_shown(None);
+    let queried = shown(&link, &acceptor, &table, &redialer, &given_listener, ssh);
     assert_eq!(
         queried.iter().map(|s| s.key).collect::<Vec<_>>(),
-        DEFAULTS.iter().map(|d| d.key).collect::<Vec<_>>()
+        defaults().map(|d| d.key).collect::<Vec<_>>()
     );
     for setting in &queried {
         match given.iter().find(|(key, _)| *key == setting.key) {

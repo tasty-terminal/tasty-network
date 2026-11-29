@@ -820,6 +820,8 @@ fn ssh_connection_reports_applied_sources() {
         tasty_net_transport::settings::SettingValue::Duration(Duration::from_secs(10) / 6)
     );
     assert_eq!(source("redial.initial"), "configured");
+    // The transport's own value, not given.
+    assert_eq!(source("ssh_transport.local_connect_timeout"), "default");
     for key in [
         "redial.multiplier",
         "redial.max_delay",

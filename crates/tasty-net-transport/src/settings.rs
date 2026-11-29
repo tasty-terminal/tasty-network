@@ -61,6 +61,15 @@ pub const ACCEPT_PROPOSAL_POLL: &str = "accept.proposal_poll";
 /// ([`AcceptConfig::with_max_handshakes`](crate::AcceptConfig::with_max_handshakes)).
 pub const DEFAULT_MAX_HANDSHAKES: usize = 64;
 
+/// `ssh_transport.local_connect_timeout`: the bound of one loopback connect to an SSH
+/// tunnel's local port.
+pub const SSH_TRANSPORT_LOCAL_CONNECT_TIMEOUT: &str = "ssh_transport.local_connect_timeout";
+
+/// The default of `ssh_transport.local_connect_timeout` (the SSH transport's
+/// `with_local_connect_timeout`, in a build with the `ssh` feature: `system-ssh` or
+/// `embedded-ssh`).
+pub const LOCAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The default of `link.drain_cap` ([`ChannelConfig::drain_cap`](crate::ChannelConfig::drain_cap),
 /// [`LinkTimeouts::drain_cap`](crate::LinkTimeouts::drain_cap)).
 pub const DEFAULT_DRAIN_CAP: Duration = Duration::from_secs(2);
@@ -179,6 +188,10 @@ pub const DEFAULTS: &[DefaultSetting] = &[
     entry(
         "accept.proposal_poll",
         SettingValue::Duration(Duration::from_millis(50)),
+    ),
+    entry(
+        "ssh_transport.local_connect_timeout",
+        SettingValue::Duration(LOCAL_CONNECT_TIMEOUT),
     ),
     entry("connections.history_limit", SettingValue::Count(32)),
     entry("connections.keep_closed", SettingValue::Count(16)),
@@ -306,6 +319,14 @@ pub(crate) fn link_timeouts(timeouts: &crate::LinkTimeouts) -> Vec<Setting> {
         source,
     });
     shown
+}
+
+/// Puts `new` into an entry's `applied`: each replaces the row of its key, or comes after the
+/// others.
+#[cfg(feature = "ssh")]
+pub(crate) fn put_applied(applied: &mut Vec<Setting>, new: Vec<Setting>) {
+    applied.retain(|s| !new.iter().any(|n| n.key == s.key));
+    applied.extend(new);
 }
 
 /// A `usize` bound as a count; one past `u64` is the largest count.
