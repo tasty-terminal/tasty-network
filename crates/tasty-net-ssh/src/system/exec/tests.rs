@@ -772,12 +772,11 @@ fn a_zero_grace_still_ends_while_a_quiet_descendant_keeps_the_pipes() {
 fn output_that_goes_on_after_ssh_exited_is_waited_for_within_the_deadline() {
     use crate::exec::ExecEvent;
     // A descendant writes on stderr after `ssh` exited and leaves stdout to end with `ssh`.
-    // The two runs differ only in how often it writes: faster than a read gives up
-    // (`discovery.poll_max`), nothing tells its output from what `ssh` left before a read
-    // after the exit finds stderr empty, so the exec takes the output on to its deadline;
-    // slower, a read finds it empty and the exec ends.
-    // `poll_max` at its largest, so writes 10 ms apart stay well inside a read's timeout
-    // under load.
+    // The two runs differ only in how its writes come: one right after the other (each once
+    // the last came out of the exec, well inside a read's timeout, `discovery.poll_max`),
+    // nothing tells its output from what `ssh` left before a read after the exit finds
+    // stderr empty, so the exec takes the output on to its deadline; 2 s apart, a read finds
+    // it empty and the exec ends.
     let poll_max = Duration::from_secs(1);
     let window = Duration::from_secs(3);
     let fake = FakeSsh::new("on", Probe::Knows);
@@ -789,37 +788,48 @@ fn output_that_goes_on_after_ssh_exited_is_waited_for_within_the_deadline() {
     assert_eq!(run(&c, "exit 0").status, ExitStatus::Code(0));
     assert_eq!(fake.probes().len(), 1);
     // The descendant marks `Z` once `ssh` (the fake's shell) is gone, waiting for that at
-    // most 500 times 10 ms and writing nothing if it is still there, then writes `times`
-    // times, each `nap` apart: long enough to pass the window and no longer.
-    let writer = |nap: &str, times: u32| {
-        format!(
-            "printf x; p=$$; (j=0; while kill -0 $p 2>/dev/null && [ $j -lt 500 ]; do \
-             sleep 0.01; j=$((j+1)); done; kill -0 $p 2>/dev/null && exit 0; printf Z >&2; \
-             i=0; while [ $i -lt {times} ]; do printf y >&2; sleep {nap}; i=$((i+1)); done) \
-             >/dev/null & exit 0"
-        )
-    };
+    // most 500 times 10 ms and writing nothing if it is still there.
+    let after_exit = "printf x; p=$$; (j=0; while kill -0 $p 2>/dev/null && [ $j -lt 500 ]; do \
+                      sleep 0.01; j=$((j+1)); done; kill -0 $p 2>/dev/null && exit 0; \
+                      printf Z >&2;";
     let options = |started: Instant| ExecOptions {
         close_stdin: true,
         deadline: Some(started + window),
         ..ExecOptions::default()
     };
 
+    // The fast run, in step with this side: the descendant logs `i` in `written`, writes the
+    // line `y<i>` and writes the next only once this side took `y<i>` out of the exec and made
+    // the file `ack.<i>` (or `stop` is there); it logs `end` when it stops.
+    let (written, ack, stop) = (
+        fake.dir.join("written"),
+        fake.dir.join("ack"),
+        fake.dir.join("stop"),
+    );
+    let fast = format!(
+        "{after_exit} i=1; while [ ! -e '{stop}' ]; do echo $i >> '{written}'; \
+         printf 'y%d\\n' $i >&2; k=0; while [ ! -e '{ack}.'$i ] && [ ! -e '{stop}' ] && \
+         [ $k -lt 1000 ]; do sleep 0.01; k=$((k+1)); done; [ -e '{ack}.'$i ] || break; \
+         i=$((i+1)); done; echo end >> '{written}') >/dev/null & exit 0",
+        stop = stop.display(),
+        written = written.display(),
+        ack = ack.display(),
+    );
     let started = Instant::now();
-    let mut exec = c
-        .exec(&target(), &writer("0.01", 400), options(started))
-        .expect("exec");
-    // Read the output here with a bound on each wait; a failure drops the exec, which
-    // cancels it.
-    let (mut stderr, mut late) = (Vec::new(), 0);
+    let mut exec = c.exec(&target(), &fast, options(started)).expect("exec");
+    // Take the output here with a bound on each wait, acking each whole line; a failure drops
+    // the exec, which cancels it.
+    let (mut stderr, mut acked) = (Vec::new(), 0);
     let ended = loop {
         let left = BOUND.saturating_sub(started.elapsed());
         match exec.next_event(Some(left)) {
             Ok(Some(ExecEvent::Stderr(data))) => {
-                if started.elapsed() > window / 2 {
-                    late += data.len();
-                }
                 stderr.extend_from_slice(&data);
+                let whole = stderr.iter().filter(|b| **b == b'\n').count();
+                while acked < whole {
+                    acked += 1;
+                    std::fs::write(format!("{}.{acked}", ack.display()), b"").expect("ack");
+                }
             }
             Ok(Some(ExecEvent::Stdout(_))) => {}
             Ok(Some(ExecEvent::Exit(status))) => panic!("the exec ended as {status:?}"),
@@ -828,34 +838,95 @@ fn output_that_goes_on_after_ssh_exited_is_waited_for_within_the_deadline() {
         }
     };
     assert_eq!(ended, ExecError::TimedOut);
-    // The output came after `ssh` was gone and still came well past the exit (where a
-    // reader that gave up after two timeouts would have ended it), up to the deadline.
-    assert!(
-        stderr.starts_with(b"Z"),
-        "{:?}",
-        String::from_utf8_lossy(&stderr)
-    );
-    assert!(
-        late >= 20,
-        "{late} bytes of stderr in the second half of the window"
-    );
+    // This thread's time after the exec's end, which comes no earlier than that end.
     assert!(started.elapsed() >= window);
+    let lines = numbered_lines(&stderr);
+    assert_eq!(lines, acked);
+    assert!(lines > 0, "{:?}", String::from_utf8_lossy(&stderr));
+    // Once the descendant waits for the ack of the line past the last one the exec gave,
+    // stop it and read what it wrote.
+    while fake.lines("written").len() <= lines && started.elapsed() < BOUND {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::fs::write(&stop, b"").expect("stop");
+    let log = loop {
+        let log = fake.lines("written");
+        if log.last().map(String::as_str) == Some("end") || started.elapsed() > BOUND {
+            break log;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // What this run tells, and what it does not. The descendant writes each line only after
+    // the one before came out of the exec, so a line the exec lost is always the last one
+    // written, the one after the last ack: the log then reads `1..=lines + 1` as it does with
+    // no loss, and the log check cannot see the loss. The check shows that the descendant
+    // went in step to the end, and the numbered lines show that what came out has no gap and
+    // is in order. A loss is told by the end instead: the descendant waits for an ack that
+    // does not come and writes nothing more, so the next read after the exit finds stderr
+    // empty for `poll_max` and, the grace being 0, the exec ends with a status, which fails
+    // the event loop above ("the exec ended as …"). That catches a loss before the last
+    // `poll_max` of the window (dropping all past a first part, say). It cannot tell a loss
+    // within the last `poll_max` before the deadline, whose empty read ends past the
+    // deadline, nor a waiting thread that wakes late, past the deadline, after a drain: both
+    // end as `TimedOut` with the lines and the log as without them. That the exec waits to
+    // its deadline while output goes on is what the `TimedOut` above fixes.
+    let want: Vec<String> = (1..=lines + 1)
+        .map(|i| i.to_string())
+        .chain(["end".to_string()])
+        .collect();
+    assert_eq!(
+        log, want,
+        "the descendant's lines against {lines} the exec gave"
+    );
 
-    // Against: the same descendant, writing every 2 s, past `poll_max`.
+    // Against: the same start, writing `y1` and `y2` 2 s apart (past `poll_max`), and exiting
+    // 2 s after (past the window). It ended with a status, so before its deadline (a deadline
+    // seen first ends it as `TimedOut`), with what came before the read that found stderr
+    // empty: the mark and the first line.
+    let slow = format!(
+        "{after_exit} i=1; while [ $i -le 2 ]; do printf 'y%d\\n' $i >&2; sleep 2; \
+         i=$((i+1)); done) >/dev/null & exit 0"
+    );
     let started = Instant::now();
     let out = c
-        .exec(&target(), &writer("2", 2), options(started))
+        .exec(&target(), &slow, options(started))
         .expect("exec")
         .wait_with_output(Some(BOUND))
         .expect("the end");
     assert_eq!(out.status, ExitStatus::Code(0));
     assert_eq!(out.stdout, b"x");
-    assert!(started.elapsed() < window, "{:?}", started.elapsed());
+    assert_eq!(
+        out.stderr,
+        b"Zy1\n",
+        "{:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(
         fake.probes().len(),
         1,
         "no measured run checked the options"
     );
+}
+
+/// How many whole lines `y1`, `y2`, … follow the `Z` that starts `stderr`, with none missing
+/// or out of order; the last may be cut short. Panics otherwise.
+#[cfg(unix)]
+fn numbered_lines(stderr: &[u8]) -> usize {
+    let text = String::from_utf8_lossy(stderr);
+    let rest = text
+        .strip_prefix('Z')
+        .unwrap_or_else(|| panic!("no Z first: {text:?}"));
+    let mut lines: Vec<&str> = rest.split('\n').collect();
+    // What follows the last newline: empty, or the start of the next line.
+    let cut = lines.pop().unwrap_or_default();
+    for (i, line) in lines.iter().enumerate() {
+        assert_eq!(*line, format!("y{}", i + 1), "line {} of {text:?}", i + 1);
+    }
+    assert!(
+        format!("y{}", lines.len() + 1).starts_with(cut),
+        "the cut line {cut:?} of {text:?}"
+    );
+    lines.len()
 }
 
 #[test]
