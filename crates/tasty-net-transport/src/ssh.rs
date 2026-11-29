@@ -1439,6 +1439,38 @@ mod tunnel_key_tests {
         }
     }
 
+    /// A connect that returned an error made the channel when its socket has a peer: the
+    /// tunnel accepted the connection and closed it (macOS tells the connect's wait so as a
+    /// hang-up with no socket error). A socket that never connected keeps the error it is given.
+    #[test]
+    fn a_connect_error_on_a_socket_with_a_peer_goes_on_as_a_closed_channel() {
+        use std::io::Read;
+
+        let listener =
+            std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, u16::MIN)).expect("listener");
+        let addr = listener.local_addr().expect("listener address");
+        let (socket, _) = bind_loopback().expect("bind");
+        socket
+            .connect_timeout(&addr.into(), crate::LOCAL_CONNECT_TIMEOUT)
+            .expect("connect");
+        let (accepted, _) = listener.accept().expect("accept");
+        drop(accepted);
+        socket
+            .set_read_timeout(Some(crate::LOCAL_CONNECT_TIMEOUT))
+            .expect("read timeout");
+        let mut byte = [0u8; 1];
+        assert_eq!((&socket).read(&mut byte).expect("the end"), 0);
+        made_anyway(&socket, io::Error::other("no error set after POLLHUP"))
+            .expect("the channel was made");
+
+        // A socket that never connected has no peer: the error it is given goes out as it was.
+        let (unmade, _) = bind_loopback().expect("bind");
+        let given = io::Error::new(io::ErrorKind::TimedOut, "the connect this test gave up on");
+        let (kind, text) = (given.kind(), given.to_string());
+        let kept = made_anyway(&unmade, given).expect_err("no peer");
+        assert_eq!((kept.kind(), kept.to_string()), (kind, text));
+    }
+
     #[test]
     fn a_tunnel_is_shared_only_under_the_same_system_program() {
         let dir = std::env::temp_dir().join(format!(
