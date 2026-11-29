@@ -269,12 +269,19 @@ pub struct SshServer {
 
 impl SshServer {
     /// Starts OpenSSH, or the Rust server when OpenSSH cannot serve (see the module text).
-    /// Panics with `sshd=none` when neither comes up.
+    /// Panics with `sshd=none` when neither comes up. OpenSSH serves SFTP with
+    /// `Subsystem sftp internal-sftp`.
     pub fn start() -> Self {
+        Self::start_with(Sftp::Internal)
+    }
+
+    /// [`Self::start`] with the `sftp` subsystem `sftp` for OpenSSH (the Rust server has
+    /// none).
+    pub fn start_with(sftp: Sftp) -> Self {
         let choice = std::env::var("TASTY_NET_TEST_SSHD").unwrap_or_else(|_| "auto".into());
         let mut reasons = Vec::new();
         if choice == "auto" || choice == "openssh" {
-            match start_openssh() {
+            match start_openssh(&sftp) {
                 Ok(server) => {
                     if let Running::OpenSsh { child, path } = &server.running {
                         log(&format!(
@@ -317,6 +324,25 @@ impl SshServer {
             "sshd=none: no SSH server for the SSH integration tests ({})",
             reasons.join("; ")
         );
+    }
+
+    /// One `ssh` login of the test key that runs `echo` on the server, with `options` as `-o`
+    /// after the server's own, bounded as the server's checks: its exit status, stdout and
+    /// stderr (files `name.out` and `name.err` under `dir`).
+    pub fn run_ssh(
+        &self,
+        options: &[&str],
+        dir: &Path,
+        name: &str,
+    ) -> Result<(ExitStatus, String, String), String> {
+        let mut command = ssh_command(self);
+        for option in options {
+            command.arg("-o").arg(option);
+        }
+        command
+            .arg(self.destination())
+            .arg("echo tasty-net-login-ok");
+        run_bounded(command, dir, name, COMMAND_TIMEOUT)
     }
 
     /// The OpenSSH listener's PID; the Rust server runs in the test process.
@@ -554,9 +580,20 @@ fn find_sshd() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+/// What OpenSSH sshd serves as the `sftp` subsystem.
+#[derive(Clone)]
+pub enum Sftp {
+    /// `Subsystem sftp internal-sftp`: sshd's own SFTP server.
+    Internal,
+    /// No `Subsystem` line: sshd refuses the subsystem request.
+    None,
+    /// `Subsystem sftp <program>` (quoted).
+    Program(PathBuf),
+}
+
 /// The sshd config. `penalties` adds `PerSourcePenalties no` (OpenSSH 9.8 and later), which
 /// keeps sshd from refusing the test's quick reconnects from one address.
-fn sshd_config(dir: &Path, port: u16, penalties: bool) -> String {
+fn sshd_config(dir: &Path, port: u16, penalties: bool, sftp: &Sftp) -> String {
     let q = |name: &str| format!("\"{}\"", ssh_path(&dir.join(name)));
     let mut lines = vec![
         format!("Port {port}"),
@@ -571,6 +608,13 @@ fn sshd_config(dir: &Path, port: u16, penalties: bool) -> String {
         // The `env` names of the exec tests, as the test-only Rust server takes them.
         format!("AcceptEnv {}*", super::russh_server::ACCEPT_ENV),
     ];
+    match sftp {
+        Sftp::Internal => lines.push("Subsystem sftp internal-sftp".into()),
+        Sftp::None => {}
+        Sftp::Program(program) => {
+            lines.push(format!("Subsystem sftp \"{}\"", ssh_path(program)));
+        }
+    }
     if cfg!(unix) {
         lines.push(format!("PidFile {}", q("sshd.pid")));
         lines.push("UsePAM no".into());
@@ -581,7 +625,7 @@ fn sshd_config(dir: &Path, port: u16, penalties: bool) -> String {
     lines.join("\n") + "\n"
 }
 
-fn start_openssh() -> Result<SshServer, String> {
+fn start_openssh(sftp: &Sftp) -> Result<SshServer, String> {
     let sshd = find_sshd().ok_or("no sshd binary found")?;
     let user = current_user()?;
     let dir = TempDir::try_new("sshd")?;
@@ -596,7 +640,7 @@ fn start_openssh() -> Result<SshServer, String> {
     let mut last = String::new();
     for _ in 0..3 {
         let port = free_port()?;
-        let penalties = write_checked_config(&sshd, d, &config, port)?;
+        let penalties = write_checked_config(&sshd, d, &config, port, sftp)?;
         let log_path = d.join("sshd.log");
         let log_file = File::create(&log_path).map_err(|e| e.to_string())?;
         let mut child = openssh_command(&sshd)
@@ -645,10 +689,16 @@ fn start_openssh() -> Result<SshServer, String> {
 
 /// Writes the config and checks it with `sshd -t`. Drops `PerSourcePenalties` when this sshd
 /// does not know it. Returns whether the option stayed.
-fn write_checked_config(sshd: &Path, dir: &Path, config: &Path, port: u16) -> Result<bool, String> {
+fn write_checked_config(
+    sshd: &Path,
+    dir: &Path,
+    config: &Path,
+    port: u16,
+    sftp: &Sftp,
+) -> Result<bool, String> {
     let mut last = String::new();
     for penalties in [true, false] {
-        std::fs::write(config, sshd_config(dir, port, penalties))
+        std::fs::write(config, sshd_config(dir, port, penalties, sftp))
             .map_err(|e| format!("writing the sshd config: {e}"))?;
         let mut command = openssh_command(sshd);
         command.arg("-t").arg("-f").arg(config);

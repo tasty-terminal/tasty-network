@@ -75,6 +75,7 @@ write_config() {
         echo "PasswordAuthentication no"
         echo "KbdInteractiveAuthentication no"
         echo "AcceptEnv TASTY_EXEC_*"
+        echo "Subsystem sftp internal-sftp"
         case "$os" in
             MINGW* | MSYS* | CYGWIN*) ;;
             *)
