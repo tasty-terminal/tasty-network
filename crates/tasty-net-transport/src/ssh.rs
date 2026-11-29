@@ -559,6 +559,14 @@ impl Cancellable for OwnedTunnel {
     }
 }
 
+/// The error of a channel to a tunnel that ended.
+fn tunnel_gone() -> ConnectError {
+    ConnectError::Io(io::Error::new(
+        io::ErrorKind::NotConnected,
+        "the SSH tunnel is gone",
+    ))
+}
+
 /// Opens one loopback TCP channel through `tunnel`. The listener verdict is taken right
 /// before connecting, so it judges only this channel, and names the connection before it is
 /// made: the socket is bound to a loopback port first and the verdict names that address
@@ -581,6 +589,16 @@ fn open_through(
         return Err(ConnectError::Cancelled);
     }
     connected.map_err(ConnectError::Io)?;
+    // A tunnel that ended no longer holds its local port, and another process may have taken
+    // it and accepted this connection. Nothing is sent before this check; the socket closes
+    // with the error. The check stops most connections to an ended tunnel, not all: ssh closes
+    // its listener before it exits (and the embedded backend's accept task drops its listener
+    // before it counts as finished), so in the short time between the freed port and the end
+    // being visible, another user of the same OS that binds the port right then gets a
+    // connection that passes this check.
+    if !tunnel.is_alive() {
+        return Err(tunnel_gone());
+    }
     let stream = TcpStream::from(socket);
     let local = stream.local_addr();
     // Connected from another address than the one bound (not expected on any OS): the named
@@ -829,10 +847,7 @@ impl EndpointHandle for SshEndpoint {
             return Err(ConnectError::Cancelled);
         }
         if !self.hold.tunnel.is_alive() {
-            return Err(ConnectError::Io(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "the SSH tunnel is gone",
-            )));
+            return Err(tunnel_gone());
         }
         open_through(&self.hold, cancel)
     }
@@ -1249,5 +1264,133 @@ mod discovery_error_tests {
         if let Err(e) = std::fs::remove_dir_all(&dir) {
             eprintln!("could not remove {}: {e}", dir.display());
         }
+    }
+}
+
+/// A channel to a tunnel that ended between the check before the channel and its connect
+/// (docs/design/threat-model.md T2).
+#[cfg(all(test, unix, feature = "system-ssh"))]
+mod ended_tunnel_tests {
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::time::Instant;
+
+    use super::*;
+
+    const FAKE_ARGS_ENV: &str = "TASTY_NET_TRANSPORT_FAKE_SSH_ARGS";
+    const FAKE_ENTRY: &str = "ssh::ended_tunnel_tests::fake_ssh_entry";
+
+    /// In fake mode (the env var is set) this acts as an `ssh -N -L` that listens and writes
+    /// ssh's listening and ready lines but accepts nothing, until it is killed. In a normal test run it
+    /// returns at once.
+    #[test]
+    fn fake_ssh_entry() {
+        let Ok(args) = std::env::var(FAKE_ARGS_ENV) else {
+            return;
+        };
+        let words: Vec<&str> = args.split_whitespace().collect();
+        let spec = words
+            .iter()
+            .position(|w| *w == "-L")
+            .and_then(|i| words.get(i + 1))
+            .expect("-L spec");
+        let local: u16 = spec
+            .split(':')
+            .nth(1)
+            .and_then(|p| p.parse().ok())
+            .expect("local port");
+        eprintln!("debug1: Local forwarding listening on 127.0.0.1 port {local}.");
+        let _listener = TcpListener::bind(("127.0.0.1", local)).expect("bind");
+        eprintln!("debug1: Entering interactive session.");
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
+    /// A file this test made, removed when the test ends, a failed one too.
+    struct Removed(PathBuf);
+
+    impl Drop for Removed {
+        fn drop(&mut self) {
+            if let Err(e) = std::fs::remove_file(&self.0) {
+                eprintln!("could not remove {}: {e}", self.0.display());
+            }
+        }
+    }
+
+    /// Writes the fake ssh script with a separate `sh`, so this process never holds a write
+    /// fd a child of another test thread could inherit (running it would fail with ETXTBSY).
+    fn fake_ssh(path: &Path) {
+        let exe = std::env::current_exe().expect("test binary path");
+        let script = format!(
+            "#!/bin/sh\n{FAKE_ARGS_ENV}=\"$*\"\nexport {FAKE_ARGS_ENV}\n\
+             exec '{}' {FAKE_ENTRY} --exact --nocapture --test-threads=1 >/dev/null\n",
+            exe.display()
+        );
+        let status = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "printf '%s' \"$1\" > \"$2\" && chmod 700 \"$2\"",
+                "sh",
+            ])
+            .arg(script)
+            .arg(path)
+            .status()
+            .expect("sh");
+        assert!(status.success(), "writing {} failed", path.display());
+    }
+
+    /// The tunnel's ssh ends after the check a channel makes before it opens, and another
+    /// process takes the local port: the channel's connect reaches that process. The channel
+    /// fails as one to an ended tunnel, and the other process reads nothing from it (the
+    /// handshake, with the token, never starts).
+    #[test]
+    fn a_channel_to_a_tunnel_that_ended_meanwhile_sends_nothing() {
+        let script = std::env::temp_dir().join(format!(
+            "tasty-net-transport-ended-tunnel-{}",
+            std::process::id()
+        ));
+        fake_ssh(&script);
+        let script = Removed(script);
+        let launcher = SshLauncher::new(&script.0);
+        let tunnel = SshTunnel::establish(&launcher, &SshTarget::parse("fake-host"), 4100)
+            .expect("the fake ssh says it listens");
+        let port = tunnel.local_port();
+        let tunnel = Arc::new(tunnel);
+        let hold = Arc::new(TunnelHold {
+            ssh: tunnel_info(tunnel.backend(), &tunnel),
+            tunnel: Arc::clone(&tunnel),
+            entry: None,
+        });
+        // The check before the channel passed while ssh ran; now it ends and the port is free.
+        assert!(hold.tunnel.is_alive());
+        tunnel.terminate_and_reap().expect("reaped");
+        let other = TcpListener::bind(("127.0.0.1", port)).expect("take the freed port");
+
+        let opened = open_through(&hold, &AttemptCancel::new());
+        match opened {
+            Err(ConnectError::Io(e)) if e.kind() == io::ErrorKind::NotConnected => {}
+            Err(e) => panic!("unexpected error: {e}"),
+            Ok(_) => panic!("a channel opened on a tunnel that ended"),
+        }
+        other.set_nonblocking(true).expect("nonblocking");
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut conn = loop {
+            match other.accept() {
+                Ok((conn, _)) => break conn,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("the connect did not reach the other listener: {e}"),
+            }
+        };
+        conn.set_nonblocking(false).expect("blocking");
+        conn.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let mut got = Vec::new();
+        match conn.read_to_end(&mut got) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+            Err(e) => panic!("reading what the channel sent: {e}"),
+        }
+        assert!(got.is_empty(), "the channel sent {} bytes", got.len());
     }
 }
