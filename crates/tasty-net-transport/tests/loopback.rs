@@ -20,7 +20,9 @@ use tasty_net_transport::{
     dial_request, read_first_line,
 };
 
-use common::{client, echo_server, echo_server_reporting, key, timeouts, token};
+use common::{client, echo_server, echo_server_reporting, echo_server_with, key, timeouts, token};
+use tasty_net_transport::LinkTimeouts;
+use tasty_net_transport::settings::SettingValue;
 
 /// Plain loopback TCP to one address, with the token the test hands it.
 struct Loopback {
@@ -192,6 +194,86 @@ fn accepted_loopback_channels_are_ssh_inbound_entries() {
             .iter()
             .all(|i| i.state == ConnectionState::Disconnected && i.links.is_empty())
     });
+}
+
+/// The values of an accepted loopback channel's entry carry their true sources, on every OS
+/// (an `ssh_inbound` entry needs no ssh): a value given with the value of its default is
+/// `configured`, one not given is `default`, and the Ping interval the link runs with names the
+/// value that gave it. Both ends run a 600 ms read timeout with the default 5 s Ping interval:
+/// the link stays up through a quiet second only because the Pings go every 100 ms.
+#[test]
+fn an_accepted_entry_shows_where_each_value_came_from() {
+    let short = LinkTimeouts::new()
+        .with_read_timeout(Duration::from_millis(600))
+        // The value of the default, given.
+        .with_write_timeout(Duration::from_secs(30));
+    let table = ConnectionTable::default();
+    let server = echo_server_with(token('a'), Some(table.clone()), |config| {
+        config.with_timeouts(short).with_max_handshakes(64)
+    });
+    let transport = Loopback {
+        addr: server.addr,
+        token: token('a'),
+    };
+    let cancel = AttemptCancel::new();
+    let conn = transport.connect(&(), &cancel).expect("connect");
+    let mut link = dial_handshake(
+        conn,
+        &client().with_timeouts(short),
+        Holder::Dialer,
+        None,
+        &cancel,
+    )
+    .expect("handshake");
+    wait_for(&table, "the link's entry", |e| {
+        e.len() == 1 && e[0].state == ConnectionState::Connected
+    });
+    let entry = table.connections().remove(0);
+    let shown = |key: &str| {
+        let setting = entry
+            .applied
+            .iter()
+            .find(|s| s.key == key)
+            .unwrap_or_else(|| panic!("{key} is not applied: {:#?}", entry.applied));
+        (setting.value, setting.source.as_str())
+    };
+    let time = SettingValue::Duration;
+    assert_eq!(
+        shown("link.read_timeout"),
+        (time(Duration::from_millis(600)), "configured")
+    );
+    assert_eq!(
+        shown("link.write_timeout"),
+        (time(Duration::from_secs(30)), "configured")
+    );
+    assert_eq!(
+        shown("link.heartbeat_interval"),
+        (time(Duration::from_secs(5)), "default")
+    );
+    assert_eq!(
+        shown("link.heartbeat_effective_interval"),
+        (time(Duration::from_millis(100)), "configured"),
+        "a sixth of the configured read timeout"
+    );
+    assert_eq!(shown("link.handshake_timeout").1, "default");
+    assert_eq!(
+        shown("accept.max_handshakes"),
+        (SettingValue::Count(64), "configured")
+    );
+    assert_eq!(
+        shown("accept.proposal_poll"),
+        (time(Duration::from_millis(50)), "default")
+    );
+    assert_eq!(entry.links[0].applied, entry.applied[..7].to_vec());
+
+    // Quiet for well over the read timeout: the Pings keep both ends reading.
+    let (mut reader, writer) = link.take_ordered().expect("ordered");
+    std::thread::sleep(Duration::from_millis(1500));
+    writer
+        .write_frame(StreamTag::Data, b"after the quiet")
+        .expect("write");
+    let frame = reader.read_frame().expect("echo");
+    assert_eq!(frame.payload, b"after the quiet");
 }
 
 #[test]

@@ -171,6 +171,25 @@ mod tests {
         drop(a);
     }
 
+    /// The interval asked for counts when it is shorter than a sixth of the read timeout: a
+    /// 60 s read timeout with a 100 ms interval sends Pings every 100 ms.
+    #[test]
+    fn a_configured_interval_paces_the_pings() {
+        let (a, mut b) = memory_channel_pair();
+        let a = a
+            .framed(&ChannelConfig {
+                heartbeat_interval: Duration::from_millis(100),
+                ..config(HeartbeatPolicy::WhenIdle, Duration::from_secs(60))
+            })
+            .expect("framed");
+        let tags = raw_tags_until(&mut b, Instant::now() + Duration::from_millis(550));
+        assert!(
+            tags.iter().filter(|t| **t == StreamTag::Ping).count() >= 2,
+            "{tags:?}"
+        );
+        drop(a);
+    }
+
     /// Waits until `from + pause` by checking the clock and yielding, not by a timed sleep.
     /// The macOS CI runner left the writer of this test quiet for 86 to 178 ms where it
     /// meant one write every 20 ms. Its log keeps only the largest of the measured gaps, so
