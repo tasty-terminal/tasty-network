@@ -24,13 +24,12 @@ pub fn token(c: char) -> ConnectionToken {
 }
 
 pub fn timeouts() -> LinkTimeouts {
-    LinkTimeouts {
-        read_timeout: Duration::from_secs(10),
-        write_timeout: Duration::from_secs(10),
-        handshake_timeout: Duration::from_secs(10),
-        role_proposal_timeout: Duration::from_millis(500),
-        drain_cap: Duration::from_millis(500),
-    }
+    LinkTimeouts::new()
+        .with_read_timeout(Duration::from_secs(10))
+        .with_write_timeout(Duration::from_secs(10))
+        .with_handshake_timeout(Duration::from_secs(10))
+        .with_role_proposal_timeout(Duration::from_millis(500))
+        .with_drain_cap(Duration::from_millis(500))
 }
 
 pub fn client() -> DialConfig {

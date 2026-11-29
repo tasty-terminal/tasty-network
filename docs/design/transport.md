@@ -70,11 +70,11 @@ bulk 채널은 전송 구조상 언제나 부모 링크의 dialer가 열고 acce
 
 ## heartbeat와 읽기 시간 제한
 
-- 읽기 시간 제한은 링크마다 정한다. `LinkTimeouts { read_timeout, write_timeout, handshake_timeout, role_proposal_timeout, drain_cap }`를 `dial_handshake`·`accept_handshake`에 넘긴다. 기본 `read_timeout`은 `HEARTBEAT_TIMEOUT`(30초)이다. tasty는 새 연결마다 설정값을 읽어 넘긴다(`tasty:src/app/attach_heartbeat.rs`). 시험은 짧은 값을 넘긴다.
+- 읽기 시간 제한은 링크마다 정한다. `LinkTimeouts`(값은 아래 "전송 설정값"의 `link.*`)를 `DialConfig::with_timeouts`·`AcceptConfig::with_timeouts`로 handshake에 넘긴다. 기본 `link.read_timeout`은 30초다. tasty는 새 연결마다 설정값을 읽어 넘긴다(`tasty:src/app/attach_heartbeat.rs`). 시험은 짧은 값을 넘긴다.
 - Ping 송신 정책은 연결 쪽마다 고른다(`tasty:docs/dev-guide/attach-behavior.md` "연결 생존 확인 (read timeout + heartbeat)").
-  - `HeartbeatPolicy::WhenIdle`: 송신이 `HEARTBEAT_INTERVAL` 동안 조용할 때만 Ping을 보낸다. tasty 서버 write 스레드의 동작이다.
-  - `HeartbeatPolicy::Periodic`: 트래픽과 관계없이 `HEARTBEAT_INTERVAL`마다 보낸다. tasty GUI·CLI 클라이언트의 동작이다.
-  - 실제 간격은 `HEARTBEAT_INTERVAL`(5초)과 `read_timeout`의 6분의 1 중 짧은 쪽이다. 시험처럼 `read_timeout`을 짧게 준 링크에서도 상대의 시간 제한보다 Ping이 먼저 간다.
+  - `HeartbeatPolicy::WhenIdle`: 송신이 Ping 간격 동안 조용할 때만 Ping을 보낸다. tasty 서버 write 스레드의 동작이다.
+  - `HeartbeatPolicy::Periodic`: 트래픽과 관계없이 Ping 간격마다 보낸다. tasty GUI·CLI 클라이언트의 동작이다.
+  - 실제 간격은 `link.heartbeat_interval`(기본 5초)과 `link.read_timeout`의 6분의 1 중 짧은 쪽이고 1 ms보다 짧지 않다. 시험처럼 `read_timeout`을 짧게 준 링크에서도 상대의 시간 제한보다 Ping이 먼저 간다. 연결 목록의 `applied`가 이 값을 `link.heartbeat_effective_interval`로 보인다(아래 "전송 설정값").
 - 채널마다 따로 돈다. bulk 채널도 자기 Ping과 시간 제한을 가진다.
 - Ping 송신과 읽기 시간 제한은 성공 ACK 직후부터 양쪽 모두 시작한다. 첫 도메인 프레임(descriptor, 첫 요청 등)이 heartbeat 주기보다 늦어도 연결이 끊기지 않게 하기 위해서다. `ChannelReader`는 Ping을 받아 시간 제한만 갱신하고 소비자에게 넘기지 않는다(지금 tasty client reader도 Ping을 건너뛴다, `tasty:crates/tasty-remote/src/transport.rs`). 그래서 Ping은 O2(첫 Control은 descriptor)나 상태 표의 "첫 도메인 프레임" 규칙에 들어가지 않는다.
 - 시간 제한은 소켓 읽기 시간 제한이라 프레임 일부를 읽은 뒤에도 만료될 수 있다(`tasty:crates/tasty-ipc/src/stream/read_failure.rs` 주석). 시간 초과뿐 아니라 어떤 읽기 실패든 헤더나 payload 일부를 이미 소비했을 수 있다(`tasty:crates/tasty-ipc/src/stream.rs` `read_frame` 주석). 그래서 한 번 읽기 실패가 난 `ChannelReader`는 종류와 관계없이 이후 읽기도 같은 실패를 돌려준다. 같은 채널에서 다시 읽어 프레임 경계를 잃는 일을 막는다.
@@ -159,6 +159,23 @@ P2P에서 두 endpoint 사이의 QUIC 연결 하나를 그 위의 모든 링크�
 - 부모 링크가 끝나면(정상 종료든 강제 종료든) 그 링크의 진행 중 bulk 채널은 이 레포가 닫는다. 터널은 다른 채널이 쓰고 있으면 남는다. P2P도 같게 맞춘다(위 표). bulk가 부모보다 오래 살지 않는다는 규칙은 두 전송에 같다([handshake v2](handshake.md) "bulk 자격").
 - 언제 다시 거는지(backoff 간격, 포기 조건, 거절 사유별 재시도 여부)는 소비자가 정한다. 이 레포는 `tasty-net-ssh`의 `Backoff`와 거절 사유 enum, 그리고 그 결정을 설정값으로 맡길 수 있는 선택지 `Redialer`(아래 "보관 상한과 재연결 도우미")를 준다. 인증 거절(`TokenInvalid` 등)은 다시 걸어도 같은 결과이므로 소비자가 재시도하지 않게 거절 사유에 `is_retryable()`을 둔다.
 - 다시 걸 때는 포트 발견부터 새로 하고, 발견 결과로 공유 키를 다시 만든다. 원격 인스턴스가 다시 시작하면 포트가 바뀌기 때문이다(`tasty:src/app/auto_attach.rs` `resolve_endpoint`).
+
+## 전송 설정값
+
+`tasty-net-transport`의 시간·횟수·상한은 [크레이트 구성](crates.md#설정값-규칙)의 규칙을 따른다. 기본값의 원천은 코드의 기본값 표 하나다(`tasty_net_transport::settings::DEFAULTS`). 시험이 아래 표와 "보관 상한과 재연결 도우미"·"P2P 받는 쪽 대기 상한" 표를 읽어 코드와 키·값을 대조한다([CI와 시험 환경](testing.md#설정값-시험)). heartbeat 간격과 기본 읽기 시간 제한은 `tasty-net-frame`의 상수였던 것을 이 표로 옮겼다. 그 값을 쓰는 곳이 transport의 heartbeat 송수신과 `LinkTimeouts`이기 때문이다. 아래 표 범위 칸의 하한(0은 1 ms)과 상한은 실행값이다. getter와 `settings()`, 연결 목록의 `applied`도 준 값이 아니라 그 실행값을 보이고, 출처는 준 그대로 `configured`다.
+
+- 바꾸기: `link.*`는 `LinkTimeouts::new().with_read_timeout(…)`처럼 값마다 `with_*`로 주고 `DialConfig::with_timeouts`·`AcceptConfig::with_timeouts`에 넘긴다. 주지 않은 값은 기본값이다.
+- 조회: `LinkTimeouts::settings()`가 `{key, value, source}`를 돌려준다. `with_*`로 준 값만 `configured`이고, 기본값과 같은 값을 준 경우도 `configured`다. 연결 목록 항목과 링크 행의 `applied`에 같은 값이 실리고, 그 뒤에 링크가 실제로 쓰는 Ping 간격 `link.heartbeat_effective_interval`이 붙는다. 그 값은 `link.heartbeat_interval`과 `link.read_timeout`의 6분의 1 중 짧은 쪽(1 ms 하한)이고, 출처는 그 값을 정한 키의 출처다. 이 키는 설정이 아니라 표에 없다.
+- 범위: 링크가 기한을 계산하는 `link.*` 시간 값(handshake, 역할 제안, 읽기·쓰기 시간 제한, `link.drain_cap`)은 지금 시각에 더할 수 있어야 한다. 넘으면 handshake가 `InvalidTimeouts`로 거절한다(`link.handshake_timeout`은 `link.role_proposal_timeout`을 더한 값으로 본다). 읽기·쓰기 시간 제한 0은 소켓 API에서 "제한 없음"이라 1 ms로 쓴다. 그 밖의 값은 이 검사를 받지 않고 아래 표의 범위 칸대로 돈다.
+
+| 키 | 기본 | 범위 | 근거 |
+|---|---|---|---|
+| `link.read_timeout` | 30 s | 0 이상(0은 1 ms) | 채널마다의 읽기 시간 제한. 기본 Ping 간격의 여섯 배라 짧은 멈춤이나 흔들림을 상대가 사라진 것으로 보지 않는다 |
+| `link.write_timeout` | 30 s | 0 이상(0은 1 ms) | 블로킹 쓰기 하나의 상한. 읽기 시간 제한과 같게 해 막힌 쓰기도 같은 무렵 끝난다 |
+| `link.heartbeat_interval` | 5 s | 0 이상(실제 간격은 1 ms 이상) | 바라는 Ping 간격. 상대의 기본 읽기 시간 제한 30 s 안에 여섯 번 간다. 실제 간격은 위 "조회"의 유효값이다 |
+| `link.handshake_timeout` | 10 s | 0 이상 | 메시지 1부터 ACK까지. 역할 반전 승인 대기는 빼고 센다. 서명·토큰 확인은 짧고, 느린 망에서도 몇 번의 왕복이 들어간다 |
+| `link.role_proposal_timeout` | 60 s | 0 이상 | 받는 쪽이 소비자의 역할 반전 승인을 기다리는 시간. 사람이 승인 창을 보고 답할 시간이다 |
+| `link.drain_cap` | 2 s | 0 이상 | writer가 reader의 끝을 기다리는 안전 상한(위 "종료 순서"). P2P에서 받는 쪽이 dialer의 종료를 기다리는 시간과, 채널 링크가 서기 전 스트림의 종료 대기도 이 기본값이다 |
 
 ## SSH 크레이트 설정값
 
@@ -374,7 +391,7 @@ ACK 뒤 순서 채널의 첫 Control(descriptor, O2)은 언제나 workspace 제�
 
 - backoff는 새 항목이 `connected`가 되면 처음 간격으로 돌아간다(`Backoff::reset`과 같다). 다시 거는 대상이 아닌 끊김(사용자가 끊음, 상대가 강제로 끊음, `is_retryable()`이 false)에는 `Redialer`가 움직이지 않는다.
 - 조회: 위 값은 `ConnectionTable::settings()`와 `Redialer::settings()`가 `{key, value, source}`로 돌려준다. 바꾸기는 `ConnectionTableConfig`·`RedialerConfig`로 준다. 이 값들은 [크레이트 구성](crates.md#설정값-규칙)의 규칙을 처음부터 따른다. transport의 나머지 기존 상수는 그 규칙의 후속 작업 대상이다.
-- 항목의 `applied`에서 `LinkTimeouts` 값의 키는 `link.read_timeout`·`link.write_timeout`·`link.handshake_timeout`·`link.role_proposal_timeout`·`link.drain_cap`이다. `LinkTimeouts`는 값마다 출처를 들고 있지 않으므로 `LinkTimeouts::default()`와 다른 값을 `configured`로 보인다.
+- 항목의 `applied`에서 `LinkTimeouts` 값의 키는 `link.*`이고, 출처와 유효 Ping 간격은 위 "전송 설정값"을 따른다.
 
 ### 토폴로지와의 관계
 

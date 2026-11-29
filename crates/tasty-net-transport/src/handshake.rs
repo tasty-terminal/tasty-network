@@ -731,10 +731,10 @@ fn dial_open_registered(
     cancel: &AttemptCancel,
 ) -> Result<Dialed, HandshakeError> {
     config.timeouts.check()?;
-    let mut wait = config.timeouts.handshake_timeout;
+    let mut wait = config.timeouts.handshake_timeout();
     if holder == Some(Holder::Acceptor) {
         wait = wait
-            .checked_add(config.timeouts.role_proposal_timeout)
+            .checked_add(config.timeouts.role_proposal_timeout())
             .ok_or(HandshakeError::InvalidTimeouts)?;
     }
     let kind = ch.kind();
@@ -1061,7 +1061,7 @@ pub(crate) fn dial_bulk(link: &Link, ext: Option<&str>) -> Result<BulkChannel, H
     let config = &bulk.config;
     let mut io = Io {
         ch: &mut ch,
-        deadline: deadline_after(config.timeouts.handshake_timeout)?,
+        deadline: deadline_after(config.timeouts.handshake_timeout())?,
         cancel: &cancel,
     };
     let token = match &bulk.auth {
@@ -1181,7 +1181,7 @@ fn accept_ssh(
         .register_channel(ch.control())
         .map_err(|_| HandshakeError::Cancelled)?;
     config.timeouts.check()?;
-    let deadline = deadline_after(config.timeouts.handshake_timeout)?;
+    let deadline = deadline_after(config.timeouts.handshake_timeout())?;
     let permit = take_permit(&mut ch, deadline, config, cancel)?;
     accept_on(
         ch,
@@ -1226,7 +1226,7 @@ fn take_permit(
                 deadline,
                 cancel,
             };
-            Err(io.refuse(RejectReason::Busy, None, config.timeouts.drain_cap))
+            Err(io.refuse(RejectReason::Busy, None, config.timeouts.drain_cap()))
         }
     }
 }
@@ -1261,7 +1261,7 @@ fn accept_p2p(
     entry: Option<EntryRef>,
 ) -> Result<Accepted, HandshakeError> {
     config.timeouts.check()?;
-    let deadline = deadline_after(config.timeouts.handshake_timeout)?;
+    let deadline = deadline_after(config.timeouts.handshake_timeout())?;
     // The first-line read is under the cancel and the concurrent-handshake limit too.
     let registration = cancel
         .register_channel(channel.control())
@@ -1275,7 +1275,7 @@ fn accept_p2p(
                 deadline,
                 cancel,
             };
-            return Err(io.refuse(RejectReason::Malformed, None, config.timeouts.drain_cap));
+            return Err(io.refuse(RejectReason::Malformed, None, config.timeouts.drain_cap()));
         }
         // A read error can carry the peer's words, and so the token this end expects: it
         // is masked after the cancel and the close code are told apart.
@@ -1352,7 +1352,7 @@ fn accept_checked(
     secrets: &mut Secrets,
 ) -> Result<Accepted, HandshakeError> {
     let cancel = started.cancel;
-    let linger = config.timeouts.drain_cap;
+    let linger = config.timeouts.drain_cap();
     // An SSH entry is the channel's own and ends with it; a P2P entry is the QUIC
     // connection's, which carries the parent link of a bulk channel too.
     let own_entry = matches!(path, Path::Ssh);
@@ -1516,7 +1516,7 @@ fn accept_checked(
                     &mut io,
                     handler,
                     &peer,
-                    config.timeouts.role_proposal_timeout,
+                    config.timeouts.role_proposal_timeout(),
                 )?;
                 // The wait is not part of the handshake timeout.
                 io.deadline = io
@@ -1827,7 +1827,7 @@ fn accept_bulk(
     config: &AcceptConfig,
     secrets: &Secrets,
 ) -> Result<AcceptedBulk, HandshakeError> {
-    let linger = config.timeouts.drain_cap;
+    let linger = config.timeouts.drain_cap();
     // 8. the credential names a live parent of the same path (and P2P connection).
     let parent = config.bulk.find(&credential).filter(|parent| match path {
         Path::Ssh => parent.scope.is_none(),

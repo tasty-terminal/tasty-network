@@ -51,13 +51,12 @@ fn key(n: u8) -> DeviceKey {
 }
 
 fn timeouts() -> LinkTimeouts {
-    LinkTimeouts {
-        read_timeout: Duration::from_secs(5),
-        write_timeout: Duration::from_secs(5),
-        handshake_timeout: Duration::from_secs(5),
-        role_proposal_timeout: Duration::from_millis(500),
-        drain_cap: Duration::from_millis(300),
-    }
+    LinkTimeouts::new()
+        .with_read_timeout(Duration::from_secs(5))
+        .with_write_timeout(Duration::from_secs(5))
+        .with_handshake_timeout(Duration::from_secs(5))
+        .with_role_proposal_timeout(Duration::from_millis(500))
+        .with_drain_cap(Duration::from_millis(300))
 }
 
 fn dialer() -> DialConfig {
@@ -827,10 +826,7 @@ fn a_framing_failure_after_the_ack_is_masked() {
             .expect("connect"),
         endpoint: crate::transport::Endpoint::new(Arc::clone(handle) as _),
     };
-    let dial = dialer().with_timeouts(LinkTimeouts {
-        read_timeout: FRAMING_READ_TIMEOUT,
-        ..timeouts()
-    });
+    let dial = dialer().with_timeouts(timeouts().with_read_timeout(FRAMING_READ_TIMEOUT));
     let cancel = AttemptCancel::new();
     handle.fail_with(Some(format!("revoked {}", hex().to_uppercase())));
     let attach = dial_handshake(connection(&handle), &dial, Holder::Dialer, None, &cancel)
@@ -2200,10 +2196,7 @@ impl crate::transport::EndpointHandle for BreakableEndpoint {
 /// Timeouts whose heartbeat sends no Ping while a test runs (a Ping that failed first would
 /// fail the frame write with its own fixed text).
 fn quiet_timeouts() -> LinkTimeouts {
-    LinkTimeouts {
-        read_timeout: Duration::from_secs(60),
-        ..timeouts()
-    }
+    timeouts().with_read_timeout(Duration::from_secs(60))
 }
 
 /// A transport that puts the peer's close words in its errors as text, under an established

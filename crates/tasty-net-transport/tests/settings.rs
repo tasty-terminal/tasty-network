@@ -1,5 +1,5 @@
-//! The settings of the connection table, the redialer and the P2P listener
-//! (docs/design/crates.md "설정값 규칙", docs/design/testing.md "설정값 시험").
+//! The settings of this crate: the link timeouts, the connection table, the redialer and the
+//! P2P listener (docs/design/crates.md "설정값 규칙", docs/design/testing.md "설정값 시험").
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -9,14 +9,19 @@ use std::time::Duration;
 use tasty_net_transport::settings::{DEFAULTS, Setting, SettingSource, SettingValue};
 use tasty_net_transport::{
     AcceptConfig, ConnectionTable, ConnectionTableConfig, DomainAccept, DomainPolicy, DomainReject,
-    P2pListener, P2pListenerConfig, Redialer, RedialerConfig,
+    LinkTimeouts, P2pListener, P2pListenerConfig, Redialer, RedialerConfig,
 };
 
-/// Every setting the connection table, a redialer and a P2P listener show.
-fn shown(table: &ConnectionTable, redialer: &Redialer, listener: &P2pListener) -> Vec<Setting> {
-    table
-        .settings()
+/// Every setting the link timeouts, the connection table, a redialer and a P2P listener show.
+fn shown(
+    link: &LinkTimeouts,
+    table: &ConnectionTable,
+    redialer: &Redialer,
+    listener: &P2pListener,
+) -> Vec<Setting> {
+    link.settings()
         .into_iter()
+        .chain(table.settings())
         .chain(redialer.settings())
         .chain(listener.settings())
         .collect()
@@ -59,20 +64,35 @@ fn settings_list_matches_query() {
     let table = ConnectionTable::default();
     let redialer = Redialer::new(&table, RedialerConfig::new()).expect("defaults");
     let untouched = listener(1, P2pListenerConfig::new()).expect("defaults");
+    let link = LinkTimeouts::new();
     let listed: Vec<_> = DEFAULTS.iter().map(|d| (d.key, d.value)).collect();
-    let queried: Vec<_> = shown(&table, &redialer, &untouched)
+    let queried: Vec<_> = shown(&link, &table, &redialer, &untouched)
         .iter()
         .map(|s| (s.key, s.value))
         .collect();
     assert_eq!(queried, listed);
     assert!(
-        shown(&table, &redialer, &untouched)
+        shown(&link, &table, &redialer, &untouched)
             .iter()
             .all(|s| s.source == SettingSource::Default)
     );
+    assert_eq!(link, LinkTimeouts::default());
 
-    // Each value given: that key is configured with the value, the others stay default.
-    let given: [(&str, SettingValue); 5] = [
+    // Each value given: that key is configured with the value, the others stay default. A
+    // value equal to its default is configured too (link.handshake_timeout).
+    let given: [(&str, SettingValue); 8] = [
+        (
+            "link.read_timeout",
+            SettingValue::Duration(Duration::from_millis(600)),
+        ),
+        (
+            "link.heartbeat_interval",
+            SettingValue::Duration(Duration::from_secs(2)),
+        ),
+        (
+            "link.handshake_timeout",
+            SettingValue::Duration(Duration::from_secs(10)),
+        ),
         ("connections.history_limit", SettingValue::Count(4)),
         ("connections.event_queue_limit", SettingValue::Count(9)),
         (
@@ -96,7 +116,28 @@ fn settings_list_matches_query() {
     let listener_config = P2pListenerConfig::new().with_queue_limit(3);
     assert_eq!(listener_config.queue_limit(), 3);
     let given_listener = listener(2, listener_config).expect("valid");
-    let queried = shown(&table, &redialer, &given_listener);
+    let link = LinkTimeouts::new()
+        .with_read_timeout(Duration::from_millis(600))
+        .with_heartbeat_interval(Duration::from_secs(2))
+        .with_handshake_timeout(Duration::from_secs(10));
+    assert_eq!(link.read_timeout(), Duration::from_millis(600));
+    assert_eq!(
+        link.handshake_timeout(),
+        LinkTimeouts::new().handshake_timeout(),
+        "the same value as the default"
+    );
+    assert_ne!(
+        link,
+        link.with_handshake_timeout(Duration::from_secs(11)),
+        "a given value is part of the value"
+    );
+    assert_eq!(link.write_timeout(), Duration::from_secs(30), "not given");
+    // A sixth of the read timeout is shorter than the interval asked for.
+    assert_eq!(
+        link.effective_heartbeat_interval(),
+        Duration::from_millis(100)
+    );
+    let queried = shown(&link, &table, &redialer, &given_listener);
     assert_eq!(
         queried.iter().map(|s| s.key).collect::<Vec<_>>(),
         DEFAULTS.iter().map(|d| d.key).collect::<Vec<_>>()
@@ -175,7 +216,8 @@ fn table_rows(doc: &str, heading: &str) -> Vec<(String, String)> {
 fn defaults_match_design_tables() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/design/transport.md");
     let doc = std::fs::read_to_string(&path).expect("docs/design/transport.md");
-    let mut rows = table_rows(&doc, "### 보관 상한과 재연결 도우미");
+    let mut rows = table_rows(&doc, "## 전송 설정값");
+    rows.extend(table_rows(&doc, "### 보관 상한과 재연결 도우미"));
     rows.extend(table_rows(&doc, "### P2P 받는 쪽 대기 상한"));
     assert_eq!(
         rows.iter()

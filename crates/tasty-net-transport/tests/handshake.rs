@@ -32,13 +32,12 @@ fn token(c: char) -> ConnectionToken {
 }
 
 fn timeouts() -> LinkTimeouts {
-    LinkTimeouts {
-        read_timeout: Duration::from_secs(5),
-        write_timeout: Duration::from_secs(5),
-        handshake_timeout: Duration::from_secs(5),
-        role_proposal_timeout: Duration::from_millis(500),
-        drain_cap: Duration::from_millis(300),
-    }
+    LinkTimeouts::new()
+        .with_read_timeout(Duration::from_secs(5))
+        .with_write_timeout(Duration::from_secs(5))
+        .with_handshake_timeout(Duration::from_secs(5))
+        .with_role_proposal_timeout(Duration::from_millis(500))
+        .with_drain_cap(Duration::from_millis(300))
 }
 
 /// A domain check that counts its calls, refuses `target` together with `target_workspace`,
@@ -1059,10 +1058,8 @@ fn a_silent_peer_times_out_the_handshake() {
     let conn = transport
         .connect(&(), &AttemptCancel::new())
         .expect("connect");
-    let config = client(1, "d").with_timeouts(LinkTimeouts {
-        handshake_timeout: Duration::from_millis(200),
-        ..timeouts()
-    });
+    let config =
+        client(1, "d").with_timeouts(timeouts().with_handshake_timeout(Duration::from_millis(200)));
     let result = dial_handshake(conn, &config, Holder::Dialer, None, &AttemptCancel::new());
     assert!(
         matches!(result, Err(HandshakeError::TimedOut)),
@@ -1306,10 +1303,7 @@ fn a_dialer_does_not_send_a_line_over_the_limit() {
 
 #[test]
 fn a_timeout_too_large_for_a_deadline_is_a_configuration_error() {
-    let huge = LinkTimeouts {
-        handshake_timeout: Duration::MAX,
-        ..timeouts()
-    };
+    let huge = timeouts().with_handshake_timeout(Duration::MAX);
     let (transport, _listener) = pair(Some(token('a')));
     let conn = transport
         .connect(&(), &AttemptCancel::new())
@@ -1338,10 +1332,7 @@ fn a_timeout_too_large_for_a_deadline_is_a_configuration_error() {
 /// instead of turning into a read without a limit.
 #[test]
 fn a_read_timeout_too_large_for_a_deadline_is_a_configuration_error() {
-    let huge = LinkTimeouts {
-        read_timeout: Duration::MAX,
-        ..timeouts()
-    };
+    let huge = timeouts().with_read_timeout(Duration::MAX);
     let (transport, _listener) = pair(Some(token('a')));
     let conn = transport
         .connect(&(), &AttemptCancel::new())
@@ -1373,10 +1364,7 @@ fn a_frame_that_completes_after_the_deadline_is_not_taken() {
     let policy = Arc::new(TestPolicy::default());
     let config = AcceptConfig::new(key(2), "acceptor-1", Some(token('a')), policy.clone())
         .expect("instance ID")
-        .with_timeouts(LinkTimeouts {
-            handshake_timeout: Duration::from_millis(300),
-            ..timeouts()
-        });
+        .with_timeouts(timeouts().with_handshake_timeout(Duration::from_millis(300)));
     let (transport, listener) = pair(None);
     let acceptor = accept_one(listener, config);
     let mut conn = transport

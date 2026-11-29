@@ -310,8 +310,8 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         Err(_) => Duration::ZERO,
     };
     let detach_limit = timeouts
-        .write_timeout
-        .saturating_add(timeouts.drain_cap)
+        .write_timeout()
+        .saturating_add(timeouts.drain_cap())
         .saturating_add(hold_writer)
         .saturating_add(DETACH_END_MARGIN);
     let shared = Arc::new(Shared {
@@ -579,7 +579,7 @@ fn channels(link: &Link, dial: &Dial, cancel: &AttemptCancel) -> Option<Channels
         let answer = match requests.call(
             method,
             serde_json::json!({}),
-            dial.timeouts.handshake_timeout,
+            dial.timeouts.handshake_timeout(),
         ) {
             Ok(_) => "result",
             Err(RequestError::Remote(_)) => "error",
@@ -597,7 +597,7 @@ fn channels(link: &Link, dial: &Dial, cancel: &AttemptCancel) -> Option<Channels
         .call(
             "system.info",
             serde_json::json!({}),
-            dial.timeouts.handshake_timeout,
+            dial.timeouts.handshake_timeout(),
         )
         .map_err(|e| failed(&e))
         .ok()?;

@@ -15,9 +15,9 @@ use tasty_net_transport::{
     AcceptConfig, Accepted, AttachRequest, AttemptCancel, BulkRequest, Cause, ChannelControl,
     ConnectError, Connection, ConnectionInfo, ConnectionState, ConnectionTable, DialAuth,
     Direction, DomainAccept, DomainPolicy, DomainReject, EdgeTransport, Endpoint, EndpointHandle,
-    HandshakeError, Holder, LinkTimeouts, MAX_HANDSHAKE_LINE, P2pCloseReason, Phase, RawChannel,
-    RejectReason, Side, Transport, TransportKind, Via, accept_handshake, accept_p2p_handshake,
-    dial_handshake, dial_request, read_first_line,
+    HandshakeError, Holder, MAX_HANDSHAKE_LINE, P2pCloseReason, Phase, RawChannel, RejectReason,
+    Side, Transport, TransportKind, Via, accept_handshake, accept_p2p_handshake, dial_handshake,
+    dial_request, read_first_line,
 };
 
 use common::{client, echo_server, echo_server_reporting, key, timeouts, token};
@@ -294,10 +294,7 @@ fn accept_n_reporting(
         Arc::new(BulkPolicy { take_bulk }),
     )
     .expect("instance ID")
-    .with_timeouts(LinkTimeouts {
-        drain_cap,
-        ..timeouts()
-    });
+    .with_timeouts(timeouts().with_drain_cap(drain_cap));
     let config = match table {
         Some(table) => config.with_connections(table),
         None => config,
@@ -748,6 +745,7 @@ fn a_frame_is_one_write_and_one_flush_on_a_nodelay_socket() {
             read_timeout: Duration::from_secs(60),
             write_timeout: Duration::from_secs(60),
             heartbeat: tasty_net_transport::HeartbeatPolicy::WhenIdle,
+            heartbeat_interval: Duration::from_secs(5),
             drain_cap: Duration::from_millis(300),
         })
         .expect("framed");
@@ -864,10 +862,7 @@ fn an_ack_written_past_the_deadline_times_out_and_revokes_its_credential() {
     let policy = Arc::new(common::EchoPolicy::default());
     let config = AcceptConfig::new(key(2), "acceptor-1", Some(token('a')), policy.clone())
         .expect("instance ID")
-        .with_timeouts(LinkTimeouts {
-            handshake_timeout: Duration::from_millis(800),
-            ..timeouts()
-        });
+        .with_timeouts(timeouts().with_handshake_timeout(Duration::from_millis(800)));
     let registry = config.clone();
     let acceptor = std::thread::spawn(move || {
         let (stream, _) = listener.accept().expect("accept");
@@ -1062,10 +1057,7 @@ fn a_late_attach_ack_ends_the_bulk_channels_opened_meanwhile() {
         }),
     )
     .expect("instance ID")
-    .with_timeouts(LinkTimeouts {
-        handshake_timeout: Duration::from_millis(800),
-        ..timeouts()
-    });
+    .with_timeouts(timeouts().with_handshake_timeout(Duration::from_millis(800)));
     let (stream, listener) = {
         let dialing = std::thread::spawn(move || {
             let transport = Loopback {
@@ -1199,10 +1191,7 @@ fn a_refusal_written_past_the_deadline_times_out() {
         Arc::new(common::EchoPolicy::default()),
     )
     .expect("instance ID")
-    .with_timeouts(LinkTimeouts {
-        handshake_timeout: Duration::from_millis(800),
-        ..timeouts()
-    });
+    .with_timeouts(timeouts().with_handshake_timeout(Duration::from_millis(800)));
     let acceptor = std::thread::spawn(move || {
         let (stream, _) = listener.accept().expect("accept");
         let (control, shared) = CodedControl::over(stream);
@@ -1312,11 +1301,9 @@ fn a_cancel_while_the_link_is_handed_over_is_cancelled_where_the_options_work() 
 
 fn cancel_while_the_link_is_handed_over(refuses: bool) {
     const LINK_READ: Duration = Duration::from_millis(9_876);
-    let link_timeouts = LinkTimeouts {
-        read_timeout: LINK_READ,
-        handshake_timeout: Duration::from_secs(5),
-        ..timeouts()
-    };
+    let link_timeouts = timeouts()
+        .with_read_timeout(LINK_READ)
+        .with_handshake_timeout(Duration::from_secs(5));
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");
     let policy = Arc::new(common::EchoPolicy::default());

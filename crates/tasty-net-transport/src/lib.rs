@@ -72,8 +72,8 @@ mod wire;
 pub use bulk::BulkRegistry;
 pub use cancel::{AttemptCancel, Cancellable, Cancelled, Registration};
 pub use channel::{
-    ChannelConfig, ChannelControl, ChannelReader, ChannelWriter, DEFAULT_DRAIN_CAP, Finish, Framed,
-    RawChannel, ReadError,
+    ChannelConfig, ChannelControl, ChannelReader, ChannelWriter, Finish, Framed, RawChannel,
+    ReadError,
 };
 #[cfg(feature = "ssh")]
 pub use connection_table::SshEntryInfo;
@@ -102,6 +102,7 @@ pub use request::{
     RESPONSE_TOO_LARGE, RequestClient, RequestError, RequestHandler, RequestServer, ServeError,
 };
 pub use role::{Holder, Roles, Side, roles};
+pub use settings::DEFAULT_DRAIN_CAP;
 #[cfg(feature = "ssh")]
 pub use ssh::{FORWARDED_SEPARATOR, LOCAL_CONNECT_TIMEOUT, SshTransport};
 pub use transport::{

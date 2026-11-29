@@ -1,9 +1,9 @@
-//! The settings of the connection table, the redialer and the P2P listener: their keys, their
-//! defaults and how they are shown (docs/design/crates.md "설정값 규칙", docs/design/transport.md
+//! The settings of this crate: their keys, their defaults and how they are shown
+//! (docs/design/crates.md "설정값 규칙", docs/design/transport.md "전송 설정값",
 //! "보관 상한과 재연결 도우미", "P2P 받는 쪽 대기 상한").
 //!
 //! [`DEFAULTS`] is the one source of the default values: the `Default` of
-//! [`ConnectionTableConfig`](crate::ConnectionTableConfig),
+//! [`LinkTimeouts`](crate::LinkTimeouts), [`ConnectionTableConfig`](crate::ConnectionTableConfig),
 //! [`RedialerConfig`](crate::RedialerConfig) and
 //! [`P2pListenerConfig`](crate::P2pListenerConfig) and every `settings()` read it, and a test
 //! compares it with the tables of the design document.
@@ -32,16 +32,28 @@ pub const REDIAL_MAX_ATTEMPTS: &str = "redial.max_attempts";
 /// `p2p.accept_queue_limit`: the channels a P2P listener keeps waiting for its `accept`.
 pub const P2P_ACCEPT_QUEUE_LIMIT: &str = "p2p.accept_queue_limit";
 
-/// The keys of [`LinkTimeouts`](crate::LinkTimeouts) as an entry's `applied` shows them.
+/// The keys of [`LinkTimeouts`](crate::LinkTimeouts), as its `settings()` and an entry's
+/// `applied` show them.
 pub const LINK_READ_TIMEOUT: &str = "link.read_timeout";
 /// See [`LINK_READ_TIMEOUT`].
 pub const LINK_WRITE_TIMEOUT: &str = "link.write_timeout";
+/// See [`LINK_READ_TIMEOUT`].
+pub const LINK_HEARTBEAT_INTERVAL: &str = "link.heartbeat_interval";
 /// See [`LINK_READ_TIMEOUT`].
 pub const LINK_HANDSHAKE_TIMEOUT: &str = "link.handshake_timeout";
 /// See [`LINK_READ_TIMEOUT`].
 pub const LINK_ROLE_PROPOSAL_TIMEOUT: &str = "link.role_proposal_timeout";
 /// See [`LINK_READ_TIMEOUT`].
 pub const LINK_DRAIN_CAP: &str = "link.drain_cap";
+/// The Ping interval a link runs with, as an entry's `applied` shows it next to
+/// [`LINK_HEARTBEAT_INTERVAL`]: the shorter of `link.heartbeat_interval` and a sixth of
+/// `link.read_timeout`, at least 1 ms, with the source of the value that gave it. It is no
+/// setting of its own.
+pub const LINK_HEARTBEAT_EFFECTIVE_INTERVAL: &str = "link.heartbeat_effective_interval";
+
+/// The default of `link.drain_cap` ([`ChannelConfig::drain_cap`](crate::ChannelConfig::drain_cap),
+/// [`LinkTimeouts::drain_cap`](crate::LinkTimeouts::drain_cap)).
+pub const DEFAULT_DRAIN_CAP: Duration = Duration::from_secs(2);
 
 /// A setting's value.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -124,11 +136,32 @@ pub struct DefaultSetting {
     pub value: SettingValue,
 }
 
-/// The defaults of the connection table, the redialer and the P2P listener, the rows of the
-/// design tables in their order. The keys are written out here (not as the key constants) so that the
-/// `no-hidden-constants` check can compare them with the design table; the
-/// `settings_list_matches_query` test keeps them equal to the constants.
+/// The defaults of this crate, the rows of the design tables in their order. The keys are
+/// written out here (not as the key constants) so that the `no-hidden-constants` check can
+/// compare them with the design table; the `settings_list_matches_query` test keeps them equal
+/// to the constants.
 pub const DEFAULTS: &[DefaultSetting] = &[
+    entry(
+        "link.read_timeout",
+        SettingValue::Duration(Duration::from_secs(30)),
+    ),
+    entry(
+        "link.write_timeout",
+        SettingValue::Duration(Duration::from_secs(30)),
+    ),
+    entry(
+        "link.heartbeat_interval",
+        SettingValue::Duration(Duration::from_secs(5)),
+    ),
+    entry(
+        "link.handshake_timeout",
+        SettingValue::Duration(Duration::from_secs(10)),
+    ),
+    entry(
+        "link.role_proposal_timeout",
+        SettingValue::Duration(Duration::from_secs(60)),
+    ),
+    entry("link.drain_cap", SettingValue::Duration(DEFAULT_DRAIN_CAP)),
     entry("connections.history_limit", SettingValue::Count(32)),
     entry("connections.keep_closed", SettingValue::Count(16)),
     entry("connections.event_queue_limit", SettingValue::Count(256)),
@@ -201,45 +234,60 @@ pub(crate) fn shown(key: &'static str, configured: Option<SettingValue>) -> Sett
     }
 }
 
-/// The timeouts of a link with their sources: a value that differs from
-/// [`LinkTimeouts::default`](crate::LinkTimeouts) is `configured`. (The link timeouts have
-/// no table of their own yet: their defaults are `LinkTimeouts::default`.)
+/// The setting `key` holding a time: `configured` if given, else its default.
+pub(crate) fn shown_duration(key: &'static str, configured: Option<Duration>) -> Setting {
+    shown(key, configured.map(SettingValue::Duration))
+}
+
+/// A socket timeout as it runs: zero is "no timeout" to the socket API, so a timeout under
+/// [`SMALLEST_TIMEOUT`] takes that one. The getters and `settings()` show this value too.
+pub(crate) fn socket_timeout(timeout: Duration) -> Duration {
+    timeout.max(SMALLEST_TIMEOUT)
+}
+
+/// The smallest socket timeout: zero means "no timeout" to the socket API and is refused
+/// there, so a zero timeout and a Ping interval shorter than this one take this one.
+pub(crate) const SMALLEST_TIMEOUT: Duration = Duration::from_millis(1);
+
+/// Pings a peer sees within its read timeout at the shortest interval: a read timeout shorter
+/// than this many `link.heartbeat_interval`s shortens the interval to its share.
+pub(crate) const PINGS_PER_READ_TIMEOUT: u32 = 6;
+
+/// The Ping interval of a channel that asks for `interval` and reads with `read_timeout`: the
+/// shorter of `interval` and a sixth of `read_timeout`, at least [`SMALLEST_TIMEOUT`]. Whether
+/// the read timeout gave it, so a query can name its source.
+pub(crate) fn effective_heartbeat(interval: Duration, read_timeout: Duration) -> (Duration, bool) {
+    let share = read_timeout / PINGS_PER_READ_TIMEOUT;
+    if share < interval {
+        (share.max(SMALLEST_TIMEOUT), true)
+    } else {
+        (interval.max(SMALLEST_TIMEOUT), false)
+    }
+}
+
+/// What an entry's `applied` shows of a link's timeouts: every `link.*` setting with its source
+/// and the Ping interval the link runs with ([`LINK_HEARTBEAT_EFFECTIVE_INTERVAL`]).
 pub(crate) fn link_timeouts(timeouts: &crate::LinkTimeouts) -> Vec<Setting> {
-    let default = crate::LinkTimeouts::default();
-    [
-        (
-            LINK_READ_TIMEOUT,
-            timeouts.read_timeout,
-            default.read_timeout,
-        ),
-        (
-            LINK_WRITE_TIMEOUT,
-            timeouts.write_timeout,
-            default.write_timeout,
-        ),
-        (
-            LINK_HANDSHAKE_TIMEOUT,
-            timeouts.handshake_timeout,
-            default.handshake_timeout,
-        ),
-        (
-            LINK_ROLE_PROPOSAL_TIMEOUT,
-            timeouts.role_proposal_timeout,
-            default.role_proposal_timeout,
-        ),
-        (LINK_DRAIN_CAP, timeouts.drain_cap, default.drain_cap),
-    ]
-    .into_iter()
-    .map(|(key, value, default)| Setting {
-        key,
-        value: SettingValue::Duration(value),
-        source: if value == default {
-            SettingSource::Default
-        } else {
-            SettingSource::Configured
-        },
-    })
-    .collect()
+    let mut shown = timeouts.settings();
+    let source = |key: &str| {
+        shown
+            .iter()
+            .find(|s| s.key == key)
+            .map_or(SettingSource::Default, |s| s.source)
+    };
+    let (effective, by_read) =
+        effective_heartbeat(timeouts.heartbeat_interval(), timeouts.read_timeout());
+    let source = source(if by_read {
+        LINK_READ_TIMEOUT
+    } else {
+        LINK_HEARTBEAT_INTERVAL
+    });
+    shown.push(Setting {
+        key: LINK_HEARTBEAT_EFFECTIVE_INTERVAL,
+        value: SettingValue::Duration(effective),
+        source,
+    });
+    shown
 }
 
 /// A count as a `usize` bound; a count past `usize` is the largest bound.

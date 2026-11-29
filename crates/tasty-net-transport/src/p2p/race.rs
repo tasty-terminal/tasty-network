@@ -40,10 +40,7 @@ fn a_round_of_the_connection_thread_before_the_cause_is_noted_keeps_the_refusal(
     let (ka, kb) = (key(200), key(201));
     let a = endpoint(info, 200, &kb);
     let b = endpoint(info, 201, &ka);
-    let timeouts = LinkTimeouts {
-        drain_cap: Duration::from_millis(500),
-        ..LinkTimeouts::default()
-    };
+    let timeouts = LinkTimeouts::new().with_drain_cap(Duration::from_millis(500));
     let listener = P2pListener::new(
         b.clone(),
         AcceptConfig::new(kb, "acceptor-201", None, Arc::new(Refuse))

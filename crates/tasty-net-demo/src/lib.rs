@@ -95,13 +95,12 @@ pub fn emit_lines(lines: &[String]) {
 /// The timeouts both binaries use for one link. Both ends are expected to use the same
 /// values ([`LinkTimeouts`]); the read timeout is the one a test shortens.
 pub fn link_timeouts(read_timeout: Duration) -> LinkTimeouts {
-    LinkTimeouts {
-        read_timeout,
-        write_timeout: read_timeout,
-        handshake_timeout: Duration::from_secs(10),
-        role_proposal_timeout: Duration::from_secs(10),
-        drain_cap: Duration::from_secs(1),
-    }
+    LinkTimeouts::new()
+        .with_read_timeout(read_timeout)
+        .with_write_timeout(read_timeout)
+        .with_handshake_timeout(Duration::from_secs(10))
+        .with_role_proposal_timeout(Duration::from_secs(10))
+        .with_drain_cap(Duration::from_secs(1))
 }
 
 /// The event name of a read failure (`dialer lost failure=<name>`).

@@ -42,12 +42,13 @@ use tasty_net_p2p::{
 };
 
 use crate::cancel::{AttemptCancel, Cancelled, Registration};
-use crate::channel::{DEFAULT_DRAIN_CAP, RawChannel};
+use crate::channel::RawChannel;
 use crate::connection_table::{
     Cause, ConnectionPeer, ConnectionTable, EntryRef, JoinGuard, Joined, Phase,
 };
 use crate::lock::lock;
 use crate::role::Side;
+use crate::settings::DEFAULT_DRAIN_CAP;
 use crate::transport::{
     ConnectError, ConnectOptions, Connection, DialAuth, Endpoint, EndpointHandle, Transport,
 };

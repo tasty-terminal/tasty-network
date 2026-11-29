@@ -5,46 +5,146 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tasty_net_frame::HEARTBEAT_TIMEOUT;
 use tasty_net_identity::DeviceId;
 
-use crate::channel::{
-    ChannelConfig, ChannelControl, ChannelReader, ChannelShared, ChannelWriter, DEFAULT_DRAIN_CAP,
-};
+use crate::channel::{ChannelConfig, ChannelControl, ChannelReader, ChannelShared, ChannelWriter};
 use crate::end::{EndReason, GuardSlot, LinkCloser};
 use crate::handshake::{DialConfig, dial_bulk};
 use crate::heartbeat::HeartbeatPolicy;
 use crate::link_id::LinkId;
 use crate::reject::{HandshakeError, P2pCloseReason};
 use crate::role::{Holder, Roles, Side, roles};
+use crate::settings::{
+    LINK_DRAIN_CAP, LINK_HANDSHAKE_TIMEOUT, LINK_HEARTBEAT_INTERVAL, LINK_READ_TIMEOUT,
+    LINK_ROLE_PROPOSAL_TIMEOUT, LINK_WRITE_TIMEOUT, Setting, default_duration, effective_heartbeat,
+    shown_duration, socket_timeout,
+};
 use crate::transport::{DialAuth, Endpoint, TransportKind};
 
 /// Timeouts of one link. Both ends are expected to use the same values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// A value not given is its default (the `link.*` rows of
+/// [`settings::DEFAULTS`](crate::settings::DEFAULTS));
+/// [`LinkTimeouts::settings`] shows every value with its source, `configured` exactly for the
+/// values given here, a value equal to its default included.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LinkTimeouts {
-    /// Read timeout of every channel after the ACK. A Ping renews it. The Ping interval is
-    /// [`HEARTBEAT_INTERVAL`](tasty_net_frame::HEARTBEAT_INTERVAL), or a sixth of a shorter
-    /// read timeout.
-    pub read_timeout: Duration,
-    /// Timeout of one blocking write.
-    pub write_timeout: Duration,
-    /// From message 1 to the ACK. The wait for a role reversal approval is not counted.
-    pub handshake_timeout: Duration,
-    /// How long the accepting end waits for the consumer to approve a role reversal.
-    pub role_proposal_timeout: Duration,
-    /// How long the writer's end waits for the reader to end ([`ChannelWriter::finish`]).
-    pub drain_cap: Duration,
+    read_timeout: Option<Duration>,
+    write_timeout: Option<Duration>,
+    heartbeat_interval: Option<Duration>,
+    handshake_timeout: Option<Duration>,
+    role_proposal_timeout: Option<Duration>,
+    drain_cap: Option<Duration>,
 }
 
-impl Default for LinkTimeouts {
-    fn default() -> Self {
-        Self {
-            read_timeout: HEARTBEAT_TIMEOUT,
-            write_timeout: HEARTBEAT_TIMEOUT,
-            handshake_timeout: Duration::from_secs(10),
-            role_proposal_timeout: Duration::from_secs(60),
-            drain_cap: DEFAULT_DRAIN_CAP,
-        }
+impl LinkTimeouts {
+    /// Every value at its default.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `link.read_timeout`: the read timeout of every channel after the ACK. A Ping renews
+    /// it.
+    pub fn with_read_timeout(mut self, timeout: Duration) -> Self {
+        self.read_timeout = Some(timeout);
+        self
+    }
+
+    /// `link.write_timeout`: the timeout of one blocking write.
+    pub fn with_write_timeout(mut self, timeout: Duration) -> Self {
+        self.write_timeout = Some(timeout);
+        self
+    }
+
+    /// `link.heartbeat_interval`: the Ping interval asked for. The link sends at
+    /// [`LinkTimeouts::effective_heartbeat_interval`].
+    pub fn with_heartbeat_interval(mut self, interval: Duration) -> Self {
+        self.heartbeat_interval = Some(interval);
+        self
+    }
+
+    /// `link.handshake_timeout`: from message 1 to the ACK. The wait for a role reversal
+    /// approval is not counted.
+    pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = Some(timeout);
+        self
+    }
+
+    /// `link.role_proposal_timeout`: how long the accepting end waits for the consumer to
+    /// approve a role reversal.
+    pub fn with_role_proposal_timeout(mut self, timeout: Duration) -> Self {
+        self.role_proposal_timeout = Some(timeout);
+        self
+    }
+
+    /// `link.drain_cap`: how long the writer's end waits for the reader to end
+    /// ([`ChannelWriter::finish`]).
+    pub fn with_drain_cap(mut self, cap: Duration) -> Self {
+        self.drain_cap = Some(cap);
+        self
+    }
+
+    /// The `link.read_timeout` in use (a zero one is 1 ms, as the socket takes it).
+    pub fn read_timeout(&self) -> Duration {
+        socket_timeout(
+            self.read_timeout
+                .unwrap_or_else(|| default_duration(LINK_READ_TIMEOUT)),
+        )
+    }
+
+    /// The `link.write_timeout` in use (a zero one is 1 ms, as the socket takes it).
+    pub fn write_timeout(&self) -> Duration {
+        socket_timeout(
+            self.write_timeout
+                .unwrap_or_else(|| default_duration(LINK_WRITE_TIMEOUT)),
+        )
+    }
+
+    /// The `link.heartbeat_interval` in use (the interval asked for).
+    pub fn heartbeat_interval(&self) -> Duration {
+        self.heartbeat_interval
+            .unwrap_or_else(|| default_duration(LINK_HEARTBEAT_INTERVAL))
+    }
+
+    /// The Ping interval the link's channels run with: the shorter of
+    /// [`LinkTimeouts::heartbeat_interval`] and a sixth of [`LinkTimeouts::read_timeout`], at
+    /// least 1 ms, so the peer still sees several Pings inside its own read timeout.
+    pub fn effective_heartbeat_interval(&self) -> Duration {
+        effective_heartbeat(self.heartbeat_interval(), self.read_timeout()).0
+    }
+
+    /// The `link.handshake_timeout` in use.
+    pub fn handshake_timeout(&self) -> Duration {
+        self.handshake_timeout
+            .unwrap_or_else(|| default_duration(LINK_HANDSHAKE_TIMEOUT))
+    }
+
+    /// The `link.role_proposal_timeout` in use.
+    pub fn role_proposal_timeout(&self) -> Duration {
+        self.role_proposal_timeout
+            .unwrap_or_else(|| default_duration(LINK_ROLE_PROPOSAL_TIMEOUT))
+    }
+
+    /// The `link.drain_cap` in use.
+    pub fn drain_cap(&self) -> Duration {
+        self.drain_cap
+            .unwrap_or_else(|| default_duration(LINK_DRAIN_CAP))
+    }
+
+    /// Every value with its source, in the order of the design table: the values in use,
+    /// as the getters give them.
+    pub fn settings(&self) -> Vec<Setting> {
+        [
+            (LINK_READ_TIMEOUT, self.read_timeout.map(socket_timeout)),
+            (LINK_WRITE_TIMEOUT, self.write_timeout.map(socket_timeout)),
+            (LINK_HEARTBEAT_INTERVAL, self.heartbeat_interval),
+            (LINK_HANDSHAKE_TIMEOUT, self.handshake_timeout),
+            (LINK_ROLE_PROPOSAL_TIMEOUT, self.role_proposal_timeout),
+            (LINK_DRAIN_CAP, self.drain_cap),
+        ]
+        .into_iter()
+        .map(|(key, value)| shown_duration(key, value))
+        .collect()
     }
 }
 
@@ -61,22 +161,23 @@ impl LinkTimeouts {
     /// with the role proposal timeout added, the read and write timeouts, and the drain cap.
     pub(crate) fn check(&self) -> Result<(), HandshakeError> {
         let longest = self
-            .handshake_timeout
-            .checked_add(self.role_proposal_timeout)
+            .handshake_timeout()
+            .checked_add(self.role_proposal_timeout())
             .ok_or(HandshakeError::InvalidTimeouts)?;
         deadline_after(longest)?;
-        deadline_after(self.read_timeout)?;
-        deadline_after(self.write_timeout)?;
-        deadline_after(self.drain_cap)?;
+        deadline_after(self.read_timeout())?;
+        deadline_after(self.write_timeout())?;
+        deadline_after(self.drain_cap())?;
         Ok(())
     }
 
     pub(crate) fn channel(&self, heartbeat: HeartbeatPolicy) -> ChannelConfig {
         ChannelConfig {
-            read_timeout: self.read_timeout,
-            write_timeout: self.write_timeout,
+            read_timeout: self.read_timeout(),
+            write_timeout: self.write_timeout(),
             heartbeat,
-            drain_cap: self.drain_cap,
+            heartbeat_interval: self.heartbeat_interval(),
+            drain_cap: self.drain_cap(),
         }
     }
 }
@@ -364,6 +465,30 @@ mod tests {
             local_side: Side::Dialer,
             shown: None,
         }
+    }
+
+    /// A zero read or write timeout runs as 1 ms (the socket API takes zero as no timeout),
+    /// and the getters and `settings()` show that value, still `configured`.
+    #[test]
+    fn a_zero_socket_timeout_shows_as_it_runs() {
+        use crate::settings::{SettingSource, SettingValue};
+        let timeouts = LinkTimeouts::new()
+            .with_read_timeout(Duration::ZERO)
+            .with_write_timeout(Duration::ZERO);
+        let ms = Duration::from_millis(1);
+        assert_eq!(timeouts.read_timeout(), ms);
+        assert_eq!(timeouts.write_timeout(), ms);
+        let shown = timeouts.settings();
+        for key in [LINK_READ_TIMEOUT, LINK_WRITE_TIMEOUT] {
+            let row = shown.iter().find(|s| s.key == key).expect("listed");
+            assert_eq!(
+                (row.value, row.source),
+                (SettingValue::Duration(ms), SettingSource::Configured),
+                "{key}"
+            );
+        }
+        let channel = timeouts.channel(HeartbeatPolicy::WhenIdle);
+        assert_eq!((channel.read_timeout, channel.write_timeout), (ms, ms));
     }
 
     /// The normal end of taken halves and the link's drop overlap: the end is decided (both

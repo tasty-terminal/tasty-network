@@ -357,7 +357,7 @@ fn accept_connections(
     stop: &P2pCancel,
 ) {
     let poll = poll_interval(endpoint);
-    let drain_cap = config.timeouts().drain_cap;
+    let drain_cap = config.timeouts().drain_cap();
     loop {
         #[cfg(test)]
         queue.accepting();

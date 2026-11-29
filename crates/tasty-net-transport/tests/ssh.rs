@@ -22,9 +22,9 @@ use tasty_net_ssh::{
 use tasty_net_transport::{
     AttemptCancel, Cause, ConnectError, ConnectOptions, ConnectionEvent, ConnectionId,
     ConnectionState, ConnectionTable, ConnectionTableConfig, Direction, EdgeTransport,
-    FORWARDED_SEPARATOR, Finish, HandshakeError, Holder, LinkTimeouts, PathKind, Phase,
-    RedialError, Redialer, RedialerConfig, RejectReason, Side, SshTransport, TooOldEvidence,
-    Transport, TransportKind, Via, dial_handshake, dial_request,
+    FORWARDED_SEPARATOR, Finish, HandshakeError, Holder, PathKind, Phase, RedialError, Redialer,
+    RedialerConfig, RejectReason, Side, SshTransport, TooOldEvidence, Transport, TransportKind,
+    Via, dial_handshake, dial_request,
 };
 
 use common::{client, echo_server, echo_server_reporting, token};
@@ -765,7 +765,8 @@ fn ssh_connection_reports_applied_sources() {
         RedialerConfig::new().with_initial(Duration::from_millis(10)),
     )
     .expect("valid");
-    // common::timeouts() keeps the default handshake timeout and changes the others.
+    // common::timeouts() gives every link timeout but the heartbeat interval, the handshake
+    // timeout with its default value.
     let link = redialer
         .redial(lost, None, &cancel, |options| {
             let conn = transport
@@ -802,7 +803,22 @@ fn ssh_connection_reports_applied_sources() {
     assert_eq!(source("link.read_timeout"), "configured");
     assert_eq!(source("link.role_proposal_timeout"), "configured");
     assert_eq!(source("link.drain_cap"), "configured");
-    assert_eq!(source("link.handshake_timeout"), "default");
+    // Given with the value of the default: configured.
+    assert_eq!(source("link.handshake_timeout"), "configured");
+    assert_eq!(source("link.write_timeout"), "configured");
+    assert_eq!(source("link.heartbeat_interval"), "default");
+    // A sixth of the configured 10 s read timeout is shorter than the default 5 s interval:
+    // the read timeout gives the interval the link runs with, and its source.
+    let effective = entry
+        .applied
+        .iter()
+        .find(|s| s.key == "link.heartbeat_effective_interval")
+        .expect("the effective interval");
+    assert_eq!(effective.source.as_str(), "configured");
+    assert_eq!(
+        effective.value,
+        tasty_net_transport::settings::SettingValue::Duration(Duration::from_secs(10) / 6)
+    );
     assert_eq!(source("redial.initial"), "configured");
     for key in [
         "redial.multiplier",
@@ -1092,10 +1108,7 @@ fn links_on_one_tunnel_show_their_own_applied_values() {
     let transport = fake.transport().with_connections(table.clone());
     let cancel = AttemptCancel::new();
     let with_read_timeout = |secs| {
-        client().with_timeouts(LinkTimeouts {
-            read_timeout: Duration::from_secs(secs),
-            ..common::timeouts()
-        })
+        client().with_timeouts(common::timeouts().with_read_timeout(Duration::from_secs(secs)))
     };
     let read_timeout = |applied: &[Setting]| {
         applied

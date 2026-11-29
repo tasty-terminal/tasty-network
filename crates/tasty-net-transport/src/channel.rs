@@ -10,10 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use tasty_net_frame::{
-    HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, ReadFailure, StreamFrame, StreamTag, read_frame,
-    write_frame,
-};
+use tasty_net_frame::{ReadFailure, StreamFrame, StreamTag, read_frame, write_frame};
 
 #[cfg(feature = "ssh")]
 use tasty_net_ssh::{ChannelOpenRefused, ListenerVerdict, RemoteListenerAbsent};
@@ -21,9 +18,11 @@ use tasty_net_ssh::{ChannelOpenRefused, ListenerVerdict, RemoteListenerAbsent};
 use crate::connection_table::{EntryRef, Joined};
 use crate::end::{CloserWatch, EndReason, LinkCloser};
 use crate::heartbeat::{Heartbeat, HeartbeatPolicy};
+use crate::link::LinkTimeouts;
 use crate::lock::lock;
 use crate::reject::P2pCloseReason;
 use crate::secrets::Secrets;
+use crate::settings::{SMALLEST_TIMEOUT, effective_heartbeat};
 use crate::transport::TransportKind;
 
 /// Control of one channel, shared by its reader, its writer and whoever closes it.
@@ -330,7 +329,7 @@ impl RawChannel {
         let heartbeat = Heartbeat::start(
             Arc::clone(&out),
             config.heartbeat,
-            heartbeat_interval(read_timeout),
+            effective_heartbeat(config.heartbeat_interval, read_timeout).0,
         )?;
         *lock(&shared.heartbeat) = HeartbeatSlot::Running(heartbeat);
         Ok(Framed {
@@ -374,16 +373,7 @@ impl Write for RawChannel {
 /// A zero timeout means "no timeout" to the socket API and is refused there; the smallest
 /// timeout is used instead.
 fn nonzero(timeout: Duration) -> Duration {
-    timeout.max(Duration::from_millis(1))
-}
-
-/// The Ping interval for a read timeout: [`HEARTBEAT_INTERVAL`], or a sixth of a shorter read
-/// timeout so the peer still sees several Pings inside its own timeout (the default 30 s
-/// timeout gives the 5 s interval).
-pub(crate) fn heartbeat_interval(read_timeout: Duration) -> Duration {
-    HEARTBEAT_INTERVAL
-        .min(read_timeout / 6)
-        .max(Duration::from_millis(1))
+    timeout.max(SMALLEST_TIMEOUT)
 }
 
 /// Timeouts and heartbeat of one framed channel.
@@ -395,23 +385,21 @@ pub struct ChannelConfig {
     pub write_timeout: Duration,
     /// When this side sends Pings.
     pub heartbeat: HeartbeatPolicy,
+    /// The Ping interval asked for (`link.heartbeat_interval`). The channel sends at the
+    /// shorter of this and a sixth of the read timeout, at least 1 ms, so the peer still sees
+    /// several Pings inside its own timeout.
+    pub heartbeat_interval: Duration,
     /// How long [`ChannelWriter::finish`] waits for the reader to end.
     pub drain_cap: Duration,
 }
 
 impl Default for ChannelConfig {
+    /// The defaults of the `link.*` settings ([`crate::settings::DEFAULTS`]) and
+    /// [`HeartbeatPolicy::WhenIdle`].
     fn default() -> Self {
-        Self {
-            read_timeout: HEARTBEAT_TIMEOUT,
-            write_timeout: HEARTBEAT_TIMEOUT,
-            heartbeat: HeartbeatPolicy::WhenIdle,
-            drain_cap: DEFAULT_DRAIN_CAP,
-        }
+        LinkTimeouts::default().channel(HeartbeatPolicy::WhenIdle)
     }
 }
-
-/// Default [`ChannelConfig::drain_cap`].
-pub const DEFAULT_DRAIN_CAP: Duration = Duration::from_secs(2);
 
 /// The framed halves of one channel and the closer they share.
 #[derive(Debug)]
@@ -965,6 +953,7 @@ mod tests {
             read_timeout: Duration::from_secs(5),
             write_timeout: Duration::from_secs(5),
             heartbeat: HeartbeatPolicy::WhenIdle,
+            heartbeat_interval: Duration::from_secs(5),
             drain_cap: Duration::from_millis(300),
         }
     }

@@ -132,6 +132,7 @@ mod tests {
             read_timeout,
             write_timeout: Duration::from_secs(5),
             heartbeat: policy,
+            heartbeat_interval: Duration::from_secs(5),
             drain_cap: Duration::from_millis(200),
         }
     }

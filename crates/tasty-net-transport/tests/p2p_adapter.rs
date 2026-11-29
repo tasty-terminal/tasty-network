@@ -83,13 +83,12 @@ fn key(seed: u8) -> DeviceKey {
 }
 
 fn timeouts() -> LinkTimeouts {
-    LinkTimeouts {
-        read_timeout: Duration::from_secs(10),
-        write_timeout: Duration::from_secs(10),
-        handshake_timeout: Duration::from_secs(10),
-        role_proposal_timeout: Duration::from_millis(500),
-        drain_cap: Duration::from_millis(500),
-    }
+    LinkTimeouts::new()
+        .with_read_timeout(Duration::from_secs(10))
+        .with_write_timeout(Duration::from_secs(10))
+        .with_handshake_timeout(Duration::from_secs(10))
+        .with_role_proposal_timeout(Duration::from_millis(500))
+        .with_drain_cap(Duration::from_millis(500))
 }
 
 fn endpoint(server: &Rendezvous, seed: u8, peer: DeviceId) -> P2pEndpoint {
@@ -293,10 +292,7 @@ impl Pair {
 
     /// [`Pair::start`] where the accepting side waits up to `drain_cap` for the dialer's end.
     fn start_draining(seed: u8, mode: Mode, drain_cap: Duration) -> Self {
-        let accept = LinkTimeouts {
-            drain_cap,
-            ..timeouts()
-        };
+        let accept = timeouts().with_drain_cap(drain_cap);
         Self::start_full(seed, mode, false, &[], accept).0
     }
 
@@ -722,7 +718,7 @@ fn the_refusing_ack_is_followed_by_the_eof_at_once() {
     let waited = read_ack.elapsed();
     assert!(rest.is_empty(), "{rest:?}");
     assert!(
-        waited < timeouts().drain_cap,
+        waited < timeouts().drain_cap(),
         "the EOF came {waited:?} after the ACK, not before the drain cap"
     );
 }
@@ -1057,7 +1053,7 @@ fn a_failed_channel_on_a_live_shared_connection_is_the_connects_error() {
 #[test]
 fn a_waiting_channel_stays_when_an_async_task_asks_for_it() {
     let server = Rendezvous::start();
-    let (a, b, listener) = draining_ends(&server, 88, timeouts().drain_cap);
+    let (a, b, listener) = draining_ends(&server, 88, timeouts().drain_cap());
     let conn = dial_raw(&a, &b);
     let mut stream = conn.open_bi().expect("a stream");
     stream
@@ -1206,7 +1202,7 @@ fn the_acceptor_closes_an_idle_connection_after_the_drain_cap() {
     let waited = acked.elapsed();
     assert_eq!(conn.close_reason(), Some(P2pCloseReason::Closed));
     assert!(
-        waited >= timeouts().drain_cap,
+        waited >= timeouts().drain_cap(),
         "closed {waited:?} after the ACK, before the drain cap"
     );
 }
@@ -1283,10 +1279,7 @@ fn draining_ends(
         Arc::new(Policy::default()),
     )
     .expect("instance ID")
-    .with_timeouts(LinkTimeouts {
-        drain_cap,
-        ..timeouts()
-    });
+    .with_timeouts(timeouts().with_drain_cap(drain_cap));
     let listener = P2pListener::new(b.clone(), accept).expect("listener");
     (a, b, listener)
 }
@@ -1523,10 +1516,10 @@ fn a_dialer_that_drops_its_halves_early_loses_no_last_frame() {
     // "연결을 닫는 때"); a long one keeps that wait out of the way of the late reads, below the
     // dialer's own wait (the drain cap of its link).
     let mut pair = Pair::start_draining(64, Mode::LastFrameFirst, Duration::from_millis(1500));
-    pair.dial = pair.dial.clone().with_timeouts(LinkTimeouts {
-        drain_cap: Duration::from_secs(2),
-        ..timeouts()
-    });
+    pair.dial = pair
+        .dial
+        .clone()
+        .with_timeouts(timeouts().with_drain_cap(Duration::from_secs(2)));
     drop_the_halves_before_the_late_reads(&pair);
 }
 
@@ -1544,10 +1537,10 @@ fn a_late_read_within_the_links_drain_cap_loses_no_last_frame() {
     let past_default = tasty_net_transport::DEFAULT_DRAIN_CAP + Duration::from_millis(300);
     assert!(past_default < drain_cap);
     let mut pair = Pair::start_draining(90, Mode::LastFrameLate, drain_cap);
-    pair.dial = pair.dial.clone().with_timeouts(LinkTimeouts {
-        drain_cap,
-        ..timeouts()
-    });
+    pair.dial = pair
+        .dial
+        .clone()
+        .with_timeouts(timeouts().with_drain_cap(drain_cap));
     let mut link = pair.link(None).expect("link");
     let (mut reader, mut writer) = link.take_ordered().expect("halves");
     // Small frames: the writes do not wait for the acceptor's reads.
@@ -2255,7 +2248,7 @@ fn a_silent_peer_ends_the_link_at_the_idle_timeout() {
     let failed = reader.read_frame().expect_err("the connection timed out");
     assert_eq!(failed.failure(), ReadFailure::HeartbeatTimeout);
     assert!(
-        silent.elapsed() < timeouts().read_timeout,
+        silent.elapsed() < timeouts().read_timeout(),
         "{:?}: the QUIC idle timeout ends it first",
         silent.elapsed()
     );
