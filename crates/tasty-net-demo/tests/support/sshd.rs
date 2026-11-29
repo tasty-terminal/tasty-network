@@ -482,6 +482,20 @@ fn run_bounded(
     Ok((status, read(&out_path), read(&err_path)))
 }
 
+/// A command of an OpenSSH program (`sshd`, `ssh-keygen`, `ssh`) without the variable
+/// `c28fc6f98a2c44abbbd89d6a3037d0d9_POSIX_FD_STATE`, which a program started inside a
+/// Win32-OpenSSH sshd session has in its environment. Run inside an ssh login on Windows
+/// (OpenSSH_for_Windows 9.5p2), a test sshd started with it kept its session processes after
+/// their clients left. The crate's own `ssh` children leave it out the same way
+/// (docs/design/ssh-backends.md "시스템 ssh 백엔드: 기능마다 자식 하나").
+fn openssh_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
+    if cfg!(windows) {
+        command.env_remove("c28fc6f98a2c44abbbd89d6a3037d0d9_POSIX_FD_STATE");
+    }
+    command
+}
+
 fn ssh_keygen_program() -> PathBuf {
     if cfg!(windows)
         && let Ok(windir) = std::env::var("WINDIR")
@@ -496,7 +510,7 @@ fn ssh_keygen_program() -> PathBuf {
 
 /// An ed25519 key without passphrase at `path` (and `path.pub`).
 fn keygen(dir: &Path, path: &Path) -> Result<(), String> {
-    let mut command = Command::new(ssh_keygen_program());
+    let mut command = openssh_command(ssh_keygen_program());
     command
         .args([
             "-q",
@@ -585,7 +599,7 @@ fn start_openssh() -> Result<SshServer, String> {
         let penalties = write_checked_config(&sshd, d, &config, port)?;
         let log_path = d.join("sshd.log");
         let log_file = File::create(&log_path).map_err(|e| e.to_string())?;
-        let mut child = Command::new(&sshd)
+        let mut child = openssh_command(&sshd)
             .args(["-D", "-e", "-f"])
             .arg(&config)
             .stdin(Stdio::null())
@@ -636,7 +650,7 @@ fn write_checked_config(sshd: &Path, dir: &Path, config: &Path, port: u16) -> Re
     for penalties in [true, false] {
         std::fs::write(config, sshd_config(dir, port, penalties))
             .map_err(|e| format!("writing the sshd config: {e}"))?;
-        let mut command = Command::new(sshd);
+        let mut command = openssh_command(sshd);
         command.arg("-t").arg("-f").arg(config);
         let (status, out, err) = run_bounded(command, dir, "sshd-t", COMMAND_TIMEOUT)?;
         if status.success() {
@@ -723,7 +737,7 @@ fn stop_quietly(server: SshServer) -> String {
 /// The base `ssh` command of a check: the test key, this server's port and options, no
 /// prompts.
 fn ssh_command(server: &SshServer) -> Command {
-    let mut command = Command::new(tasty_net_ssh::resolve_ssh_path());
+    let mut command = openssh_command(tasty_net_ssh::resolve_ssh_path());
     command.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]);
     for option in server.client_options() {
         command.arg("-o").arg(option);
