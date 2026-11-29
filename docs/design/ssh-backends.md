@@ -162,7 +162,7 @@ struct ConfigNote { keyword, file, line, action: Shown | Refused | Ignored, clas
 | 필드 | 값 | 채우는 때 |
 |---|---|---|
 | `via` | 지금 그대로 `ssh{target, remote_port}`([전송 추상화](transport.md#필드)) | 지금과 같다 |
-| `applied` | 지금 그대로 설정값만 싣는다(`{key, value, source}`). `ssh.backend`와 `embedded.*` 키는 더하지 않는다(결정됨, conductor M4 1단계 판단 답). 그 연결의 백엔드와 이유는 아래 `ssh` 필드(`SshEntryInfo`의 `backend`)가 싣고, `embedded.*`의 값과 출처는 `SshConnector::inspect`의 `settings`로 본다. 값 타입 `SettingValue`는 `#[non_exhaustive]` 없는 공개 `Copy` enum이라, 글자 값을 담으면 공개 API가 바뀌기 때문이다 | 지금과 같다 | |
+| `applied` | 지금 그대로 설정값만 싣는다(`{key, value, source}`). `ssh.backend`와 `embedded.*` 키는 더하지 않는다(결정됨, conductor M4 1단계 판단 답). 그 연결의 백엔드와 이유는 아래 `ssh` 필드(`SshEntryInfo`의 `backend`)가 싣고, `embedded.*`의 값과 출처는 `SshConnector::inspect`의 `settings`로 본다. 값 타입 `SettingValue`는 공개 `Copy` enum이라(`#[non_exhaustive]`, `ssh` feature가 `Ssh` 변형을 더한다), 글자 값을 담으면 `Copy`가 풀려 공개 API가 바뀌기 때문이다 | 지금과 같다 | |
 | 새 필드 `ssh: Option<SshEntryInfo>` | `SshEntryInfo { backend: SelectedBackend, resolved: Option<ResolvedTarget>, config_notes: Vec<ConfigNote>, session_id: Option<u64> }`. SSH를 띄운 쪽 항목만 `Some`이다. 받는 쪽 `ssh_inbound`와 P2P 항목은 `None`이다(루프백으로 받은 TCP라 백엔드를 모른다) | 백엔드를 고른 직후, 포트 발견과 터널보다 먼저 채운다 |
 
 - 실패한 시도: 고르지 못했거나(`NotFound`) 설정 해석이 거부되면(`Refused`) 항목은 네트워크에 나가기 전에 `disconnected`로 끝난다. 원인은 `ssh_backend_unavailable`·`ssh_config_refused`이고, `ssh` 필드에 이유·본 경로·거부한 지시어가 남는다. 포트 발견이나 터널이 실패한 항목도 `ssh` 필드는 그 시도의 선택을 그대로 갖는다.

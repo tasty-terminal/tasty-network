@@ -233,7 +233,13 @@ const SERVER_ALIVE_COUNT_MAX_OPTION: &str = "ServerAliveCountMax";
 /// and one `=`, as written; [`openssh_argument`] reads it the way ssh does. A name with no value
 /// (`Key` alone or `Key=`) gives an empty value, which ssh refuses as a missing argument.
 fn target_options<'a>(target: &'a SshTarget, name: &'a str) -> impl Iterator<Item = &'a str> {
-    target.extra_options.iter().filter_map(move |opt| {
+    option_values(&target.extra_options, name)
+}
+
+/// The values of the options `name` in `options` (`Key=Value` or `Key Value`), in order, read
+/// as [`target_options`] reads a target's.
+fn option_values<'a>(options: &'a [String], name: &'a str) -> impl Iterator<Item = &'a str> {
+    options.iter().filter_map(move |opt| {
         let opt = opt.trim();
         let split = opt
             .find(|c: char| c == '=' || c.is_whitespace())
@@ -346,58 +352,74 @@ pub(crate) fn parse_openssh_time(text: &str) -> Option<Duration> {
 /// leaves the option unset so a later value still sets it. The first other value is the one
 /// picked even when this crate does not read it. ssh itself also checks every later value and
 /// exits before connecting if one is invalid; this crate does not repeat that check.
-enum TargetTimeout<'a> {
+enum TargetTimeout {
     /// The target leaves it to this crate's setting.
     Unset,
-    /// A value in the integer OpenSSH time format, as written.
-    Read(&'a str, Duration),
+    /// A value in the integer OpenSSH time format.
+    Read(Duration),
     /// A value this crate does not read; it is shown as written and does not classify.
-    Unreadable(&'a str),
+    Unreadable,
 }
 
-fn target_connect_timeout(target: &SshTarget) -> TargetTimeout<'_> {
-    for raw in target_options(target, CONNECT_TIMEOUT_OPTION) {
-        let Some(arg) = openssh_argument(raw) else {
-            return TargetTimeout::Unreadable(raw);
-        };
-        if arg == OPENSSH_UNSET {
-            continue;
-        }
-        return match parse_openssh_time(&arg) {
-            Some(d) => TargetTimeout::Read(raw, d),
-            None => TargetTimeout::Unreadable(raw),
-        };
+fn target_connect_timeout(target: &SshTarget) -> TargetTimeout {
+    timeout_of(first_set(
+        target_options(target, CONNECT_TIMEOUT_OPTION).map(|raw| (raw, ())),
+    ))
+}
+
+/// The first of `values` that sets its option: `none` leaves it unset, so a later value
+/// still sets it; a value that cannot be read is picked as it is.
+fn first_set<'a, T>(values: impl IntoIterator<Item = (&'a str, T)>) -> Option<(&'a str, T)> {
+    values
+        .into_iter()
+        .find(|(raw, _)| openssh_argument(raw).is_none_or(|arg| arg != OPENSSH_UNSET))
+}
+
+/// What a picked `ConnectTimeout` value is for this crate (unset when none was picked).
+fn timeout_of<T>(picked: Option<(&str, T)>) -> TargetTimeout {
+    let Some((raw, _)) = picked else {
+        return TargetTimeout::Unset;
+    };
+    match openssh_argument(raw).and_then(|arg| parse_openssh_time(&arg)) {
+        Some(d) => TargetTimeout::Read(d),
+        None => TargetTimeout::Unreadable,
     }
-    TargetTimeout::Unset
 }
 
-/// The connect timeout ssh runs with for `target`: the target's own `ConnectTimeout` if it sets
-/// one that can be read, otherwise `ssh.connect_timeout`. Port discovery classifies a slow
-/// connection failure with it. A `ConnectTimeout` of 0 is no timeout for OpenSSH, so it gives
-/// `Duration::MAX` (no failure is slow enough to be a timeout).
+/// The connect timeout port discovery judges a slow connection failure by for `target`: the
+/// target's own `ConnectTimeout` if it sets one that can be read, otherwise
+/// `ssh.connect_timeout`. It does not read `ssh.overrides`, so it is not always the timeout ssh
+/// runs with ([`applied_options`] shows that one). A target's `ConnectTimeout` of 0 is no
+/// timeout for OpenSSH, so it gives `Duration::MAX` (no failure is slow enough to be a
+/// timeout); an override of 0 is not read here.
 pub(crate) fn connect_timeout_for(settings: &SshSettings, target: &SshTarget) -> Duration {
     match target_connect_timeout(target) {
-        TargetTimeout::Read(_, d) if d.is_zero() => Duration::MAX,
-        TargetTimeout::Read(_, d) => d,
-        TargetTimeout::Unset | TargetTimeout::Unreadable(_) => settings.connect_timeout(),
+        TargetTimeout::Read(d) if d.is_zero() => Duration::MAX,
+        TargetTimeout::Read(d) => d,
+        TargetTimeout::Unset | TargetTimeout::Unreadable => settings.connect_timeout(),
     }
 }
 
 /// Where the value of an ssh option this crate passes comes from, for one target.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum OptionSource {
     /// The setting of the launcher ([`SshSettings`]), with its own source.
     Setting(Source),
     /// The target's `extra_options`, which ssh reads first.
     Target,
+    /// An entry of `ssh.overrides`, which ssh reads after the target's options and before
+    /// this crate's own `ConnectTimeout`.
+    Override,
 }
 
 impl OptionSource {
-    /// `default`, `configured` or `target`.
+    /// `default`, `configured`, `target` or `override`.
     pub fn name(self) -> &'static str {
         match self {
             OptionSource::Setting(s) => s.name(),
             OptionSource::Target => "target",
+            OptionSource::Override => "override",
         }
     }
 }
@@ -422,6 +444,25 @@ pub struct AppliedOption {
     pub source: OptionSource,
 }
 
+impl AppliedOption {
+    /// The time of a time option (`ConnectTimeout`, `ServerAliveInterval`, in any letter
+    /// case), read with this crate's integer time rule for target values (the rule of
+    /// [`SshConnector::applied_options`]; it is not OpenSSH's own check, and not the state of
+    /// the embedded backend's timers). `None` for any other option (a count such as
+    /// `ServerAliveCountMax`, or a name this crate does not pass) and for a value that rule
+    /// does not read (it is shown only as written). A `ConnectTimeout` of 0 gives zero, which
+    /// OpenSSH takes as no timeout.
+    pub fn time(&self) -> Option<Duration> {
+        let timed = [CONNECT_TIMEOUT_OPTION, SERVER_ALIVE_INTERVAL_OPTION]
+            .iter()
+            .any(|name| self.option.eq_ignore_ascii_case(name));
+        if !timed {
+            return None;
+        }
+        parse_openssh_time(&openssh_argument(&self.value)?)
+    }
+}
+
 impl fmt::Display for AppliedOption {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -434,7 +475,8 @@ impl fmt::Display for AppliedOption {
 
 /// The ssh options of [`push_common_opts`] that come from settings, as ssh uses them for
 /// `target`. `ServerAliveInterval` and `ServerAliveCountMax` go before the target's options and
-/// win over them; the target's own `ConnectTimeout` goes before the setting and wins over it.
+/// win over them. For `ConnectTimeout` ssh takes the first value that is not `none` of the
+/// target's options, then `ssh.overrides`, and the setting when neither sets one.
 pub(crate) fn applied_options(settings: &SshSettings, target: &SshTarget) -> Vec<AppliedOption> {
     let from_setting = |key, option, value: String| AppliedOption {
         key,
@@ -442,14 +484,24 @@ pub(crate) fn applied_options(settings: &SshSettings, target: &SshTarget) -> Vec
         value,
         source: OptionSource::Setting(settings.source(key)),
     };
-    let connect = match target_connect_timeout(target) {
-        TargetTimeout::Read(value, _) | TargetTimeout::Unreadable(value) => AppliedOption {
+    // In the order ssh reads them: the target's options, then `ssh.overrides`, then this
+    // crate's own value last.
+    let picked = first_set(
+        target_options(target, CONNECT_TIMEOUT_OPTION)
+            .map(|raw| (raw, OptionSource::Target))
+            .chain(
+                option_values(settings.overrides(), CONNECT_TIMEOUT_OPTION)
+                    .map(|raw| (raw, OptionSource::Override)),
+            ),
+    );
+    let connect = match picked {
+        Some((value, source)) => AppliedOption {
             key: settings::CONNECT_TIMEOUT,
             option: CONNECT_TIMEOUT_OPTION,
             value: value.to_owned(),
-            source: OptionSource::Target,
+            source,
         },
-        TargetTimeout::Unset => from_setting(
+        None => from_setting(
             settings::CONNECT_TIMEOUT,
             CONNECT_TIMEOUT_OPTION,
             settings.connect_timeout().as_secs().to_string(),
@@ -798,6 +850,86 @@ pub(crate) mod test_helper {
 #[cfg(all(test, feature = "system-ssh"))]
 mod tests {
     use super::*;
+
+    /// ssh reads `ConnectTimeout` from the target's options, then from `ssh.overrides`, then
+    /// from this crate's own value: the applied option shows the one that wins and its source.
+    #[test]
+    fn an_override_connect_timeout_wins_after_the_target() {
+        let mut settings = SshSettings::new();
+        settings
+            .set_list("ssh.overrides", &["ConnectTimeout=3"])
+            .expect("a valid override");
+        let connect = |target: &SshTarget| {
+            let option = applied_options(&settings, target)
+                .into_iter()
+                .find(|o| o.option == CONNECT_TIMEOUT_OPTION)
+                .expect("listed");
+            (option.value, option.source)
+        };
+        let with = |options: &[&str]| {
+            let mut target = SshTarget::parse("host");
+            target.extra_options = options.iter().map(|o| (*o).to_owned()).collect();
+            target
+        };
+        assert_eq!(
+            connect(&with(&[])),
+            ("3".to_owned(), OptionSource::Override)
+        );
+        assert_eq!(
+            connect(&with(&["ConnectTimeout=60"])),
+            ("60".to_owned(), OptionSource::Target)
+        );
+        // `none` in the target leaves it unset, so the override still sets it.
+        assert_eq!(
+            connect(&with(&["ConnectTimeout=none"])),
+            ("3".to_owned(), OptionSource::Override)
+        );
+        assert_eq!(OptionSource::Override.name(), "override");
+        // Without the override the launcher's value shows, with its source.
+        let plain = applied_options(&SshSettings::new(), &with(&[]));
+        assert_eq!(
+            plain.last().map(|o| (o.value.as_str(), o.source)),
+            Some(("10", OptionSource::Setting(settings::Source::Default)))
+        );
+    }
+
+    /// An applied option's time is the value ssh uses: the setting's seconds, or the target's
+    /// value as this crate reads it; a count and an unreadable target value have none.
+    #[test]
+    fn an_applied_option_reads_its_time() {
+        let option = |name, value: &str, source| AppliedOption {
+            key: "ssh.connect_timeout",
+            option: name,
+            value: value.to_owned(),
+            source,
+        };
+        let target = OptionSource::Target;
+        let set = OptionSource::Setting(settings::Source::Default);
+        assert_eq!(
+            option(CONNECT_TIMEOUT_OPTION, "10", set).time(),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(
+            option(CONNECT_TIMEOUT_OPTION, "1m30s", target).time(),
+            Some(Duration::from_secs(90))
+        );
+        assert_eq!(
+            option(CONNECT_TIMEOUT_OPTION, "'60' # slow", target).time(),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(option(CONNECT_TIMEOUT_OPTION, "ten", target).time(), None);
+        assert_eq!(option(SERVER_ALIVE_COUNT_MAX_OPTION, "3", set).time(), None);
+        assert_eq!(
+            option(SERVER_ALIVE_INTERVAL_OPTION, "15", set).time(),
+            Some(Duration::from_secs(15))
+        );
+        // A name that is not a time option has no time, whatever its value.
+        assert_eq!(option("Port", "22", set).time(), None);
+        assert_eq!(
+            option("connecttimeout", "5", target).time(),
+            Some(Duration::from_secs(5))
+        );
+    }
 
     /// The process lookup tells a running process from a missing one. A failed lookup would
     /// panic rather than read as "gone".

@@ -30,8 +30,8 @@ use crate::reject::TooOldEvidence;
 use crate::role::{Holder, Side};
 use crate::secrets::Secrets;
 use crate::settings::{
-    SMALLEST_TIMEOUT, SSH_TRANSPORT_LOCAL_CONNECT_TIMEOUT, Setting, default_duration, put_applied,
-    shown_duration, socket_timeout,
+    SMALLEST_TIMEOUT, SSH_TRANSPORT_LOCAL_CONNECT_TIMEOUT, Setting, SettingSource, SettingValue,
+    default_duration, put_applied, shown_duration, socket_timeout,
 };
 use crate::transport::{
     ConnectError, ConnectOptions, Connection, DialAuth, Endpoint, EndpointHandle, Transport,
@@ -74,9 +74,18 @@ impl TunnelKey {
 
 type Published = Arc<Mutex<HashMap<TunnelKey, Weak<TunnelHold>>>>;
 
+/// The key prefix of the embedded backend's settings. An entry's `applied` leaves them out
+/// (docs/design/ssh-backends.md "transport 연결 목록"): the entry's `ssh` field names its
+/// backend, and those values are seen in [`tasty_net_ssh::SshConnector::inspect`].
+const EMBEDDED_KEYS: &str = "embedded.";
+
 /// A tunnel and its entry in the connection table. Every channel through the tunnel and the
 /// endpoint hold it; when the last one goes, the entry ends (and the tunnel is reaped).
 struct TunnelHold {
+    /// What the entry of the attempt that opened the tunnel shows in `applied` from its
+    /// transport. A reconnection that joins the tunnel shows these: its channel runs with
+    /// the values the tunnel was opened with, whatever its own transport says.
+    applied: Vec<Setting>,
     tunnel: Arc<SshTunnel>,
     entry: Option<EntryRef>,
     /// `ssh_transport.local_connect_timeout` of the transport that opened the tunnel.
@@ -231,7 +240,11 @@ impl SshTransport {
 
     /// This transport's own values with their sources, in the order of the design table
     /// (docs/design/transport.md "전송 설정값"). The settings of its connector are
-    /// [`SshConnector::settings`]; an entry's `applied` shows this transport's.
+    /// [`SshConnector::settings`]. An entry's `applied` shows these and, of the connector's,
+    /// only the numeric and time values of [`tasty_net_ssh::SshSettings::entries`]: not the
+    /// text and list settings (`ssh.backend`, `ssh.overrides` and the like), not the embedded
+    /// backend's (`embedded.*`), and not a `ConnectTimeout` row whose winning value does not
+    /// read as a time.
     pub fn settings(&self) -> Vec<Setting> {
         vec![shown_duration(
             SSH_TRANSPORT_LOCAL_CONNECT_TIMEOUT,
@@ -245,6 +258,51 @@ impl SshTransport {
             .values()
             .filter(|t| t.upgrade().is_some_and(|t| t.tunnel.is_alive()))
             .count()
+    }
+
+    /// What an entry of this transport to `target` shows in `applied` besides its links'
+    /// values: this transport's own settings and the numeric settings of its connector
+    /// ([`tasty_net_ssh::SshSettings::entries`], with the SSH crate's sources) but the embedded
+    /// backend's (`embedded.*`, seen in [`tasty_net_ssh::SshConnector::inspect`]). A setting an
+    /// ssh option wins over (the target's, then one in `ssh.overrides`) shows the value that
+    /// wins with the source `target` or `override`
+    /// ([`tasty_net_ssh::SshConnector::applied_options`]); one whose value the SSH crate does
+    /// not read is left out, since ssh does not use the setting and the value is text.
+    fn applied(&self, target: &SshTarget) -> Vec<Setting> {
+        let mut applied = self.settings();
+        let mut ssh: Vec<Setting> = self
+            .connector
+            .settings()
+            .entries()
+            .into_iter()
+            .filter(|entry| !entry.key.starts_with(EMBEDDED_KEYS))
+            .map(|entry| Setting {
+                key: entry.key,
+                value: SettingValue::Ssh(entry.value),
+                source: SettingSource::Ssh(entry.source),
+            })
+            .collect();
+        for option in self.connector.applied_options(target) {
+            // A setting's own value is already its row; a target's option or an override
+            // that wins replaces it.
+            if let tasty_net_ssh::OptionSource::Setting(_) = option.source {
+                continue;
+            }
+            let time = option.time();
+            ssh.retain_mut(|setting| {
+                if setting.key != option.key {
+                    return true;
+                }
+                let Some(time) = time else {
+                    return false;
+                };
+                setting.value = SettingValue::Ssh(tasty_net_ssh::settings::Value::Duration(time));
+                setting.source = SettingSource::SshOption(option.source);
+                true
+            });
+        }
+        applied.extend(ssh);
+        applied
     }
 
     /// Chooses the attempt's backend and, for the embedded backend, resolves the target
@@ -408,9 +466,16 @@ impl SshTransport {
             target: ssh_target_text(target),
             remote_port: None,
         };
-        let applied = self.settings();
+        let applied = self.applied(target);
         if let Some(pending) = &options.pending {
             pending.update(|info| {
+                // The redialer's entry may show another transport's path (a P2P attempt's
+                // before this one): an SSH attempt is on an SSH path, the forward one until
+                // a holder or its first link says.
+                if !matches!(info.path, PathKind::SshForward | PathKind::SshRoleReversed) {
+                    info.path = PathKind::SshForward;
+                }
+                info.local_side = Side::Dialer;
                 info.segments = segments;
                 info.via = via;
                 put_applied(&mut info.applied, applied);
@@ -477,7 +542,11 @@ impl SshTransport {
                         // stays `reconnecting`.
                         (Some(shared), true) => {
                             let ssh = hold.ssh.clone();
-                            entry.update(|info| info.ssh = Some(ssh));
+                            let applied = hold.applied.clone();
+                            entry.update(|info| {
+                                info.ssh = Some(ssh);
+                                put_applied(&mut info.applied, applied);
+                            });
                             joined = Some(Joined::new(entry.clone(), shared.id()));
                         }
                         _ => entry.remove(),
@@ -521,6 +590,7 @@ impl SshTransport {
                     entry.phase(Phase::Handshake);
                 }
                 let hold = Arc::new(TunnelHold {
+                    applied: self.applied(target),
                     ssh: tunnel_info(&selected, &tunnel),
                     tunnel: Arc::clone(&tunnel),
                     entry: entry.cloned(),
@@ -1239,6 +1309,48 @@ mod tunnel_key_tests {
             eprintln!("could not remove {}: {e}", dir.display());
         }
     }
+
+    /// The redialer's entry after a P2P attempt shows that attempt's path and side: an SSH
+    /// attempt that takes it over puts it on the forward SSH path, with this side dialing.
+    #[test]
+    fn an_ssh_attempt_takes_the_redialers_entry_off_a_p2p_path() {
+        let table = ConnectionTable::default();
+        let pending = table.open(NewEntry {
+            previous: None,
+            parent: None,
+            peer: ConnectionPeer::default(),
+            path: PathKind::P2pUdp,
+            local_side: Side::Acceptor,
+            segments: Vec::new(),
+            via: Via::Loopback,
+            state: ConnectionState::Reconnecting,
+            phase: Some(Phase::RetryWait),
+            held: true,
+            path_fixed: false,
+        });
+        let transport = SshTransport::new(
+            SshLauncher::new("ssh"),
+            PortDiscoveryConfig {
+                remote_program: "netprog".into(),
+                remote_args: Vec::new(),
+                data_dir: ".netprog".into(),
+                port_file: "record".into(),
+                explicit_port_file: None,
+            },
+            PortMode::FileUnix,
+        );
+        let options = ConnectOptions {
+            pending: Some(pending.clone()),
+            ..ConnectOptions::default()
+        };
+        transport.start_entry(&SshTarget::parse("h.example"), &options);
+        let entry = table.connection(pending.id()).expect("listed");
+        assert_eq!(
+            (entry.path, entry.local_side),
+            (PathKind::SshForward, Side::Dialer)
+        );
+        assert!(matches!(entry.via, Via::Ssh { .. }), "{:?}", entry.via);
+    }
 }
 
 #[cfg(all(test, feature = "embedded-ssh"))]
@@ -1396,6 +1508,7 @@ mod ended_tunnel_tests {
         let port = tunnel.local_port();
         let tunnel = Arc::new(tunnel);
         let hold = Arc::new(TunnelHold {
+            applied: Vec::new(),
             ssh: tunnel_info(tunnel.backend(), &tunnel),
             tunnel: Arc::clone(&tunnel),
             entry: None,

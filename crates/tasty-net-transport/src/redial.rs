@@ -297,6 +297,10 @@ impl Redialer {
             return Err(RedialError::NotRedialed);
         }
         let started = clock.now();
+        // The lost entry's path, side and route until an attempt's transport says.
+        let path = lost_entry.as_ref().map_or(PathKind::SshForward, |e| e.path);
+        let local_side = lost_entry.as_ref().map_or(Side::Dialer, |e| e.local_side);
+        let via = lost_entry.as_ref().map_or(Via::Loopback, |e| e.via.clone());
         let pending = self.table.open(NewEntry {
             previous: Some(lost),
             parent: None,
@@ -307,10 +311,10 @@ impl Redialer {
                     ..ConnectionPeer::default()
                 })
                 .unwrap_or_default(),
-            path: lost_entry.as_ref().map_or(PathKind::SshForward, |e| e.path),
-            local_side: lost_entry.as_ref().map_or(Side::Dialer, |e| e.local_side),
+            path,
+            local_side,
             segments: Vec::new(),
-            via: lost_entry.as_ref().map_or(Via::Loopback, |e| e.via.clone()),
+            via: via.clone(),
             state: ConnectionState::Reconnecting,
             phase: Some(Phase::RetryWait),
             held: true,
@@ -318,7 +322,7 @@ impl Redialer {
             path_fixed: false,
         });
         let applied = config.settings();
-        pending.update(|info| info.applied = applied);
+        pending.update(|info| info.applied = applied.clone());
         let options = ConnectOptions {
             previous: Some(lost),
             name: lost_entry.as_ref().and_then(|e| e.peer.name.clone()),
@@ -343,6 +347,33 @@ impl Redialer {
             if clock.since(started) > config.give_up_after() {
                 return Err(exhausted(&pending, last));
             }
+            // Each attempt shows what it runs with: what an earlier attempt's transport put
+            // goes (an SSH attempt's rows and `ssh` field before a P2P one, a P2P attempt's
+            // path, route and P2P fields before an SSH one, and the peer either found or
+            // proved, all but the name the consumer gave), and so does an earlier P2P
+            // attempt's hold on the entry. The attempt's transport and handshake fill them
+            // again.
+            let own = applied.clone();
+            let route = via.clone();
+            let name = options.name.clone();
+            pending.disown_p2p(|info| {
+                info.applied = own;
+                info.peer = ConnectionPeer {
+                    name,
+                    ..ConnectionPeer::default()
+                };
+                info.path = path;
+                info.local_side = local_side;
+                info.segments = Vec::new();
+                info.via = route;
+                info.rtt = None;
+                info.p2p_id = None;
+                info.attempt = None;
+                #[cfg(feature = "ssh")]
+                {
+                    info.ssh = None;
+                }
+            });
             match attempt(&options) {
                 Ok(connected) => {
                     pending.hold(false, None);
@@ -473,6 +504,7 @@ mod tests {
     use crate::connection_table::ConnectionTableConfig;
     use crate::reject::{P2pCloseReason, RejectReason, TooOldEvidence};
     use crate::transport::ConnectError;
+    use tasty_net_identity::DeviceKey;
     use tasty_net_p2p::settings::SettingsError;
     use tasty_net_p2p::{P2pConnectError, P2pError};
     use tasty_net_rendezvous::tls::TlsError;
@@ -824,5 +856,89 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// An attempt starts from the lost entry's path, side and route and with no P2P fields:
+    /// what an earlier P2P attempt put on the redialer's entry (its path, route, RTT and
+    /// connection number) does not stay on the next attempt, which may go over SSH.
+    #[test]
+    fn an_attempt_does_not_keep_an_earlier_p2p_attempts_path_and_fields() {
+        let table = ConnectionTable::default();
+        let lost = ended(&table, Cause::Lost);
+        let config = RedialerConfig::new()
+            .with_initial(Duration::ZERO)
+            .with_max_attempts(2);
+        let redialer = Redialer::with_clock(&table, config, FakeClock::new(Duration::ZERO))
+            .expect("valid settings");
+        let mut seen = Vec::new();
+        let result = redialer.redial(lost, None, &AttemptCancel::new(), |options| {
+            let pending = options.pending.as_ref().expect("the redialer's entry");
+            let entry = table.connection(pending.id()).expect("listed");
+            seen.push((entry.path, entry.via.clone(), entry.rtt, entry.p2p_id));
+            // What a P2P attempt leaves behind when it fails.
+            pending.update(|info| {
+                info.path = PathKind::P2pUdp;
+                info.via = Via::Rendezvous {
+                    server: None,
+                    candidate: None,
+                    nat: None,
+                };
+                info.rtt = Some(Duration::from_millis(7));
+                info.p2p_id = Some(3);
+            });
+            Err::<(), _>(HandshakeError::TimedOut)
+        });
+        assert!(result.is_err(), "{result:?}");
+        let fresh = (PathKind::SshForward, Via::Loopback, None, None);
+        assert_eq!(seen, [fresh.clone(), fresh]);
+    }
+
+    /// An attempt starts with no peer but the name the consumer gave: the device ID and
+    /// instance ID an earlier attempt found or proved (a P2P attempt's peer, an SSH attempt's
+    /// discovery record) do not stay on the next attempt, which may reach another peer.
+    #[test]
+    fn an_attempt_does_not_keep_an_earlier_attempts_peer() {
+        let table = ConnectionTable::default();
+        let entry = table.open(NewEntry {
+            previous: None,
+            parent: None,
+            peer: ConnectionPeer {
+                name: Some("desk".to_owned()),
+                ..ConnectionPeer::default()
+            },
+            path: PathKind::SshForward,
+            local_side: Side::Dialer,
+            segments: Vec::new(),
+            via: Via::Loopback,
+            state: ConnectionState::Connected,
+            phase: None,
+            held: false,
+            path_fixed: true,
+        });
+        entry.transition(ConnectionState::Disconnected, None, Some(Cause::Lost));
+        let lost = entry.id();
+        let config = RedialerConfig::new()
+            .with_initial(Duration::ZERO)
+            .with_max_attempts(2);
+        let redialer = Redialer::with_clock(&table, config, FakeClock::new(Duration::ZERO))
+            .expect("valid settings");
+        let mut seen = Vec::new();
+        let result = redialer.redial(lost, None, &AttemptCancel::new(), |options| {
+            let pending = options.pending.as_ref().expect("the redialer's entry");
+            seen.push(table.connection(pending.id()).expect("listed").peer);
+            // What an attempt leaves behind when it fails after finding its peer.
+            pending.update(|info| {
+                info.peer.device_id = Some(DeviceKey::from_seed([4; 32]).id());
+                info.peer.instance_id = Some("instance-a".to_owned());
+                info.peer.instance_verified = true;
+            });
+            Err::<(), _>(HandshakeError::TimedOut)
+        });
+        assert!(result.is_err(), "{result:?}");
+        let fresh = ConnectionPeer {
+            name: Some("desk".to_owned()),
+            ..ConnectionPeer::default()
+        };
+        assert_eq!(seen, [fresh.clone(), fresh]);
     }
 }

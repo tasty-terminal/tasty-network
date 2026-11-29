@@ -119,8 +119,11 @@ impl SshLauncher {
 
     /// The ssh options from settings as ssh uses them for `target`: `ServerAliveInterval`,
     /// `ServerAliveCountMax` and `ConnectTimeout`, each with its value and source. The first two
-    /// go before the target's options and win over them; a `ConnectTimeout` in the target's
-    /// options wins over the setting (source `target`).
+    /// go before the target's options and win over them. For `ConnectTimeout` ssh reads the
+    /// target's options, then `ssh.overrides`, then the setting, skipping `none`: a value in
+    /// the target's options wins (source `target`), then one in `ssh.overrides` (source
+    /// `override`). Port discovery judges a slow failure by the target's value or the setting,
+    /// not by `ssh.overrides`.
     pub fn applied_options(&self, target: &SshTarget) -> Vec<AppliedOption> {
         crate::applied_options(&self.settings, target)
     }

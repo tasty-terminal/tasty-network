@@ -939,20 +939,21 @@ pub fn dial_handshake(
         (Err(error), Some(entry)) => entry.note_cause(Cause::of_handshake(error)),
         (_, None) => {}
     }
-    settle_join(joined.as_ref(), link.as_ref().err());
+    settle_join(joined.as_ref(), link.as_ref().map(|link| &link.peer));
     drop(endpoint);
     link
 }
 
-/// A reconnection that joined a shared tunnel ends naming it once the handshake succeeded;
-/// a failure ends it with the failure (a redialer's entry only keeps the cause).
-fn settle_join(joined: Option<&Joined>, failed: Option<&HandshakeError>) {
+/// A reconnection that joined a shared tunnel ends naming it, with the peer it proved, once
+/// the handshake succeeded; a failure ends it with the failure (a redialer's entry only
+/// keeps the cause).
+fn settle_join(joined: Option<&Joined>, handshake: Result<&PeerInfo, &HandshakeError>) {
     let Some(joined) = joined else {
         return;
     };
-    match failed {
-        None => joined.succeeded(),
-        Some(error) => joined.failed(Cause::of_handshake(error)),
+    match handshake {
+        Ok(peer) => joined.succeeded(peer),
+        Err(error) => joined.failed(Cause::of_handshake(error)),
     }
 }
 
@@ -1033,7 +1034,7 @@ pub fn dial_request(
         (Err(error), Some(entry)) => entry.note_cause(Cause::of_handshake(error)),
         (_, None) => {}
     }
-    settle_join(joined.as_ref(), client.as_ref().err());
+    settle_join(joined.as_ref(), client.as_ref().map(|(_, _, peer)| peer));
     drop(endpoint);
     client.map(|(client, _, _)| client)
 }

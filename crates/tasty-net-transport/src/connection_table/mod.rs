@@ -515,9 +515,15 @@ impl Joined {
         }
     }
 
-    /// The handshake on the shared tunnel succeeded.
-    pub(crate) fn succeeded(&self) {
+    /// The handshake on the shared tunnel succeeded with `peer`: the reconnection's entry
+    /// shows the peer it proved, as the entry it joined does.
+    pub(crate) fn succeeded(&self, peer: &PeerInfo) {
         self.settled.store(true, Ordering::Release);
+        self.pending.update(|info| {
+            info.peer.device_id = Some(peer.device_id);
+            info.peer.instance_id = Some(peer.shown_instance_id().to_string());
+            info.peer.instance_verified = true;
+        });
         self.pending.transition(
             ConnectionState::Disconnected,
             None,

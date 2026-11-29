@@ -176,6 +176,11 @@ impl FakeSsh {
 
     /// A transport whose launcher records the PID of every ssh child.
     fn transport(&self) -> SshTransport {
+        self.transport_with(SshSettings::new())
+    }
+
+    /// [`FakeSsh::transport`] whose launcher runs with `settings`.
+    fn transport_with(&self, settings: SshSettings) -> SshTransport {
         let pids = Arc::clone(&self.pids);
         let hook = SpawnHook::new(move |mut cmd| {
             let child = cmd.spawn()?;
@@ -190,7 +195,9 @@ impl FakeSsh {
             explicit_port_file: None,
         };
         SshTransport::new(
-            SshLauncher::new(&self.script).with_spawn_hook(hook),
+            SshLauncher::new(&self.script)
+                .with_settings(settings)
+                .with_spawn_hook(hook),
             discovery,
             PortMode::FileUnix,
         )
@@ -732,7 +739,17 @@ fn ssh_connection_reports_applied_sources() {
     let fake = FakeSsh::new("applied");
     fake.publish_record(server.addr.port(), token('a'), "instance-1");
     let table = ConnectionTable::default();
-    let transport = fake.transport().with_connections(table.clone());
+    // One SSH crate value given, with the value of its default.
+    let mut ssh_settings = SshSettings::new();
+    ssh_settings
+        .set(
+            "ssh.server_alive_interval",
+            tasty_net_ssh::settings::Value::Duration(Duration::from_secs(15)),
+        )
+        .expect("a valid value");
+    let transport = fake
+        .transport_with(ssh_settings)
+        .with_connections(table.clone());
     // The lost connection: an attempt whose ssh cannot start.
     let broken = SshTransport::new(
         SshLauncher::new(fake.script.with_extension("missing")).with_settings(system_only()),
@@ -822,6 +839,45 @@ fn ssh_connection_reports_applied_sources() {
     assert_eq!(source("redial.initial"), "configured");
     // The transport's own value, not given.
     assert_eq!(source("ssh_transport.local_connect_timeout"), "default");
+    // The SSH crate's values the tunnel ran with: the one given with its default value is
+    // configured, the others default.
+    let value = |key: &str| {
+        entry
+            .applied
+            .iter()
+            .find(|s| s.key == key)
+            .map(|s| s.value)
+            .unwrap_or_else(|| panic!("{key} is not applied"))
+    };
+    assert_eq!(source("ssh.server_alive_interval"), "configured");
+    assert_eq!(
+        value("ssh.server_alive_interval"),
+        tasty_net_transport::settings::SettingValue::Ssh(tasty_net_ssh::settings::Value::Duration(
+            Duration::from_secs(15)
+        ))
+    );
+    for key in [
+        "ssh.connect_timeout",
+        "tunnel.ready_timeout",
+        "backoff.initial",
+    ] {
+        assert_eq!(source(key), "default", "{key}");
+    }
+    assert_eq!(
+        entry
+            .applied
+            .iter()
+            .filter(|s| matches!(
+                s.source,
+                tasty_net_transport::settings::SettingSource::Ssh(_)
+            ))
+            .count(),
+        tasty_net_ssh::settings::DEFAULTS
+            .iter()
+            .filter(|s| !s.key.starts_with("embedded."))
+            .count(),
+        "every numeric setting of the SSH crate but the embedded backend's, once"
+    );
     for key in [
         "redial.multiplier",
         "redial.max_delay",
@@ -831,6 +887,260 @@ fn ssh_connection_reports_applied_sources() {
     ] {
         assert_eq!(source(key), "default", "{key}");
     }
+}
+
+/// A target's own `ConnectTimeout` wins over `ssh.connect_timeout`, so the entry shows the
+/// target's value with the source `target`. A value the SSH crate does not read is not shown:
+/// ssh does not use the setting, and the value is text (`applied_options` shows it).
+#[test]
+fn a_target_connect_timeout_shows_in_applied_as_the_targets() {
+    let server = echo_server(token('a'));
+    let fake = FakeSsh::new("target-timeout");
+    fake.publish_record(server.addr.port(), token('a'), "instance-1");
+    let table = ConnectionTable::default();
+    let transport = fake.transport().with_connections(table.clone());
+    let cancel = AttemptCancel::new();
+    let shown_for = |options: &[&str]| {
+        let mut target = target();
+        target.extra_options = options.iter().map(|o| (*o).to_owned()).collect();
+        let conn = transport.connect(&target, &cancel).expect("connect");
+        let id = table.connections().last().expect("the entry").id;
+        let link =
+            dial_handshake(conn, &client(), Holder::Dialer, None, &cancel).expect("handshake");
+        let entry = table.connection(id).expect("the entry");
+        drop(link);
+        entry
+            .applied
+            .iter()
+            .find(|s| s.key == "ssh.connect_timeout")
+            .map(|s| (s.value, s.source.as_str()))
+    };
+    let time = |secs| {
+        SettingValue::Ssh(tasty_net_ssh::settings::Value::Duration(
+            Duration::from_secs(secs),
+        ))
+    };
+    assert_eq!(shown_for(&[]), Some((time(10), "default")));
+    assert_eq!(
+        shown_for(&["ConnectTimeout=1m"]),
+        Some((time(60), "target"))
+    );
+    assert_eq!(shown_for(&["ConnectTimeout=ten"]), None);
+}
+
+/// An `ssh.overrides` entry for `ConnectTimeout` wins over `ssh.connect_timeout` when the
+/// target sets none (ssh reads the target's options, then the overrides, then this crate's
+/// own value), so the entry shows it with the source `override`.
+#[test]
+fn an_override_connect_timeout_shows_in_applied_as_the_overrides() {
+    let server = echo_server(token('a'));
+    let fake = FakeSsh::new("override-timeout");
+    fake.publish_record(server.addr.port(), token('a'), "instance-1");
+    let table = ConnectionTable::default();
+    let mut settings = SshSettings::new();
+    settings
+        .set_list("ssh.overrides", &["ConnectTimeout=3"])
+        .expect("a valid override");
+    let transport = fake
+        .transport_with(settings)
+        .with_connections(table.clone());
+    let cancel = AttemptCancel::new();
+    let conn = transport.connect(&target(), &cancel).expect("connect");
+    let link = dial_handshake(conn, &client(), Holder::Dialer, None, &cancel).expect("handshake");
+    let entry = table.connections().pop().expect("the entry");
+    let shown = entry
+        .applied
+        .iter()
+        .find(|s| s.key == "ssh.connect_timeout")
+        .map(|s| (s.value, s.source.as_str()));
+    assert_eq!(
+        shown,
+        Some((
+            SettingValue::Ssh(tasty_net_ssh::settings::Value::Duration(
+                Duration::from_secs(3)
+            )),
+            "override"
+        ))
+    );
+    drop(link);
+}
+
+/// A redial that joins a shared tunnel shows the values the tunnel was opened with, which its
+/// channel runs with, not the ones its transport was given since.
+#[test]
+fn a_redial_that_joins_a_shared_tunnel_shows_the_tunnels_values() {
+    let server = echo_server(token('a'));
+    let fake = FakeSsh::new("join-applied");
+    fake.publish_record(server.addr.port(), token('a'), "instance-1");
+    let table = ConnectionTable::default();
+    let transport = fake.transport().with_connections(table.clone());
+    let cancel = AttemptCancel::new();
+    let conn = transport.connect(&target(), &cancel).expect("connect");
+    let _first = dial_handshake(conn, &client(), Holder::Dialer, None, &cancel).expect("handshake");
+    // The same transport, its shared tunnel still open, with a value changed.
+    let transport = transport.with_local_connect_timeout(Duration::from_secs(7));
+    let broken = broken_transport(&fake, &table);
+    assert!(broken.connect(&target(), &cancel).is_err());
+    let lost = table.connections().last().expect("the lost entry").id;
+    let redialer = Redialer::new(
+        &table,
+        RedialerConfig::new()
+            .with_initial(Duration::from_millis(1))
+            .with_jitter(0.0)
+            .with_max_attempts(1),
+    )
+    .expect("valid");
+    let _joined = redialer
+        .redial(lost, None, &cancel, |options| {
+            let conn = transport
+                .connect_with(&target(), &cancel, options)
+                .map_err(HandshakeError::Connect)?;
+            dial_handshake(conn, &client(), Holder::Dialer, None, &cancel)
+        })
+        .expect("joined");
+    assert_eq!(fake.tunnels_started(), 1);
+    let pending = table
+        .connections()
+        .into_iter()
+        .find(|e| e.previous == Some(lost))
+        .expect("the redial's entry");
+    let shown = pending
+        .applied
+        .iter()
+        .find(|s| s.key == "ssh_transport.local_connect_timeout")
+        .map(|s| (s.value, s.source.as_str()));
+    assert_eq!(
+        shown,
+        Some((SettingValue::Duration(Duration::from_secs(5)), "default")),
+        "{:#?}",
+        pending.applied
+    );
+    // The reconnection's entry shows the peer its handshake proved, as the joined one does.
+    let joined = table.connections()[0].clone();
+    assert!(joined.peer.instance_verified, "{:#?}", joined.peer);
+    assert_eq!(pending.peer.device_id, joined.peer.device_id);
+    assert_eq!(pending.peer.instance_id, joined.peer.instance_id);
+    assert!(pending.peer.instance_verified, "{:#?}", pending.peer);
+}
+
+/// An SSH entry's `applied` leaves the embedded backend's settings out, even one given: the
+/// entry's `ssh` field names its backend, and `SshConnector::inspect` shows those values.
+#[test]
+fn an_ssh_entry_leaves_the_embedded_settings_out() {
+    let server = echo_server(token('a'));
+    let fake = FakeSsh::new("no-embedded-rows");
+    fake.publish_record(server.addr.port(), token('a'), "instance-1");
+    let table = ConnectionTable::default();
+    let mut settings = SshSettings::new();
+    settings
+        .set(
+            "embedded.auth_timeout",
+            tasty_net_ssh::settings::Value::Duration(Duration::from_secs(30)),
+        )
+        .expect("a valid value");
+    let transport = fake
+        .transport_with(settings)
+        .with_connections(table.clone());
+    // Contrast: the connector has embedded settings, the one given among them.
+    let given: Vec<_> = transport
+        .connector()
+        .settings()
+        .entries()
+        .into_iter()
+        .filter(|e| e.key.starts_with("embedded."))
+        .map(|e| (e.key, e.source))
+        .collect();
+    assert!(
+        given.contains(&(
+            "embedded.auth_timeout",
+            tasty_net_ssh::settings::Source::Configured
+        )),
+        "{given:?}"
+    );
+    let cancel = AttemptCancel::new();
+    let conn = transport.connect(&target(), &cancel).expect("connect");
+    let link = dial_handshake(conn, &client(), Holder::Dialer, None, &cancel).expect("handshake");
+    let entry = table.connections().pop().expect("the entry");
+    let embedded: Vec<_> = entry
+        .applied
+        .iter()
+        .filter(|s| s.key.starts_with("embedded."))
+        .map(|s| s.key)
+        .collect();
+    assert_eq!(embedded, Vec::<&str>::new());
+    // Contrast: the other SSH crate settings are there.
+    assert!(
+        entry.applied.iter().any(|s| s.key == "ssh.connect_timeout"),
+        "{:#?}",
+        entry.applied
+    );
+    drop(link);
+}
+
+/// A redial whose SSH attempt failed and whose next attempt goes another way (P2P) does not
+/// keep the SSH rows or the `ssh` field: each attempt starts with the redialer's own values,
+/// and its transport adds its own.
+#[test]
+fn a_redial_attempt_does_not_keep_an_earlier_ssh_attempts_values() {
+    let fake = FakeSsh::new("redial-switch");
+    let table = ConnectionTable::default();
+    let broken = broken_transport(&fake, &table);
+    let cancel = AttemptCancel::new();
+    assert!(broken.connect(&target(), &cancel).is_err());
+    let lost = table.connections().last().expect("the lost entry").id;
+    let redialer = Redialer::new(
+        &table,
+        RedialerConfig::new()
+            .with_initial(Duration::from_millis(1))
+            .with_jitter(0.0)
+            .with_max_attempts(2),
+    )
+    .expect("valid");
+    let keys = || -> (Vec<&'static str>, bool) {
+        let entry = table
+            .connections()
+            .into_iter()
+            .find(|e| e.previous == Some(lost))
+            .expect("the redial's entry");
+        (
+            entry.applied.iter().map(|s| s.key).collect(),
+            entry.ssh.is_some(),
+        )
+    };
+    let ssh = |key: &&str| key.starts_with("ssh.") || key.starts_with("ssh_transport.");
+    let mut number = 0;
+    let mut seen = Vec::new();
+    let result = redialer.redial(lost, None, &cancel, |options| {
+        number += 1;
+        if number == 1 {
+            let failed = broken
+                .connect_with(&target(), &cancel, options)
+                .map_err(HandshakeError::Connect);
+            seen.push(keys());
+            return failed.map(drop);
+        }
+        // The second attempt, as a P2P one would, finds the entry before it reports.
+        seen.push(keys());
+        Err(HandshakeError::Connect(ConnectError::Cancelled))
+    });
+    assert!(result.is_err());
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    let (ssh_keys, ssh_field) = &seen[0];
+    assert!(
+        ssh_keys.iter().any(ssh),
+        "the SSH attempt shows its values: {seen:?}"
+    );
+    assert!(*ssh_field, "the SSH attempt fills the ssh field");
+    let (next_keys, next_field) = &seen[1];
+    assert!(
+        !next_keys.iter().any(ssh),
+        "the next attempt kept the SSH rows: {next_keys:?}"
+    );
+    assert!(next_keys.contains(&"redial.initial"), "{next_keys:?}");
+    assert!(
+        !*next_field,
+        "the next attempt kept the SSH attempt's ssh field"
+    );
 }
 
 /// Settings that keep the system backend: an attempt whose program is missing ends without
