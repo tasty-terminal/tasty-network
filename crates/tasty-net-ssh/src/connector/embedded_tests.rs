@@ -1652,6 +1652,68 @@ fn a_refusal_of_the_discovery_purpose_only_stays_a_configuration_refusal() {
 }
 
 #[test]
+fn a_remote_command_of_the_configuration_refuses_every_purpose_with_a_command() {
+    let dir = Dir::new("remote-command");
+    // OpenSSH refuses a command line and a `RemoteCommand` together before connecting
+    // (`ssh.c` "Cannot execute command-line and remote command."); a tunnel has no command.
+    let (connector, selected) = embedded_with(
+        &dir,
+        "Host *\n  HostName 127.0.0.1\n  Port 9\n  RemoteCommand echo configured\n",
+    );
+    let target = SshTarget::parse("h.example");
+    let conflict = |refusal: &RefusalNote| {
+        assert_eq!(refusal.kind, "config_error", "{refusal:?}");
+        assert_eq!(
+            refusal.message, "Cannot execute command-line and remote command.",
+            "{refusal:?}"
+        );
+    };
+    assert!(
+        connector
+            .resolve(&selected, &target, &SshPurpose::Tunnel)
+            .is_ok(),
+        "the tunnel purpose is not refused"
+    );
+    for purpose in [
+        SshPurpose::Exec {
+            command: "true".into(),
+        },
+        SshPurpose::Sftp,
+    ] {
+        match connector.resolve(&selected, &target, &purpose) {
+            Err(SshBackendError::ConfigRefused { refusal, .. }) => conflict(&refusal),
+            other => panic!("{purpose:?} not refused: {other:?}"),
+        }
+    }
+    match connector.exec(&target, "true", crate::ExecOptions::default()) {
+        Err(crate::ExecError::Backend(SshBackendError::ConfigRefused { refusal, .. })) => {
+            conflict(&refusal);
+        }
+        Err(e) => panic!("not a configuration refusal: {e:?}"),
+        Ok(_) => panic!("the exec started"),
+    }
+    let error = connector
+        .discover_remote_port(
+            &selected,
+            &target,
+            crate::PortMode::Auto,
+            &crate::PortDiscoveryConfig {
+                remote_program: "tasty".into(),
+                remote_args: vec!["port".into()],
+                data_dir: ".tasty".into(),
+                port_file: "port".into(),
+                explicit_port_file: None,
+            },
+            crate::decode_port,
+        )
+        .expect_err("refused");
+    match error.config_refused() {
+        Some(SshBackendError::ConfigRefused { refusal, .. }) => conflict(refusal),
+        other => panic!("not a configuration refusal: {other:?} ({error:?})"),
+    }
+}
+
+#[test]
 fn a_partial_success_starts_the_method_order_over() {
     use crate::embedded::test_server::{AuthRule, Event};
     let dir = Dir::new("partial");
