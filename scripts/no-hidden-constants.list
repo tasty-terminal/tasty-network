@@ -1,7 +1,7 @@
 # no-hidden-constants의 목록 하나(docs/design/testing.md "설정값 시험"). 칸은 탭으로 나눈다.
 # 종류와 칸은 scripts/check-no-hidden-constants.sh 머리 주석에 있다.
 # 뒤 크레이트(tasty-net-p2p)는 target·settings·table 줄과 자기 파일의 allow 줄을 이 파일에
-# 더한다. transport의 연결 목록·Redialer·링크 ID 몫은 파일 끝 transport 묶음에 있다.
+# 더한다. transport(src/ 전체)와 frame의 몫은 파일 끝 transport 묶음에 있다.
 # 와이어 형식 상수는 docs/design/p2p.md "와이어 형식 상수 (설정 아님)" 표에 있는 값만 올린다.
 target	crates/tasty-net-rendezvous/src/
 settings	crates/tasty-net-rendezvous/src/settings.rs
@@ -189,10 +189,8 @@ allow	crates/tasty-net-topology/src/model.rs	pair[1]	hex 두 자의 둘째
 allow	crates/tasty-net-topology/src/model.rs	+ 10	hex: a는 10
 allow	crates/tasty-net-topology/src/local.rs	unwrap_or(u64::MAX)	RTT 밀리초 변환이 넘치면 타입 최대로 포화
 allow	crates/tasty-net-topology/src/ids.rs	[0u8; 16]	형식: request_id·branch는 128비트 난수
-# transport: 연결 목록(ConnectionTable)·Redialer·링크 ID
-target	crates/tasty-net-transport/src/connection_table/
-target	crates/tasty-net-transport/src/redial.rs
-target	crates/tasty-net-transport/src/link_id.rs
+# transport: src/ 전체. 설정 표는 transport.md "전송 설정값"·"보관 상한과 재연결 도우미"·"P2P 받는 쪽 대기 상한"
+target	crates/tasty-net-transport/src/
 settings	crates/tasty-net-transport/src/settings.rs
 table	crates/tasty-net-transport/src/settings.rs	transport.md	전송 설정값
 table	crates/tasty-net-transport/src/settings.rs	transport.md	보관 상한과 재연결 도우미
@@ -221,6 +219,124 @@ allow	crates/tasty-net-transport/src/link_id.rs	const LINK_ID_LEN: usize = 16	�
 allow	crates/tasty-net-transport/src/link_id.rs	const CREDENTIAL_LEN: usize = 32	형식: bulk 자격 32 B (handshake.md bulk 자격)
 allow	crates/tasty-net-transport/src/link_id.rs	[0u8;	버퍼를 0으로 채워 만든다
 
+# transport의 나머지 파일(docs/design/transport.md "전송 설정값"의 "설정이 아닌 값")
+allow	crates/tasty-net-transport/src/bulk.rs	32	형식: bulk 자격 32 B (handshake.md bulk 자격)
+allow	crates/tasty-net-transport/src/cancel.rs	fetch_add(1,	세기: 등록 번호를 하나씩
+allow	crates/tasty-net-transport/src/end.rs	const SETTLED: u8 = 0x80	끝 상태 바이트의 확정 비트(프로세스 안 표현)
+allow	crates/tasty-net-transport/src/end.rs	const REASON: u8 = 0x7f	끝 상태 바이트의 사유 비트(프로세스 안 표현)
+allow	crates/tasty-net-transport/src/end.rs	enum EndReason = 1, 2	끝 사유의 순위: 강제 종료가 손실보다 높다(사유는 올라가기만 한다)
+allow	crates/tasty-net-transport/src/end.rs	1 =>	사유 비트 1은 Lost
+allow	crates/tasty-net-transport/src/end.rs	2 =>	사유 비트 2는 Forced
+allow	crates/tasty-net-transport/src/end.rs	SETTLED == 0	확정 비트가 없음
+allow	crates/tasty-net-transport/src/end.rs	REASON != 0	사유가 올랐음
+allow	crates/tasty-net-transport/src/end.rs	strong_count() > 0	살아 있는 약한 참조만 남긴다
+allow	crates/tasty-net-transport/src/handshake.rs	fetch_sub(1,	세기: 끝난 handshake 하나를 뺌
+allow	crates/tasty-net-transport/src/handshake.rs	n + 1	세기: handshake 하나를 더함
+allow	crates/tasty-net-transport/src/handshake.rs	AtomicUsize::new(0)	세기: 진행 중 handshake 0에서 시작
+allow	crates/tasty-net-transport/src/handshake.rs	[0u8; 1]	한 바이트씩 읽는 버퍼(첫 줄, 승인 대기의 채널 보기)
+allow	crates/tasty-net-transport/src/handshake.rs	byte[0]	한 바이트 버퍼의 첨자
+allow	crates/tasty-net-transport/src/handshake.rs	Ok(0)	읽은 바이트 0은 스트림 끝
+allow	crates/tasty-net-transport/src/handshake.rs	+ 1 > max_len	와이어 형식: 줄 끝 한 바이트를 더한 첫 줄 상한(MAX_HANDSHAKE_LINE)
+allow	crates/tasty-net-transport/src/handshake.rs	+ 2 > max_len	와이어 형식: 이 바이트와 아직 올 줄 끝을 더한 첫 줄 상한
+allow	crates/tasty-net-transport/src/handshake.rs	[0u8; 4096]	거절 뒤 남은 바이트를 읽어 버리는 버퍼(읽는 단위일 뿐 상한이 아니다)
+allow	crates/tasty-net-transport/src/handshake.rs	ack.proto == 0	와이어 형식: proto가 없는 ACK(0으로 읽는다)
+allow	crates/tasty-net-transport/src/handshake.rs	ack.proto == 1	와이어 형식: handshake v1의 ACK
+allow	crates/tasty-net-transport/src/handshake.rs	[u8; 32]	형식: bulk 자격 32 B (handshake.md bulk 자격)
+allow	crates/tasty-net-transport/src/hex.rs	const DIGITS: &[u8; 16] = b"0123456789abcdef"	형식: hex 글자 16개
+allow	crates/tasty-net-transport/src/hex.rs	* 2	형식: 바이트마다 hex 두 자
+allow	crates/tasty-net-transport/src/hex.rs	>> 4	형식: 바이트의 위 4비트
+allow	crates/tasty-net-transport/src/hex.rs	<< 4	형식: 바이트의 위 4비트
+allow	crates/tasty-net-transport/src/hex.rs	0x0f	형식: 바이트의 아래 4비트
+allow	crates/tasty-net-transport/src/hex.rs	chunks_exact(2)	형식: hex 두 자가 한 바이트
+allow	crates/tasty-net-transport/src/hex.rs	pair[0]	hex 두 자 묶음의 첨자
+allow	crates/tasty-net-transport/src/hex.rs	pair[1]	hex 두 자 묶음의 첨자
+allow	crates/tasty-net-transport/src/hex.rs	+ 10	형식: hex 글자 a~f는 10~15
+allow	crates/tasty-net-transport/src/hex.rs	[0u8;	버퍼를 0으로 채워 만든다
+allow	crates/tasty-net-transport/src/hex.rs	32	형식: nonce·bulk 자격 32 B (handshake.md)
+allow	crates/tasty-net-transport/src/hex.rs	[0u8; 8]	난수 u64 하나 8 B
+allow	crates/tasty-net-transport/src/hex.rs	1u64 <<	[0, 1) 난수: 위 53비트를 2^53으로 나눔
+allow	crates/tasty-net-transport/src/link.rs	[u8; 32]	형식: bulk 자격 32 B (handshake.md bulk 자격)
+allow	crates/tasty-net-transport/src/memory.rs	Ok(0)	닫힌 파이프와 빈 버퍼: 옮긴 바이트 0
+allow	crates/tasty-net-transport/src/memory.rs	const WAIT_SLICE: Duration = Duration::from_secs(60 * 60)	시험용 메모리 전송이 한 번에 기다리는 조각 1 h: 남은 시간을 나눠 기다릴 뿐 전체 대기는 읽기 시간 제한 그대로라 동작값이 아니다. Instant 끝 근처의 시간을 플랫폼이 기한으로 못 바꾸는 일을 막는다
+allow	crates/tasty-net-transport/src/p2p/conn.rs	AtomicU64::new(1)	연결 번호는 1부터 매긴다
+allow	crates/tasty-net-transport/src/p2p/conn.rs	fetch_add(1,	세기: 연결 번호를 하나씩
+allow	crates/tasty-net-transport/src/p2p/conn.rs	Duration::ZERO	기다리지 않고 연결이 닫혔는지만 본다
+allow	crates/tasty-net-transport/src/p2p/conn.rs	+= 1	세기: 열린 채널 하나를 더함
+allow	crates/tasty-net-transport/src/p2p/conn.rs	strong_count() > 0	살아 있는 약한 참조만 남긴다
+allow	crates/tasty-net-transport/src/p2p/conn.rs	saturating_sub(1)	세기: 닫힌 채널 하나를 뺌
+allow	crates/tasty-net-transport/src/p2p/conn.rs	open > 0	열린 채널이 남았는지
+allow	crates/tasty-net-transport/src/p2p/stream.rs	const STREAM_CLOSE_CODE: u32 = 0	와이어 형식: 스트림 reset·stop의 응용 코드 0(받는 쪽은 코드로 판정하지 않는다)
+allow	crates/tasty-net-transport/src/p2p/stream.rs	Duration::ZERO	기다리지 않고 연결이 닫혔는지만 본다
+allow	crates/tasty-net-transport/src/p2p/stream.rs	[0u8; 4096]	남은 바이트를 읽어 버리는 버퍼(읽는 단위일 뿐 상한이 아니다)
+allow	crates/tasty-net-transport/src/p2p/stream.rs	Ok(0)	읽은 바이트 0은 스트림 끝
+allow	crates/tasty-net-transport/src/p2p/stream.rs	n == 0	읽은 바이트 0은 스트림 끝
+allow	crates/tasty-net-transport/src/p2p/table.rs	seen: 0	새 연결: 따라 읽은 이력 0에서 시작
+allow	crates/tasty-net-transport/src/p2p/table.rs	unwrap_or(u64::MAX)	변환이 넘치면 타입 최대로 포화(이력 수)
+allow	crates/tasty-net-transport/src/p2p/table.rs	unwrap_or(usize::MAX)	변환이 넘치면 타입 최대로 포화(건너뛸 이력 수)
+allow	crates/tasty-net-transport/src/request.rs	AtomicU64::new(1)	요청 ID는 1부터 매긴다
+allow	crates/tasty-net-transport/src/request.rs	fetch_add(1,	세기: 요청 ID를 하나씩
+allow	crates/tasty-net-transport/src/secrets.rs	[u8; 32]	형식: bulk 자격 32 B (handshake.md bulk 자격)
+allow	crates/tasty-net-transport/src/secrets.rs	/ 2	형식: hex 두 자가 한 바이트
+allow	crates/tasty-net-transport/src/secrets.rs	let mut at = 0	글의 첫머리부터
+allow	crates/tasty-net-transport/src/secrets.rs	is_multiple_of(2)	형식: hex는 두 자씩
+allow	crates/tasty-net-transport/src/secrets.rs	to_digit(16)	형식: hex는 16진
+allow	crates/tasty-net-transport/src/secrets.rs	chunks_exact(2)	형식: hex 두 자가 한 바이트
+allow	crates/tasty-net-transport/src/secrets.rs	pair[0]	hex 두 자 묶음의 첨자
+allow	crates/tasty-net-transport/src/secrets.rs	pair[1]	hex 두 자 묶음의 첨자
+allow	crates/tasty-net-transport/src/secrets.rs	<< 4	형식: 바이트의 위 4비트
+allow	crates/tasty-net-transport/src/secrets.rs	const SHORTEST_SECRET: usize = 32	가리기 규칙: 가릴 비밀의 가장 짧은 길이 32 B(hex 64자). 설정으로 두면 비밀이 새는 값을 고를 수 있어 고정한다(transport.md 상대 글의 비밀 가림)
+allow	crates/tasty-net-transport/src/ssh.rs	strong_count() > 0	살아 있는 약한 참조만 남긴다
+allow	crates/tasty-net-transport/src/ssh.rs	insert(0,	로컬 포워딩 구간을 구간 목록 앞에 둔다
+allow	crates/tasty-net-transport/src/ssh.rs	u16::MIN	포트 0: OS가 고르는 루프백 포트에 묶는다
+allow	crates/tasty-net-transport/src/wake.rs	ok != 0	Windows API: CancelIoEx의 성공은 0이 아닌 값
+allow	crates/tasty-net-transport/src/wire.rs	const PROTO: u32 = 2	와이어 형식: handshake 판 2 (handshake.md)
+allow	crates/tasty-net-transport/src/wire.rs	const MAX_HANDSHAKE_LINE: usize = 64 * 1024	와이어 형식: handshake 줄의 상한 64 KiB(상대가 보내는 크기의 상한, crates.md 설정값 규칙)
+allow	crates/tasty-net-transport/src/wire.rs	bytes.len() <= 64	와이어 형식: 능력 이름 1~64 B (handshake.md)
+allow	crates/tasty-net-transport/src/wire.rs	[u8; 32]	형식: nonce·bulk 자격 32 B (handshake.md)
+allow	crates/tasty-net-transport/src/wire.rs	"id": 1	와이어 형식: 첫 메시지의 JSON-RPC id 1
+allow	crates/tasty-net-transport/src/wire.rs	+ 1 > MAX_HANDSHAKE_LINE	와이어 형식: 줄 끝 한 바이트를 더한 줄 상한
+allow	crates/tasty-net-transport/src/wire.rs	1 =>	와이어 형식: proto 1은 옛 handshake
+allow	crates/tasty-net-transport/src/wire.rs	decode::<32>	형식: nonce·bulk 자격 32 B의 hex
+allow	crates/tasty-net-transport/src/wire.rs	None => 0	와이어 형식: proto가 없으면 0(어느 거절·성공도 받지 않는다)
+allow	crates/tasty-net-transport/src/wire.rs	unwrap_or(u32::MAX)	변환이 넘치면 타입 최대로 포화(서명 대상의 길이 접두)
+# tasty-net-frame: 와이어 형식만 남는다. heartbeat 값은 transport 설정(link.heartbeat_interval·link.read_timeout)이다.
+target	crates/tasty-net-frame/src/
+allow	crates/tasty-net-frame/src/lib.rs	const FRAME_HEADER_LEN: usize = 5	와이어 형식: 프레임 머리 5 B(tag 1 B + 길이 4 B)
+allow	crates/tasty-net-frame/src/lib.rs	const MAX_FRAME_LEN: u32 = 1 << 20	와이어 형식: 프레임 payload 상한 1 MiB(상대가 보내는 크기의 상한, crates.md 설정값 규칙 frame 행)
+allow	crates/tasty-net-frame/src/lib.rs	enum StreamTag = 0, 1, 2, 3, 4	와이어 형식: 프레임 tag 값
+allow	crates/tasty-net-frame/src/lib.rs	0 =>	와이어 형식: tag 0 Data
+allow	crates/tasty-net-frame/src/lib.rs	1 =>	와이어 형식: tag 1 Control
+allow	crates/tasty-net-frame/src/lib.rs	2 =>	와이어 형식: tag 2 Ping
+allow	crates/tasty-net-frame/src/lib.rs	3 =>	와이어 형식: tag 3 Detach
+allow	crates/tasty-net-frame/src/lib.rs	4 =>	와이어 형식: tag 4 MeshData
+allow	crates/tasty-net-frame/src/lib.rs	[0u8;	버퍼를 0으로 채워 만든다
+allow	crates/tasty-net-frame/src/lib.rs	hdr[0]	와이어 형식: 머리 첫 바이트는 tag
+allow	crates/tasty-net-frame/src/lib.rs	u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]])	와이어 형식: 머리 1~4 B는 길이(BE)
+allow	crates/tasty-net-frame/src/lib.rs	with_capacity(4 +	와이어 형식: mux 접두 4 B
+allow	crates/tasty-net-frame/src/lib.rs	buf.len() < 4	와이어 형식: mux 접두 4 B
+allow	crates/tasty-net-frame/src/lib.rs	u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]])	와이어 형식: mux 접두는 surface ID 4 B(BE)
+allow	crates/tasty-net-frame/src/lib.rs	&buf[4..]	와이어 형식: mux 접두 뒤가 payload
+allow	crates/tasty-net-frame/src/bulk.rs	const BULK_CHUNK_HEADER_LEN: usize = 12	와이어 형식: bulk 청크 머리 12 B(transfer_id 8 B + seq 4 B)
+allow	crates/tasty-net-frame/src/bulk.rs	u64::from_be_bytes([buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],])	와이어 형식: bulk 청크 머리 0~7 B는 transfer_id(BE)
+allow	crates/tasty-net-frame/src/bulk.rs	u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]])	와이어 형식: bulk 청크 머리 8~11 B는 seq(BE)
+allow	crates/tasty-net-frame/src/mesh.rs	const MESH_CHUNK_HEADER_LEN: usize = 4 + 8 + 4 + 4 + 4 + 8 + 8 + 1	와이어 형식: mesh 청크 머리 41 B(필드 길이의 합)
+allow	crates/tasty-net-frame/src/mesh.rs	buf[0..4]	와이어 형식: mesh 청크 머리 surface_id
+allow	crates/tasty-net-frame/src/mesh.rs	buf[4..12]	와이어 형식: mesh 청크 머리 frame_id
+allow	crates/tasty-net-frame/src/mesh.rs	buf[12..16]	와이어 형식: mesh 청크 머리 chunk_index
+allow	crates/tasty-net-frame/src/mesh.rs	buf[16..20]	와이어 형식: mesh 청크 머리 chunk_count
+allow	crates/tasty-net-frame/src/mesh.rs	buf[20..24]	와이어 형식: mesh 청크 머리 total_len
+allow	crates/tasty-net-frame/src/mesh.rs	buf[24..32]	와이어 형식: mesh 청크 머리 generation
+allow	crates/tasty-net-frame/src/mesh.rs	buf[32..40]	와이어 형식: mesh 청크 머리 frame_seq
+allow	crates/tasty-net-frame/src/mesh.rs	buf[40] != 0	와이어 형식: mesh 청크 머리 full_textures(0이 아니면 참)
+allow	crates/tasty-net-frame/src/mesh.rs	.max(1)	빈 프레임도 청크 하나로 보낸다
+allow	crates/tasty-net-frame/src/mesh.rs	(0..chunk_count)	청크 번호는 0부터
+allow	crates/tasty-net-frame/src/mesh.rs	chunk_count == 0	와이어 형식: 청크 수 0은 형식 오류
+allow	crates/tasty-net-frame/src/mesh.rs	received_len: 0	새 프레임: 받은 바이트 0에서 시작
+allow	crates/tasty-net-frame/src/mesh.rs	0..slot.chunk_count	청크 번호는 0부터
+allow	crates/tasty-net-frame/src/mesh.rs	chunk_index: 0	조립한 프레임은 청크 번호 0으로 보인다
+allow	crates/tasty-net-frame/src/read_failure.rs	1_000_000_000	시간 표기의 단위 환산(ns → s)
+allow	crates/tasty-net-frame/src/read_failure.rs	1_000_000	시간 표기의 단위 환산(ns → ms)
+allow	crates/tasty-net-frame/src/read_failure.rs	1_000	시간 표기의 단위 환산(ns → us)
 # tasty-net-ssh (docs/design/transport.md "SSH 크레이트 설정값"). 종료 코드·가리기 길이·OS 상수는 그 절의 "설정이 아닌 값"이다.
 target	crates/tasty-net-ssh/src/
 settings	crates/tasty-net-ssh/src/settings.rs
