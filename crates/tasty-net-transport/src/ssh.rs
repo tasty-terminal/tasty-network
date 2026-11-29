@@ -8,7 +8,7 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tasty_net_identity::{ConnectionRecord, ParsedRecord};
 #[cfg(feature = "system-ssh")]
@@ -30,8 +30,9 @@ use crate::reject::TooOldEvidence;
 use crate::role::{Holder, Side};
 use crate::secrets::Secrets;
 use crate::settings::{
-    SMALLEST_TIMEOUT, SSH_TRANSPORT_LOCAL_CONNECT_TIMEOUT, Setting, SettingSource, SettingValue,
-    default_duration, put_applied, shown_duration, socket_timeout,
+    SMALLEST_TIMEOUT, SSH_TRANSPORT_LOCAL_CONNECT_TIMEOUT, SSH_TRANSPORT_TUNNEL_EXIT_GRACE,
+    SSH_TRANSPORT_TUNNEL_EXIT_POLL, Setting, SettingSource, SettingValue, default_duration,
+    put_applied, shown_duration, socket_timeout, tunnel_exit_grace_in_use, tunnel_exit_poll_in_use,
 };
 use crate::transport::{
     ConnectError, ConnectOptions, Connection, DialAuth, Endpoint, EndpointHandle, Transport,
@@ -90,6 +91,10 @@ struct TunnelHold {
     entry: Option<EntryRef>,
     /// `ssh_transport.local_connect_timeout` of the transport that opened the tunnel.
     local_connect_timeout: Duration,
+    /// `ssh_transport.tunnel_exit_grace` and `ssh_transport.tunnel_exit_poll` of that
+    /// transport.
+    exit_grace: Duration,
+    exit_poll: Duration,
     /// The selection and session of the attempt that opened the tunnel. A reconnection that
     /// joins the tunnel shows these, since its channel passes through this tunnel and not
     /// through one of its own selection (the selection can name other files looked at).
@@ -97,12 +102,53 @@ struct TunnelHold {
 }
 
 impl Drop for TunnelHold {
+    /// Ends the entry. A dying `ssh` closes its sockets before it exits, so the last link can
+    /// end with a loss while the tunnel child still runs: when the entry would end with such a
+    /// loss, the drop waits up to `ssh_transport.tunnel_exit_grace` for the child to exit, and
+    /// a child that exits meanwhile names the end `tunnel_exited`.
+    ///
+    /// The wait blocks the thread that lets the last hold go. That is the consumer's, as it
+    /// drops a link, a channel half, a request client or an endpoint: a request client's
+    /// reader worker holds a channel half too, but the client's drop joins that worker before
+    /// it lets its writer go. A query that upgrades holds for a moment
+    /// ([`SshTransport::live_tunnels`]) can be the last to let one go when another thread drops
+    /// its own meanwhile, and then waits on the querying thread. No lock of this crate is held
+    /// here (the queries let their upgraded holds go after their lock). An async consumer
+    /// drops and queries on a blocking thread. Only that end waits; a link that ends
+    /// otherwise, or a tunnel already seen dead, does not.
     fn drop(&mut self) {
         let Some(entry) = &self.entry else {
             return;
         };
-        let alive = self.tunnel.is_alive();
+        let mut alive = self.tunnel.is_alive();
+        if alive && entry.would_end_lost() {
+            alive = !exits_within(&self.tunnel, self.exit_grace, self.exit_poll);
+        }
         entry.end_by(|state, recorded| tunnel_end(alive, state, recorded));
+    }
+}
+
+/// Whether `tunnel` is seen dead within `grace`, looking every `poll`.
+fn exits_within(tunnel: &SshTunnel, grace: Duration, poll: Duration) -> bool {
+    seen_dead_within(|| !tunnel.is_alive(), grace, poll)
+}
+
+/// Whether `dead` says so within `grace`, asking every `poll`, both as they run
+/// ([`tunnel_exit_grace_in_use`]: at most 10 s; [`tunnel_exit_poll_in_use`]: at least 1 ms,
+/// so a zero poll does not spin).
+fn seen_dead_within(mut dead: impl FnMut() -> bool, grace: Duration, poll: Duration) -> bool {
+    let grace = tunnel_exit_grace_in_use(grace);
+    let poll = tunnel_exit_poll_in_use(poll);
+    let start = Instant::now();
+    loop {
+        if dead() {
+            return true;
+        }
+        let waited = start.elapsed();
+        if waited >= grace {
+            return false;
+        }
+        std::thread::sleep(poll.min(grace - waited));
     }
 }
 
@@ -165,6 +211,10 @@ pub struct SshTransport {
     connections: Option<ConnectionTable>,
     /// `ssh_transport.local_connect_timeout` when given.
     local_connect_timeout: Option<Duration>,
+    /// `ssh_transport.tunnel_exit_grace` when given.
+    exit_grace: Option<Duration>,
+    /// `ssh_transport.tunnel_exit_poll` when given.
+    exit_poll: Option<Duration>,
 }
 
 impl fmt::Debug for SshTransport {
@@ -192,6 +242,8 @@ impl SshTransport {
             published: Arc::new(Mutex::new(HashMap::new())),
             connections: None,
             local_connect_timeout: None,
+            exit_grace: None,
+            exit_poll: None,
         }
     }
 
@@ -229,6 +281,37 @@ impl SshTransport {
         self
     }
 
+    /// `ssh_transport.tunnel_exit_grace`: once the last link of a connected tunnel ended with
+    /// a loss (`lost`, `peer_closed`) while the tunnel child still runs, how long letting the
+    /// tunnel go waits for the child to exit, so the entry ends `tunnel_exited` when the
+    /// tunnel died. Zero does not wait.
+    pub fn with_tunnel_exit_grace(mut self, grace: Duration) -> Self {
+        self.exit_grace = Some(grace);
+        self
+    }
+
+    /// `ssh_transport.tunnel_exit_poll`: how often that wait looks at the child.
+    pub fn with_tunnel_exit_poll(mut self, poll: Duration) -> Self {
+        self.exit_poll = Some(poll);
+        self
+    }
+
+    /// The `ssh_transport.tunnel_exit_grace` in use (at most 10 s).
+    pub fn tunnel_exit_grace(&self) -> Duration {
+        tunnel_exit_grace_in_use(
+            self.exit_grace
+                .unwrap_or_else(|| default_duration(SSH_TRANSPORT_TUNNEL_EXIT_GRACE)),
+        )
+    }
+
+    /// The `ssh_transport.tunnel_exit_poll` in use (a zero one is 1 ms).
+    pub fn tunnel_exit_poll(&self) -> Duration {
+        tunnel_exit_poll_in_use(
+            self.exit_poll
+                .unwrap_or_else(|| default_duration(SSH_TRANSPORT_TUNNEL_EXIT_POLL)),
+        )
+    }
+
     /// The `ssh_transport.local_connect_timeout` in use (a zero one is 1 ms, as the socket
     /// takes it).
     pub fn local_connect_timeout(&self) -> Duration {
@@ -246,18 +329,31 @@ impl SshTransport {
     /// backend's (`embedded.*`), and not a `ConnectTimeout` row whose winning value does not
     /// read as a time.
     pub fn settings(&self) -> Vec<Setting> {
-        vec![shown_duration(
-            SSH_TRANSPORT_LOCAL_CONNECT_TIMEOUT,
-            self.local_connect_timeout.map(socket_timeout),
-        )]
+        vec![
+            shown_duration(
+                SSH_TRANSPORT_LOCAL_CONNECT_TIMEOUT,
+                self.local_connect_timeout.map(socket_timeout),
+            ),
+            shown_duration(
+                SSH_TRANSPORT_TUNNEL_EXIT_GRACE,
+                self.exit_grace.map(tunnel_exit_grace_in_use),
+            ),
+            shown_duration(
+                SSH_TRANSPORT_TUNNEL_EXIT_POLL,
+                self.exit_poll.map(tunnel_exit_poll_in_use),
+            ),
+        ]
     }
 
     /// How many shared tunnels are alive now.
     pub fn live_tunnels(&self) -> usize {
-        lock(&self.published)
+        let held: Vec<Arc<TunnelHold>> = lock(&self.published)
             .values()
-            .filter(|t| t.upgrade().is_some_and(|t| t.tunnel.is_alive()))
-            .count()
+            .filter_map(Weak::upgrade)
+            .collect();
+        // Let go after the lock: another thread can drop its hold meanwhile, which makes one
+        // of these the last, and the last hold's drop may wait for the tunnel to exit.
+        held.iter().filter(|t| t.tunnel.is_alive()).count()
     }
 
     /// What an entry of this transport to `target` shows in `applied` besides its links'
@@ -446,12 +542,13 @@ impl SshTransport {
 
     /// The published tunnel for `key`, if it still runs.
     fn shared_tunnel(&self, key: &TunnelKey) -> Option<Arc<TunnelHold>> {
-        let mut published = lock(&self.published);
-        published.retain(|_, t| t.strong_count() > 0);
-        published
-            .get(key)
-            .and_then(Weak::upgrade)
-            .filter(|t| t.tunnel.is_alive())
+        let found = {
+            let mut published = lock(&self.published);
+            published.retain(|_, t| t.strong_count() > 0);
+            published.get(key).and_then(Weak::upgrade)
+        };
+        // A dead tunnel's hold is let go after the lock, as in `live_tunnels`.
+        found.filter(|t| t.tunnel.is_alive())
     }
 
     /// The entry of a new attempt: the redialer's, or a new one (`reconnecting` when
@@ -595,6 +692,8 @@ impl SshTransport {
                     tunnel: Arc::clone(&tunnel),
                     entry: entry.cloned(),
                     local_connect_timeout: self.local_connect_timeout(),
+                    exit_grace: self.tunnel_exit_grace(),
+                    exit_poll: self.tunnel_exit_poll(),
                 });
                 // A cancel from here on finds the tunnel registered, or is refused by the
                 // registration, which reaps it.
@@ -1221,6 +1320,38 @@ mod tests {
         let want = Some(Cause::Lost);
         assert_eq!(ended(&table, &entry), [want.clone(), want.clone(), want]);
     }
+
+    /// A zero `ssh_transport.tunnel_exit_poll` looks every millisecond, not without a pause:
+    /// over a 50 ms grace the child is asked about 50 times, not thousands.
+    #[test]
+    fn a_zero_exit_poll_does_not_spin() {
+        let mut asked = 0_u32;
+        let started = Instant::now();
+        let dead = seen_dead_within(
+            || {
+                asked += 1;
+                false
+            },
+            Duration::from_millis(50),
+            Duration::ZERO,
+        );
+        assert!(!dead);
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert!(asked <= 60, "asked {asked} times in 50 ms");
+    }
+
+    /// A grace too long to wait out is cut to the longest one: the wait for a child that does
+    /// not exit ends after it.
+    #[test]
+    fn an_endless_exit_grace_waits_the_longest_one() {
+        let started = Instant::now();
+        let dead = seen_dead_within(|| false, Duration::MAX, Duration::from_millis(100));
+        let waited = started.elapsed();
+        assert!(!dead);
+        let longest = crate::settings::LONGEST_TUNNEL_EXIT_GRACE;
+        assert!(waited >= longest, "{waited:?}");
+        assert!(waited < longest * 2, "{waited:?}");
+    }
 }
 
 /// Needs the system backend: it is the choice whose executable can differ.
@@ -1513,6 +1644,8 @@ mod ended_tunnel_tests {
             tunnel: Arc::clone(&tunnel),
             entry: None,
             local_connect_timeout: crate::LOCAL_CONNECT_TIMEOUT,
+            exit_grace: default_duration(SSH_TRANSPORT_TUNNEL_EXIT_GRACE),
+            exit_poll: default_duration(SSH_TRANSPORT_TUNNEL_EXIT_POLL),
         });
         // The check before the channel passed while ssh ran; now it ends and the port is free.
         assert!(hold.tunnel.is_alive());

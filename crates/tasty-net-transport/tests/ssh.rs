@@ -19,6 +19,7 @@ use tasty_net_ssh::{
     BackendReason, PortDiscoveryConfig, PortMode, SpawnHook, SshBackendKind, SshLauncher,
     SshSettings, SshTarget,
 };
+use tasty_net_transport::EndReason;
 use tasty_net_transport::{
     AttemptCancel, Cause, ConnectError, ConnectOptions, ConnectionEvent, ConnectionId,
     ConnectionState, ConnectionTable, ConnectionTableConfig, Direction, EdgeTransport,
@@ -1649,6 +1650,165 @@ fn a_link_let_go_after_its_tunnel_died_ends_its_entry_as_tunnel_exited() {
         "{result:?}"
     );
     assert_eq!(attempts, 1);
+}
+
+/// A dying `ssh` closes its sockets before it exits: the link ends with a loss while the
+/// tunnel child still runs. Letting the link go waits for the child within
+/// `ssh_transport.tunnel_exit_grace`, so the entry ends `tunnel_exited` when the child exits
+/// meanwhile, and with the link's loss when it does not.
+#[test]
+fn a_link_lost_while_its_tunnel_dies_ends_its_entry_as_tunnel_exited() {
+    let server = echo_server(token('a'));
+    let fake = FakeSsh::new("dying-tunnel-link");
+    fake.publish_record(server.addr.port(), token('a'), "instance-1");
+    let table = ConnectionTable::default();
+    let transport = fake
+        .transport()
+        .with_connections(table.clone())
+        .with_tunnel_exit_grace(Duration::from_secs(10));
+    assert_eq!(transport.tunnel_exit_poll(), Duration::from_millis(10));
+    let cancel = AttemptCancel::new();
+    let conn = transport.connect(&target(), &cancel).expect("connect");
+    let link = dial_handshake(conn, &client(), Holder::Dialer, None, &cancel).expect("handshake");
+    let id = table.connections()[0].id;
+    // The link is lost while the tunnel still runs; the tunnel exits a little later.
+    link.closer().force_close(EndReason::Lost);
+    let pids = fake.tunnel_pids();
+    assert!(!pids.is_empty(), "a tunnel child runs");
+    let killer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        for pid in pids {
+            let status = Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .status()
+                .expect("kill");
+            assert!(status.success(), "kill {pid}: {status}");
+        }
+    });
+    let started = Instant::now();
+    drop(link);
+    let waited = started.elapsed();
+    killer.join().expect("killer");
+    // The drop waited for the exit, not the whole grace, and ended the entry.
+    assert!(waited < Duration::from_secs(10), "{waited:?}");
+    let entry = table.connection(id).expect("kept");
+    assert_eq!(entry.state, ConnectionState::Disconnected, "{entry:#?}");
+    assert_eq!(entry.last_cause, Some(Cause::TunnelExited), "{entry:#?}");
+    assert_eq!(ended_causes(&table), [Some(Cause::TunnelExited)]);
+}
+
+/// The other side of the grace: a tunnel that still runs after it keeps the link's loss, and
+/// a link that ends without a loss does not wait at all.
+#[test]
+fn a_link_lost_on_a_live_tunnel_keeps_its_loss_after_the_grace() {
+    let server = echo_server(token('a'));
+    let fake = FakeSsh::new("live-tunnel-loss");
+    fake.publish_record(server.addr.port(), token('a'), "instance-1");
+    let table = ConnectionTable::default();
+    let grace = Duration::from_millis(300);
+    let transport = fake
+        .transport()
+        .with_connections(table.clone())
+        .with_tunnel_exit_grace(grace);
+    let cancel = AttemptCancel::new();
+    let conn = transport.connect(&target(), &cancel).expect("connect");
+    let link = dial_handshake(conn, &client(), Holder::Dialer, None, &cancel).expect("handshake");
+    let id = table.connections()[0].id;
+    link.closer().force_close(EndReason::Lost);
+    let started = Instant::now();
+    drop(link);
+    assert!(started.elapsed() >= grace, "the drop waited out the grace");
+    let entry = table.connection(id).expect("kept");
+    assert_eq!(entry.last_cause, Some(Cause::Lost), "{entry:#?}");
+    let source = entry
+        .applied
+        .iter()
+        .find(|s| s.key == "ssh_transport.tunnel_exit_grace")
+        .map(|s| s.source.as_str());
+    assert_eq!(source, Some("configured"));
+
+    // A link closed here: no wait, whatever the grace.
+    let transport = fake
+        .transport()
+        .with_connections(table.clone())
+        .with_tunnel_exit_grace(Duration::from_secs(30));
+    let conn = transport.connect(&target(), &cancel).expect("connect");
+    let link = dial_handshake(conn, &client(), Holder::Dialer, None, &cancel).expect("handshake");
+    let id = table.connections().last().expect("the new entry").id;
+    let started = Instant::now();
+    drop(link);
+    // The 30 s grace runs as 10 s: a drop that waited it out would take that long.
+    let waited = started.elapsed();
+    assert!(
+        waited < Duration::from_secs(5),
+        "the drop waited: {waited:?}"
+    );
+    assert_eq!(
+        table.connection(id).expect("kept").last_cause,
+        Some(Cause::ClosedHere)
+    );
+}
+
+/// A grace and a poll out of their ranges run as their bounds (10 s, 1 ms), and the getters,
+/// `settings()` and the entry's `applied` show the values that run, still `configured`; a
+/// zero local connect bound shows as the 1 ms it runs as.
+#[test]
+fn ssh_transport_values_out_of_range_show_as_they_run() {
+    let ms = Duration::from_millis(1);
+    let ten = Duration::from_secs(10);
+    let rows = |settings: &[Setting]| -> Vec<(&'static str, SettingValue, String)> {
+        settings
+            .iter()
+            .filter(|s| s.key.starts_with("ssh_transport."))
+            .map(|s| (s.key, s.value, s.source.as_str().to_owned()))
+            .collect()
+    };
+    let row = |key, value| (key, SettingValue::Duration(value), "configured".to_owned());
+    let fake = FakeSsh::new("exit-bounds");
+    let unused = fake
+        .transport()
+        .with_tunnel_exit_grace(Duration::MAX)
+        .with_tunnel_exit_poll(Duration::ZERO)
+        .with_local_connect_timeout(Duration::ZERO);
+    assert_eq!(
+        (
+            unused.tunnel_exit_grace(),
+            unused.tunnel_exit_poll(),
+            unused.local_connect_timeout()
+        ),
+        (ten, ms, ms)
+    );
+    assert_eq!(
+        rows(&unused.settings()),
+        [
+            row("ssh_transport.local_connect_timeout", ms),
+            row("ssh_transport.tunnel_exit_grace", ten),
+            row("ssh_transport.tunnel_exit_poll", ms),
+        ]
+    );
+
+    let server = echo_server(token('a'));
+    fake.publish_record(server.addr.port(), token('a'), "instance-1");
+    let table = ConnectionTable::default();
+    let transport = fake
+        .transport()
+        .with_connections(table.clone())
+        .with_tunnel_exit_grace(Duration::MAX)
+        .with_tunnel_exit_poll(Duration::ZERO);
+    let cancel = AttemptCancel::new();
+    let conn = transport.connect(&target(), &cancel).expect("connect");
+    let link = dial_handshake(conn, &client(), Holder::Dialer, None, &cancel).expect("handshake");
+    let entry = table.connections().pop().expect("the entry");
+    let shown = rows(&entry.applied);
+    assert!(
+        shown.contains(&row("ssh_transport.tunnel_exit_grace", ten)),
+        "{shown:?}"
+    );
+    assert!(
+        shown.contains(&row("ssh_transport.tunnel_exit_poll", ms)),
+        "{shown:?}"
+    );
+    drop(link);
 }
 
 #[test]

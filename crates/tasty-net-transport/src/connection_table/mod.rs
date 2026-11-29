@@ -665,6 +665,26 @@ impl EntryRef {
             .with_state(|state, config| state.end_by(config, self.id, None, rule));
     }
 
+    /// Whether the entry, once its tunnel ends now, would end with a loss a dying tunnel also
+    /// gives (`lost`, `peer_closed`): it is connected and the link [`EndBy::LastLink`] names
+    /// ended so (or, without such a link, that is the last cause recorded).
+    #[cfg(feature = "ssh")]
+    pub(crate) fn would_end_lost(&self) -> bool {
+        self.table.with_state(|state, _| {
+            let Some(stored) = state.entries.get(&self.id) else {
+                return false;
+            };
+            if stored.info.state != ConnectionState::Connected {
+                return false;
+            }
+            let cause = match &stored.last_released {
+                Some(link) => lock(&link.cause).clone(),
+                None => Some(last_link_cause(&stored.info)),
+            };
+            matches!(cause, Some(Cause::Lost | Cause::PeerClosed))
+        })
+    }
+
     /// Makes the P2P connection `owner` (its number in the process) the one whose thread
     /// changes the entry from here on, and applies `f`, in one step.
     pub(crate) fn own_p2p(&self, owner: u64, f: impl FnOnce(&mut ConnectionInfo)) {

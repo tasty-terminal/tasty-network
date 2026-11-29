@@ -65,6 +65,12 @@ pub const DEFAULT_MAX_HANDSHAKES: usize = 64;
 /// tunnel's local port.
 pub const SSH_TRANSPORT_LOCAL_CONNECT_TIMEOUT: &str = "ssh_transport.local_connect_timeout";
 
+/// `ssh_transport.tunnel_exit_grace`: how long letting a tunnel go waits for its child to
+/// exit after the last link ended with a loss.
+pub const SSH_TRANSPORT_TUNNEL_EXIT_GRACE: &str = "ssh_transport.tunnel_exit_grace";
+/// `ssh_transport.tunnel_exit_poll`: how often that wait looks at the child.
+pub const SSH_TRANSPORT_TUNNEL_EXIT_POLL: &str = "ssh_transport.tunnel_exit_poll";
+
 /// The default of `ssh_transport.local_connect_timeout` (the SSH transport's
 /// `with_local_connect_timeout`, in a build with the `ssh` feature: `system-ssh` or
 /// `embedded-ssh`).
@@ -213,6 +219,14 @@ pub const DEFAULTS: &[DefaultSetting] = &[
         "ssh_transport.local_connect_timeout",
         SettingValue::Duration(LOCAL_CONNECT_TIMEOUT),
     ),
+    entry(
+        "ssh_transport.tunnel_exit_grace",
+        SettingValue::Duration(Duration::from_millis(500)),
+    ),
+    entry(
+        "ssh_transport.tunnel_exit_poll",
+        SettingValue::Duration(Duration::from_millis(10)),
+    ),
     entry("connections.history_limit", SettingValue::Count(32)),
     entry("connections.keep_closed", SettingValue::Count(16)),
     entry("connections.event_queue_limit", SettingValue::Count(256)),
@@ -299,6 +313,26 @@ pub(crate) fn socket_timeout(timeout: Duration) -> Duration {
 /// The smallest socket timeout: zero means "no timeout" to the socket API and is refused
 /// there, so a zero timeout and a Ping interval shorter than this one take this one.
 pub(crate) const SMALLEST_TIMEOUT: Duration = Duration::from_millis(1);
+
+/// The longest `ssh_transport.tunnel_exit_grace`: a longer one waits this long. The wait
+/// blocks the consumer's thread that lets the tunnel go, and a dying `ssh` exits within
+/// milliseconds of closing its sockets, so a grace past this one only blocks.
+#[cfg(feature = "ssh")]
+pub(crate) const LONGEST_TUNNEL_EXIT_GRACE: Duration = Duration::from_secs(10);
+
+/// The `ssh_transport.tunnel_exit_grace` that runs for `grace`: at most
+/// [`LONGEST_TUNNEL_EXIT_GRACE`]. The wait, the getter and `settings()` all use it.
+#[cfg(feature = "ssh")]
+pub(crate) fn tunnel_exit_grace_in_use(grace: Duration) -> Duration {
+    grace.min(LONGEST_TUNNEL_EXIT_GRACE)
+}
+
+/// The `ssh_transport.tunnel_exit_poll` that runs for `poll`: at least [`SMALLEST_TIMEOUT`],
+/// so a zero poll does not spin. The wait, the getter and `settings()` all use it.
+#[cfg(feature = "ssh")]
+pub(crate) fn tunnel_exit_poll_in_use(poll: Duration) -> Duration {
+    poll.max(SMALLEST_TIMEOUT)
+}
 
 /// Pings a peer sees within its read timeout at the shortest interval: a read timeout shorter
 /// than this many `link.heartbeat_interval`s shortens the interval to its share.
