@@ -85,12 +85,11 @@ pub(crate) fn wire_addr(local: SocketAddr, addr: SocketAddr) -> SocketAddr {
     }
 }
 
-/// Open the P2P socket: `[::]:0` dual stack, or `0.0.0.0:0` when the OS does not take IPv6
-/// with IPv4. The buffer sizes are set when configured and read back either way.
+/// Open the P2P socket: `[::]` dual stack on a port of its own, or `0.0.0.0:0` when the OS does
+/// not take IPv6 with IPv4. The buffer sizes are set when configured and read back either way.
 pub(crate) fn open_udp(params: &P2pParams) -> io::Result<(Arc<dyn PacketIo>, OsValues)> {
-    let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), u16::MIN);
     let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), u16::MIN);
-    let socket = match bind(v6, true, params) {
+    let socket = match bind_dual_stack(params) {
         Ok(s) => s,
         Err(e) => {
             debug!(error = %e, "no dual-stack IPv6 socket, IPv4 only");
@@ -110,6 +109,56 @@ pub(crate) fn open_udp(params: &P2pParams) -> io::Result<(Arc<dyn PacketIo>, OsV
     };
     let io = UdpPacketIo::new(tokio::net::UdpSocket::from_std(socket)?)?;
     Ok((Arc::new(io), os))
+}
+
+/// The dual-stack socket on `[::]`, on the port of [`port_reservation`] when there is one;
+/// without one (not Apple, or no IPv4 reservation could be made) on `[::]:0`.
+fn bind_dual_stack(params: &P2pParams) -> io::Result<std::net::UdpSocket> {
+    bind_dual_stack_with(params, port_reservation())
+}
+
+/// [`bind_dual_stack`] on the port `reservation` holds, which it gives up once the socket is
+/// bound. When that bind fails (another socket holds the port on IPv6, or on a specific IPv4
+/// address) the socket binds `[::]:0` instead, as without a reservation.
+fn bind_dual_stack_with(
+    params: &P2pParams,
+    reservation: Option<std::net::UdpSocket>,
+) -> io::Result<std::net::UdpSocket> {
+    let any = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), u16::MIN);
+    if let Some(reservation) = reservation {
+        let reserved = reservation
+            .local_addr()
+            .and_then(|held| bind(SocketAddr::new(any.ip(), held.port()), true, params));
+        drop(reservation);
+        match reserved {
+            Ok(socket) => return Ok(socket),
+            Err(e) => debug!(error = %e, "no dual-stack socket on the reserved port, any port"),
+        }
+    }
+    bind(any, true, params)
+}
+
+/// An IPv4 wildcard socket that holds the port the dual-stack socket binds. Apple systems give
+/// `[::]:0` ports that an IPv4 socket holds on a specific address, and that socket then takes
+/// the datagrams sent to that address. An IPv4 wildcard socket gets a port no other socket
+/// holds. The explicit bind to that port fails when a socket holds it on a specific IPv4
+/// address or on IPv6, and does not clash with the IPv4 wildcard reservation
+/// (docs/design/p2p.md "소켓 하나와 패킷 나누기").
+#[cfg(target_vendor = "apple")]
+fn port_reservation() -> Option<std::net::UdpSocket> {
+    match std::net::UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), u16::MIN)) {
+        Ok(reservation) => Some(reservation),
+        Err(e) => {
+            debug!(error = %e, "no IPv4 port reservation, any port");
+            None
+        }
+    }
+}
+
+/// No reservation: the OS gives `[::]:0` no port another socket holds in either address family.
+#[cfg(not(target_vendor = "apple"))]
+fn port_reservation() -> Option<std::net::UdpSocket> {
+    None
 }
 
 fn bind(addr: SocketAddr, dual: bool, params: &P2pParams) -> io::Result<std::net::UdpSocket> {
@@ -697,5 +746,125 @@ mod tests {
         );
         assert!(host_only.candidate(reflexive).is_none());
         assert_eq!(session(PunchMode::All).candidates(), given);
+    }
+
+    /// `EAFNOSUPPORT`, `EPROTONOSUPPORT` and `ENOPROTOOPT` of this target: no IPv6, no UDP
+    /// over it, or no `IPV6_V6ONLY` option. Only for the targets this repository builds for,
+    /// whose numbers are these; Linux numbers differ on other architectures (sparc64, MIPS), so
+    /// there the check goes by the error kind alone.
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "x86"
+        )
+    ))]
+    const NO_DUAL_STACK_CODES: [i32; 3] = [97, 93, 92];
+    #[cfg(target_vendor = "apple")]
+    const NO_DUAL_STACK_CODES: [i32; 3] = [47, 43, 42];
+    #[cfg(windows)]
+    const NO_DUAL_STACK_CODES: [i32; 3] = [10047, 10043, 10042];
+    #[cfg(not(any(
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "x86"
+            )
+        ),
+        target_vendor = "apple",
+        windows
+    )))]
+    const NO_DUAL_STACK_CODES: [i32; 0] = [];
+
+    /// Whether this host takes a dual-stack IPv6 socket; tests of the dual-stack bind are skipped
+    /// on a host that does not (the endpoint opens IPv4 only there). Only the errors that mean
+    /// no dual stack skip: no IPv6 or no UDP over it, no `IPV6_V6ONLY`, no IPv6 address to
+    /// bind. Any other failure fails the test.
+    fn dual_stack_host() -> bool {
+        let taken = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .and_then(|socket| {
+            socket.set_only_v6(false)?;
+            socket.bind(&SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0).into())
+        });
+        match taken {
+            Ok(()) => true,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Unsupported | io::ErrorKind::AddrNotAvailable
+                ) || e
+                    .raw_os_error()
+                    .is_some_and(|code| NO_DUAL_STACK_CODES.contains(&code)) =>
+            {
+                eprintln!("skipped: no dual-stack IPv6 socket on this host ({e})");
+                false
+            }
+            Err(e) => panic!("the dual-stack check failed: {e}"),
+        }
+    }
+
+    /// The dual-stack socket never gets a port an IPv4 socket holds on a specific address: on
+    /// Apple systems `[::]:0` could get one, and that socket took the datagrams sent to it
+    /// (docs/design/p2p.md "소켓 하나와 패킷 나누기").
+    #[test]
+    fn the_dual_stack_socket_takes_no_port_an_ipv4_socket_holds() {
+        if !dual_stack_host() {
+            return;
+        }
+        let params = crate::settings::P2pSettings::new().resolve().unwrap();
+        let held: Vec<std::net::UdpSocket> = (0..64)
+            .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let ports: HashSet<u16> = held
+            .iter()
+            .map(|s| s.local_addr().unwrap().port())
+            .collect();
+        let mut taken = Vec::new();
+        for _ in 0..4000 {
+            let socket = bind_dual_stack(&params).expect("dual-stack socket");
+            let port = socket.local_addr().unwrap().port();
+            if ports.contains(&port) {
+                taken.push(port);
+            }
+        }
+        assert!(taken.is_empty(), "ports held by an IPv4 socket: {taken:?}");
+    }
+
+    /// A reserved port that another socket holds on IPv6 gives no dual-stack socket on it: the
+    /// socket binds another port, still dual stack (docs/design/p2p.md "소켓 하나와 패킷
+    /// 나누기").
+    #[test]
+    fn a_reserved_port_held_on_ipv6_gives_another_dual_stack_port() {
+        if !dual_stack_host() {
+            return;
+        }
+        let params = crate::settings::P2pSettings::new().resolve().unwrap();
+        let reservation = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let port = reservation.local_addr().unwrap().port();
+        let holder = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .unwrap();
+        holder.set_only_v6(true).unwrap();
+        holder
+            .bind(&SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port).into())
+            .expect("an IPv6 socket on the reserved port");
+        let socket = bind_dual_stack_with(&params, Some(reservation)).expect("dual-stack socket");
+        let bound = socket.local_addr().unwrap();
+        assert!(bound.is_ipv6(), "{bound}");
+        assert_ne!(bound.port(), port, "the reserved port another socket holds");
+        assert!(!socket2::SockRef::from(&socket).only_v6().unwrap());
+        drop(holder);
     }
 }
