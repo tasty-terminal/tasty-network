@@ -26,7 +26,10 @@ pub struct ExecOptions {
     /// over a `SetEnv` of the same name. The system backend gives them to `ssh` by `SendEnv`
     /// and `ssh` sends the configuration's `SetEnv` after them, so there the `SetEnv` value
     /// wins. The server may refuse them (sshd `AcceptEnv`); a refused one is not an error, as
-    /// with `ssh`.
+    /// with `ssh`. On Windows the system backend leaves out
+    /// `c28fc6f98a2c44abbbd89d6a3037d0d9_POSIX_FD_STATE` (any ASCII case): it neither gives it
+    /// to `ssh` nor sends it, because with it `ssh.exe` can fail to end
+    /// (docs/design/ssh-backends.md "시스템 ssh 백엔드: 기능마다 자식 하나").
     pub env: Vec<(String, String)>,
     /// Ends the command's stdin as soon as it starts (the command reads no input).
     pub close_stdin: bool,

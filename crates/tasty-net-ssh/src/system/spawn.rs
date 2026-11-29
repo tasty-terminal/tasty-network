@@ -182,6 +182,7 @@ impl SshLauncher {
             "tasty-probe",
         ]);
         hide_console(&mut cmd);
+        forget_inherited_fd_state(&mut cmd);
         let limits = crate::discovery::Limits::new(&self.settings, &SshTarget::default());
         let known = match crate::system::discovery::run_status_with_budget(
             cmd,
@@ -276,6 +277,7 @@ impl SshLauncher {
         // A GUI host (Windows subsystem, no console) runs this in process. Without
         // CREATE_NO_WINDOW Windows opens a new console window for ssh.exe.
         hide_console(&mut cmd);
+        forget_inherited_fd_state(&mut cmd);
         cmd
     }
 }
@@ -315,6 +317,39 @@ pub(crate) fn hide_console(cmd: &mut Command) -> &mut Command {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     cmd
+}
+
+/// A variable that a program started inside a Win32-OpenSSH sshd session has in its
+/// environment (seen with OpenSSH_for_Windows 9.5p2). What it holds and whether other releases
+/// use the same name are not checked. As observed there: an `ssh.exe` with this variable set to
+/// a non-empty value, whose stderr is a pipe and that writes a log line to it, does not end;
+/// with the variable removed or empty it ends (docs/design/ssh-backends.md "시스템 ssh 백엔드:
+/// 기능마다 자식 하나").
+#[cfg(windows)]
+pub(crate) const POSIX_FD_STATE: &str = "c28fc6f98a2c44abbbd89d6a3037d0d9_POSIX_FD_STATE";
+
+/// Leaves `POSIX_FD_STATE`, which this process may have inherited, out of an `ssh` child's
+/// environment on Windows. The child's standard handles are the ones this crate sets. It does
+/// nothing on other systems.
+pub(crate) fn forget_inherited_fd_state(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    cmd.env_remove(POSIX_FD_STATE);
+    cmd
+}
+
+/// Whether `name` is `POSIX_FD_STATE` as Windows reads a variable name (ignoring ASCII case),
+/// so an exec does not put it back into the child's environment or ask the server for it. It
+/// is `false` on other systems.
+pub(crate) fn is_inherited_fd_state(name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        name.eq_ignore_ascii_case(POSIX_FD_STATE)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        false
+    }
 }
 
 #[cfg(test)]
@@ -565,5 +600,101 @@ mod tests {
         if let Err(e) = std::fs::remove_dir_all(&dir) {
             eprintln!("could not remove the test folder: {e}");
         }
+    }
+
+    /// Whether `cmd` leaves the inherited descriptor state out of the child's environment.
+    #[cfg(windows)]
+    fn forgets_the_fd_state(cmd: &Command) -> bool {
+        cmd.get_envs()
+            .any(|(name, value)| name == POSIX_FD_STATE && value.is_none())
+    }
+
+    /// An exec whose options name the descriptor state (in any ASCII case) still hands the hook
+    /// a command without it, and asks the server for none of them; other variables go as before.
+    #[cfg(windows)]
+    #[test]
+    fn an_exec_option_does_not_bring_the_descriptor_state_back() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        let hook = SpawnHook::new(move |cmd: Command| {
+            let fd_state: Vec<_> = cmd
+                .get_envs()
+                .filter(|(name, _)| {
+                    name.to_str()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(POSIX_FD_STATE))
+                })
+                .map(|(_, value)| value.map(|v| v.to_os_string()))
+                .collect();
+            let args: Vec<String> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            record.lock().expect("record").push((fd_state, args));
+            Err(io::Error::other("not started"))
+        });
+        let launcher = SshLauncher::new("ssh").with_spawn_hook(hook);
+        let options = crate::exec::ExecOptions {
+            env: vec![
+                (POSIX_FD_STATE.to_string(), "AAAAAAICAgA=".to_string()),
+                (
+                    POSIX_FD_STATE.to_ascii_lowercase(),
+                    "AAAAAAICAgA=".to_string(),
+                ),
+                ("TASTY_KEPT".to_string(), "1".to_string()),
+            ],
+            ..Default::default()
+        };
+        let started =
+            crate::system::exec::exec(&launcher, &SshTarget::parse("me@box"), "x", options);
+        assert!(started.is_err(), "the hook starts nothing");
+        let seen = seen.lock().expect("seen");
+        // The SessionType check, then the exec command.
+        let (fd_state, args) = seen.last().expect("the exec command reached the hook");
+        assert!(args.iter().any(|a| a == "SendEnv=TASTY_KEPT"), "{args:?}");
+        assert_eq!(*fd_state, [None], "{args:?}");
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.to_ascii_lowercase().contains("posix_fd_state")),
+            "{args:?}"
+        );
+    }
+
+    /// No `ssh` child gets the descriptor state of an sshd session: neither the commands of
+    /// the launcher (tunnel, port discovery, exec, `ssh -G`) nor the `SessionType` check, which
+    /// goes through the spawn hook.
+    #[cfg(windows)]
+    #[test]
+    fn no_ssh_child_inherits_the_descriptor_state() {
+        let launcher = SshLauncher::new("ssh");
+        let target = SshTarget::parse("me@box");
+        assert!(forgets_the_fd_state(&launcher.command(
+            &target,
+            &[],
+            &[],
+            &["exit"]
+        )));
+        assert!(forgets_the_fd_state(&launcher.resolve_command(
+            &target,
+            &[],
+            &[],
+            &[]
+        )));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        let hook = SpawnHook::new(move |cmd| {
+            record
+                .lock()
+                .expect("record")
+                .push(forgets_the_fd_state(&cmd));
+            Err(io::Error::other("not started"))
+        });
+        // A spawn failure decides nothing and counts as "knows".
+        assert!(
+            launcher
+                .with_spawn_hook(hook)
+                .knows_session_type(Duration::from_secs(5))
+        );
+        assert_eq!(*seen.lock().expect("seen"), [true]);
     }
 }

@@ -20,7 +20,7 @@ use crate::exec::{
     ExecControl, ExecError, ExecOptions, ExecState, ExecStream, ExitStatus, SshExec,
 };
 use crate::system::discovery::{ForcedStdin, command_forced};
-use crate::system::spawn::SSH_OWN_EXIT_CODE;
+use crate::system::spawn::{SSH_OWN_EXIT_CODE, is_inherited_fd_state};
 use crate::{SshLauncher, SshTarget};
 
 /// Starts `command` as `ssh <options> <destination> -- <command>`. The session type check
@@ -85,6 +85,13 @@ fn exec_with(
             tracing::debug!(
                 target: LOG_TARGET,
                 "exec: the variable name {name:?} is not sent (letters, digits and _ only)"
+            );
+            continue;
+        }
+        if is_inherited_fd_state(&name) {
+            tracing::debug!(
+                target: LOG_TARGET,
+                "exec: the variable {name:?} is neither given to ssh nor sent (an sshd session's descriptor state)"
             );
             continue;
         }
