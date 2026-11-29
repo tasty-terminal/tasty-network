@@ -135,6 +135,8 @@ fn exec_with(
         limit: settings.stderr_detail_limit(),
     }));
     let flow = Arc::new(Flow::default());
+    #[cfg(test)]
+    tests::LAST_FLOW.with(|last| *last.borrow_mut() = Some(Arc::clone(&flow)));
     let (done, readers_done) = mpsc::channel();
     for (pipe, stream) in [(stdout, ExecStream::Stdout), (stderr, ExecStream::Stderr)] {
         let reader = Reader {
@@ -714,5 +716,5 @@ impl ExecControl for SystemControl {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests;

@@ -1,16 +1,50 @@
-//! The system backend's exec with a fake `ssh`: a script that runs the command after `--` with
-//! `sh -c` on this machine, as sshd runs it with the user's shell, and logs its arguments.
+//! The system backend's exec with a fake `ssh` that logs its arguments and runs the command
+//! after `--` on this machine, as sshd runs it with the user's shell. On Unix the fake is a
+//! script that runs the command with `sh -c`. On Windows it is a batch file that runs this test
+//! binary in one test, [`fake_ssh_entry`], which takes the command as a small helper command
+//! (`exit:3`, `out:<bytes>`; [`sh_or`] gives each test its command for the OS).
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::exec::{ExecError, ExecEvent, ExecOptions, ExecStream, ExitStatus};
+use crate::exec::{ExecError, ExecOptions, ExecStream, ExitStatus};
 use crate::settings::{SshSettings, Value};
 use crate::{SshCancel, SshConnector, SshLauncher, SshTarget};
 
 /// The bound of every wait here: none should come near it.
 const BOUND: Duration = Duration::from_secs(20);
+
+thread_local! {
+    /// The readers' state of the last exec this thread started (set by `exec_with`), so a test
+    /// sees when the waiting thread came to the wait on the pipes ([`waits_on_pipes`]).
+    pub(super) static LAST_FLOW: std::cell::RefCell<Option<std::sync::Arc<super::Flow>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Takes [`LAST_FLOW`]: the state of the exec this thread started last, if any since.
+fn last_flow() -> Option<std::sync::Arc<super::Flow>> {
+    LAST_FLOW.with(|last| last.borrow_mut().take())
+}
+
+/// Waits until `until` for the waiting thread of the exec of `flow` to come to the wait on
+/// the pipes: it saw the child exit and posted that (`Flow::exited`, the first step of
+/// `Watch::wait_pipes`). Each pass loads the post first and reads the clock after it, so the
+/// time it gives comes after the post. That time, or `None` when the post was not seen before
+/// `until`.
+fn waits_on_pipes(flow: &super::Flow, until: Instant) -> Option<Instant> {
+    loop {
+        let posted = flow.exited.load(Ordering::Acquire);
+        let now = Instant::now();
+        if posted {
+            return (now < until).then_some(now);
+        }
+        if now >= until {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 
 /// What the fake answers to the 8.7 options check (`ssh -G -F none -o SessionType=default -o
 /// ForkAfterAuthentication=no`).
@@ -28,7 +62,7 @@ struct FakeSsh {
 }
 
 impl FakeSsh {
-    fn new(name: &str, probe: Probe) -> Self {
+    fn dir(name: &str) -> PathBuf {
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "tasty-net-ssh-exec-{}-{}-{name}",
@@ -36,6 +70,12 @@ impl FakeSsh {
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).expect("dir");
+        dir
+    }
+
+    #[cfg(unix)]
+    fn new(name: &str, probe: Probe) -> Self {
+        let dir = Self::dir(name);
         let script = dir.join("ssh");
         let probe = match probe {
             Probe::Knows => "exit 0".to_string(),
@@ -53,6 +93,46 @@ impl FakeSsh {
         );
         crate::write_test_script(&script, &body);
         Self { dir, script }
+    }
+
+    /// A batch file that runs [`fake_ssh_entry`] with its arguments after `--`. std runs a
+    /// `.cmd` program with `cmd.exe /c`, so the `ssh` child is that `cmd.exe` and the helper is
+    /// its child: ending the child does not end the helper. The commands `type-out` and
+    /// `type-err` are the batch file's own: `cmd.exe` itself writes the file `payload`
+    /// ([`FakeSsh::payload`]) on stdout or stderr and exits, as `ssh` exits right after its
+    /// last write (the helper exits before `cmd.exe` does, which gives a reader time).
+    #[cfg(windows)]
+    fn new(name: &str, probe: Probe) -> Self {
+        let dir = Self::dir(name);
+        let script = dir.join("ssh.cmd");
+        let probe = match probe {
+            Probe::Knows => "knows",
+            Probe::Refuses => "refuses",
+        };
+        let exe = std::env::current_exe().expect("test binary path");
+        // The paths go in the batch file as text, inside quotes; `%` is the one character of a
+        // Windows path that `cmd.exe` still expands there, so each is doubled. The folder is
+        // set once and named by its variable after that.
+        let literal = |path: &std::path::Path| path.display().to_string().replace('%', "%%");
+        let body = format!(
+            "@echo off\r\nset \"{FAKE_DIR}={dir}\"\r\nset \"{FAKE_PROBE}={probe}\"\r\n\
+             set \"command=\"\r\n\
+             :last\r\nif not \"%~1\"==\"\" (set \"command=%~1\" & shift & goto last)\r\n\
+             if \"%command%\"==\"type-out\" (type \"%{FAKE_DIR}%\\payload\" & exit /b 0)\r\n\
+             if \"%command%\"==\"type-err\" (type \"%{FAKE_DIR}%\\payload\" 1>&2 & exit /b 0)\r\n\
+             \"{exe}\" {FAKE_ENTRY} --exact --nocapture --test-threads=1 -- %*\r\n\
+             exit /b %ERRORLEVEL%\r\n",
+            dir = literal(&dir),
+            exe = literal(&exe),
+        );
+        std::fs::write(&script, body).expect("the fake");
+        Self { dir, script }
+    }
+
+    /// Writes `bytes` bytes to the file the Windows fake's `type-out` and `type-err` write.
+    #[cfg(windows)]
+    fn payload(&self, bytes: usize) {
+        std::fs::write(self.dir.join("payload"), vec![b'x'; bytes]).expect("payload");
     }
 
     fn lines(&self, file: &str) -> Vec<String> {
@@ -76,6 +156,11 @@ impl FakeSsh {
     fn connector(&self, settings: &[(&str, Value)]) -> SshConnector {
         connector(SshLauncher::new(&self.script), settings)
     }
+
+    /// A launcher of the fake with the default settings, for [`super::exec_with`].
+    fn launcher(&self) -> SshLauncher {
+        SshLauncher::new(&self.script)
+    }
 }
 
 impl Drop for FakeSsh {
@@ -83,6 +168,173 @@ impl Drop for FakeSsh {
         if let Err(e) = std::fs::remove_dir_all(&self.dir) {
             eprintln!("could not remove the test folder: {e}");
         }
+    }
+}
+
+/// The Windows fake's folder, for its logs.
+#[cfg(windows)]
+const FAKE_DIR: &str = "TASTY_NET_SSH_EXEC_FAKE";
+/// How the Windows fake answers the options check: `knows` or `refuses`.
+#[cfg(windows)]
+const FAKE_PROBE: &str = "TASTY_NET_SSH_EXEC_FAKE_PROBE";
+#[cfg(windows)]
+const FAKE_ENTRY: &str = "system::exec::tests::fake_ssh_entry";
+/// What the Windows fake writes on stdout before the command's output: the test harness
+/// writes its own lines first ([`stdout_of`]).
+const MARK: &[u8] = b"\x1efake ssh output\x1e";
+
+/// The Windows fake, when the batch file runs this binary with its variables set: it logs
+/// its arguments as the Unix fake does, answers the options check, writes [`MARK`] on stdout
+/// and runs the command after `--`, one of:
+/// - `exit:<code>`
+/// - `out:<n>`, `err:<n>`: writes `n` bytes on stdout or stderr
+/// - `print:<stdout>:<stderr>:<code>`
+/// - `cat`: copies stdin to stdout
+/// - `env:<name>`: writes the variable `name`
+/// - `orphan:<pid file>`: writes `x` on stdout and leaves a helper that sleeps 8 s with
+///   stderr open (its PID in `<pid file>`, for [`crate::test_helper::Orphan`])
+/// - `hold:<pid file>`: writes its own PID in `<pid file>` and sleeps 60 s
+///
+/// In a normal test run it returns at once.
+#[cfg(windows)]
+#[test]
+fn fake_ssh_entry() {
+    use std::io::Write;
+    let Ok(dir) = std::env::var(FAKE_DIR) else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let args: Vec<String> = std::env::args().collect();
+    let ssh: Vec<&str> = args
+        .iter()
+        .skip_while(|a| *a != "--")
+        .skip(1)
+        .map(String::as_str)
+        .collect();
+    let log = |file: &str| {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(file))
+            .expect("the log");
+        f.write_all(format!("{}\n", ssh.join(" ")).as_bytes())
+            .expect("the log");
+    };
+    if ssh.contains(&"-G") {
+        log("probes.log");
+        if std::env::var(FAKE_PROBE).as_deref() == Ok("refuses") {
+            eprint!("command-line: line 0: Bad configuration option: sessiontype");
+            std::process::exit(255);
+        }
+        std::process::exit(0);
+    }
+    log("args.log");
+    let command = ssh
+        .iter()
+        .skip_while(|a| **a != "--")
+        .nth(1)
+        .copied()
+        .unwrap_or_default();
+    let mut out = std::io::stdout().lock();
+    let mut err = std::io::stderr().lock();
+    out.write_all(MARK)
+        .and_then(|()| out.flush())
+        .expect("mark");
+    let (op, arg) = command.split_once(':').unwrap_or((command, ""));
+    let code = match op {
+        "exit" => arg.parse().expect("exit code"),
+        "out" | "err" => {
+            let mut left: usize = arg.parse().expect("byte count");
+            let chunk = [b'x'; 4096];
+            while left > 0 {
+                let n = left.min(chunk.len());
+                let written = if op == "out" {
+                    out.write_all(&chunk[..n])
+                } else {
+                    err.write_all(&chunk[..n])
+                };
+                written.expect("the output");
+                left -= n;
+            }
+            0
+        }
+        "print" => {
+            let mut parts = arg.splitn(3, ':');
+            out.write_all(parts.next().unwrap_or_default().as_bytes())
+                .expect("stdout");
+            err.write_all(parts.next().unwrap_or_default().as_bytes())
+                .expect("stderr");
+            parts.next().unwrap_or("0").parse().expect("exit code")
+        }
+        "cat" => {
+            std::io::copy(&mut std::io::stdin().lock(), &mut out).expect("cat");
+            0
+        }
+        "env" => {
+            let value = std::env::var(arg).unwrap_or_default();
+            out.write_all(value.as_bytes()).expect("stdout");
+            0
+        }
+        "orphan" => {
+            let pid_file = PathBuf::from(arg);
+            let held = crate::test_helper::helper_command("sleep:8")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .expect("the descendant");
+            // Write then rename, so the test never reads a partial PID.
+            let partial = pid_file.with_extension("partial");
+            std::fs::write(&partial, held.id().to_string()).expect("pid file");
+            std::fs::rename(&partial, &pid_file).expect("pid file");
+            // Exits here, leaving the descendant to the test ([`crate::test_helper::Orphan`]).
+            let _written = out.write_all(b"x").and_then(|()| out.flush());
+            std::process::exit(0);
+        }
+        "hold" => {
+            let pid_file = PathBuf::from(arg);
+            let partial = pid_file.with_extension("partial");
+            std::fs::write(&partial, std::process::id().to_string()).expect("pid file");
+            std::fs::rename(&partial, &pid_file).expect("pid file");
+            std::thread::sleep(Duration::from_secs(60));
+            0
+        }
+        _ => {
+            let _written = write!(err, "fake ssh: unknown command {command}");
+            127
+        }
+    };
+    let _flushed = out.flush().and_then(|()| err.flush());
+    std::process::exit(code);
+}
+
+/// The command for this OS: `unix` for the shell of the Unix fake, `windows` for the helper of
+/// the Windows fake ([`fake_ssh_entry`]).
+fn sh_or(unix: &str, windows: &str) -> String {
+    if cfg!(windows) { windows } else { unix }.to_string()
+}
+
+/// What the command wrote on stdout: on Windows, what follows [`MARK`].
+fn stdout_of(stdout: &[u8]) -> &[u8] {
+    if !cfg!(windows) {
+        return stdout;
+    }
+    let at = stdout
+        .windows(MARK.len())
+        .position(|w| w == MARK)
+        .unwrap_or_else(|| panic!("no mark in {:?}", String::from_utf8_lossy(stdout)));
+    &stdout[at + MARK.len()..]
+}
+
+/// Reads an exec's stdout up to the command's output (past [`MARK`] on Windows).
+fn skip_to_output(stdout: &mut dyn std::io::Read) {
+    if !cfg!(windows) {
+        return;
+    }
+    let mut seen = Vec::new();
+    let mut byte = [0u8; 1];
+    while !seen.ends_with(MARK) {
+        stdout.read_exact(&mut byte).expect("the mark");
+        seen.push(byte[0]);
     }
 }
 
@@ -99,7 +351,15 @@ fn target() -> SshTarget {
     SshTarget::parse("me@box")
 }
 
+/// Runs `command` to its end, with the command's stdout ([`stdout_of`]).
 fn run(connector: &SshConnector, command: &str) -> crate::exec::ExecOutput {
+    let mut out = run_raw(connector, command);
+    out.stdout = stdout_of(&out.stdout).to_vec();
+    out
+}
+
+/// [`run`] with all that came on stdout.
+fn run_raw(connector: &SshConnector, command: &str) -> crate::exec::ExecOutput {
     let options = ExecOptions {
         close_stdin: true,
         ..ExecOptions::default()
@@ -115,18 +375,28 @@ fn run(connector: &SshConnector, command: &str) -> crate::exec::ExecOutput {
 fn exit_codes_output_and_stdin_come_back() {
     let fake = FakeSsh::new("codes", Probe::Knows);
     let c = fake.connector(&[]);
-    assert_eq!(run(&c, "exit 0").status, ExitStatus::Code(0));
-    assert_eq!(run(&c, "exit 3").status, ExitStatus::Code(3));
-    let out = run(&c, "printf out; printf oops >&2; exit 1");
+    assert_eq!(
+        run(&c, &sh_or("exit 0", "exit:0")).status,
+        ExitStatus::Code(0)
+    );
+    assert_eq!(
+        run(&c, &sh_or("exit 3", "exit:3")).status,
+        ExitStatus::Code(3)
+    );
+    let out = run(
+        &c,
+        &sh_or("printf out; printf oops >&2; exit 1", "print:out:oops:1"),
+    );
     assert_eq!(out.status, ExitStatus::Code(1));
     assert_eq!(
         (out.stdout.as_slice(), out.stderr.as_slice()),
         (&b"out"[..], &b"oops"[..])
     );
     let mut exec = c
-        .exec(&target(), "cat", ExecOptions::default())
+        .exec(&target(), &sh_or("cat", "cat"), ExecOptions::default())
         .expect("exec");
     assert_eq!(exec.backend(), crate::SshBackendKind::System);
+    skip_to_output(exec.stdout());
     exec.stdin().write_all(b"hello\n").expect("stdin");
     let mut line = [0u8; 6];
     exec.stdout().read_exact(&mut line).expect("the echo");
@@ -146,7 +416,10 @@ fn exit_255_is_ambiguous_with_the_end_of_stderr() {
     let c = fake.connector(&[("discovery.stderr_detail_limit", Value::Count(64))]);
     let out = run(
         &c,
-        "head -c 100 /dev/zero | tr '\\0' a >&2; printf END >&2; exit 255",
+        &sh_or(
+            "head -c 100 /dev/zero | tr '\\0' a >&2; printf END >&2; exit 255",
+            &format!("print::{}END:255", "a".repeat(100)),
+        ),
     );
     assert_eq!(
         out.status,
@@ -223,11 +496,15 @@ fn option_variables_go_by_send_env_in_the_child_environment() {
         ..ExecOptions::default()
     };
     let out = c
-        .exec(&target(), "printf '%s' \"$TASTY_EXEC_ONE\"", options)
+        .exec(
+            &target(),
+            &sh_or("printf '%s' \"$TASTY_EXEC_ONE\"", "env:TASTY_EXEC_ONE"),
+            options,
+        )
         .expect("exec")
         .wait_with_output(Some(BOUND))
         .expect("the end");
-    assert_eq!(out.stdout, b"1 and more");
+    assert_eq!(stdout_of(&out.stdout), b"1 and more");
     let args = fake.runs().join("\n");
     assert!(args.contains("-o SendEnv=TASTY_EXEC_ONE "), "{args}");
     assert!(!args.contains("NOT-A-NAME"), "{args}");
@@ -238,11 +515,19 @@ fn output_of_exactly_the_limit_succeeds_and_past_it_fails() {
     const LIMIT: usize = 4096;
     let fake = FakeSsh::new("limit", Probe::Knows);
     let c = fake.connector(&[("exec.output_buffer", Value::Bytes(LIMIT as u64))]);
-    for (name, stream, redirect) in [
-        ("stdout", ExecStream::Stdout, ""),
-        ("stderr", ExecStream::Stderr, " >&2"),
+    // What the Windows fake writes on stdout before the command counts against the limit.
+    let before = run_raw(&c, &sh_or("exit 0", "exit:0")).stdout.len();
+    for (name, stream, redirect, op, ahead) in [
+        ("stdout", ExecStream::Stdout, "", "out", before),
+        ("stderr", ExecStream::Stderr, " >&2", "err", 0),
     ] {
-        let exact = run(&c, &format!("head -c {LIMIT} /dev/zero{redirect}"));
+        let bytes = |n: usize| {
+            sh_or(
+                &format!("head -c {n} /dev/zero{redirect}"),
+                &format!("{op}:{n}"),
+            )
+        };
+        let exact = run_raw(&c, &bytes(LIMIT - ahead));
         assert_eq!(exact.status, ExitStatus::Code(0), "{name}");
         let full = match stream {
             ExecStream::Stdout => &exact.stdout,
@@ -250,11 +535,15 @@ fn output_of_exactly_the_limit_succeeds_and_past_it_fails() {
         };
         assert_eq!(full.len(), LIMIT, "{name}");
 
-        // Past the limit, the command would write on and on: the child is ended.
+        // Past the limit, the command would write on and on: the child is ended. (The Windows
+        // helper ends by itself, as ending the child does not end it.)
         let mut exec = c
             .exec(
                 &target(),
-                &format!("head -c {} /dev/zero{redirect}; sleep 30", LIMIT + 1),
+                &sh_or(
+                    &format!("{}; sleep 30", bytes(LIMIT + 1 - ahead)),
+                    &bytes(LIMIT + 1 - ahead),
+                ),
                 ExecOptions::default(),
             )
             .expect("exec");
@@ -280,6 +569,9 @@ fn output_of_exactly_the_limit_succeeds_and_past_it_fails() {
     }
 }
 
+// Unix only: on Windows ending the fake (`cmd.exe`) leaves its helper, which may still log its
+// run after the count below is taken.
+#[cfg(unix)]
 #[test]
 fn the_deadline_and_a_cancel_end_a_running_command() {
     let fake = FakeSsh::new("stop", Probe::Knows);
@@ -333,25 +625,92 @@ fn the_deadline_and_a_cancel_end_a_running_command() {
     assert_eq!(fake.runs().len(), before);
 }
 
+/// On Windows, the helper a [`held`] command leaves, for the test to end; the Unix shell's job
+/// ends by itself.
+fn descendant(name: &str) -> Option<crate::test_helper::Orphan> {
+    cfg!(windows).then(|| crate::test_helper::Orphan::new(name))
+}
+
+/// A command that writes `x` and leaves a descendant that sleeps 8 s with stderr open (and
+/// stdout not), `orphan` on Windows.
+fn held(orphan: &Option<crate::test_helper::Orphan>) -> String {
+    match orphan {
+        Some(orphan) => format!("orphan:{}", orphan.pid_file().display()),
+        None => "printf x; sleep 8 >/dev/null & exit 0".to_string(),
+    }
+}
+
+/// Ends the descendants the Windows helper left.
+fn end_descendants(orphans: impl IntoIterator<Item = Option<crate::test_helper::Orphan>>) {
+    for mut orphan in orphans.into_iter().flatten() {
+        assert!(orphan.end(), "the descendant did not end");
+    }
+}
+
+/// A command that writes `x`, leaves a descendant that sleeps 8 s with stderr open (and
+/// stdout not) and records the descendant's PID in `orphan`'s file, on both systems (`orphan`
+/// on Windows).
+fn held_recorded(orphan: &crate::test_helper::Orphan) -> String {
+    let pid = orphan.pid_file().display();
+    sh_or(
+        &format!(
+            "printf x; sleep 8 >/dev/null & echo $! > '{pid}.partial' && mv '{pid}.partial' \
+             '{pid}'; exit 0"
+        ),
+        &format!("orphan:{pid}"),
+    )
+}
+
 #[test]
 fn the_deadline_and_a_cancel_hold_while_a_descendant_keeps_the_pipes() {
-    // `ssh` exits at once; the `sleep` it leaves keeps stderr open past the grace.
-    const HELD: &str = "printf x; sleep 8 >/dev/null & exit 0";
+    // `ssh` exits at once; the `sleep` it leaves keeps stderr open past the grace. The deadline
+    // and the cancel are tested only once the waiting thread came to the wait on the pipes
+    // ([`waits_on_pipes`]). The descendant's PID file is for ending it after.
     let grace = Duration::from_secs(5);
     let fake = FakeSsh::new("grace", Probe::Knows);
     let c = fake.connector(&[("discovery.stderr_grace", Value::Duration(grace))]);
+    // The options check runs once and is kept, so no run below has it.
+    assert_eq!(
+        run(&c, &sh_or("exit 0", "exit:0")).status,
+        ExitStatus::Code(0)
+    );
 
-    let started = Instant::now();
-    let options = ExecOptions {
-        close_stdin: true,
-        deadline: Some(started + Duration::from_secs(1)),
-        ..ExecOptions::default()
-    };
-    let ended = c
-        .exec(&target(), HELD, options)
-        .and_then(|mut exec| exec.wait(Some(BOUND)));
-    assert_eq!(ended, Err(ExecError::TimedOut));
-    assert!(started.elapsed() < grace - Duration::from_secs(1));
+    // The deadline is fixed before the exec starts. A run that did not come to the wait on
+    // the pipes before it (its start or `ssh` slower than the deadline, the exec failing as
+    // `TimedOut` before it started included) did not test the deadline there, so it goes
+    // again with a later deadline; each deadline is well inside the grace.
+    let mut tried = Vec::new();
+    for window in [Duration::from_secs(1), Duration::from_secs(2)] {
+        let orphan =
+            crate::test_helper::Orphan::new(&format!("exec-grace-deadline-{}", tried.len()));
+        let _stale = last_flow();
+        let started = Instant::now();
+        let options = ExecOptions {
+            close_stdin: true,
+            deadline: Some(started + window),
+            ..ExecOptions::default()
+        };
+        let ready = match c.exec(&target(), &held_recorded(&orphan), options) {
+            Err(ExecError::TimedOut) => None,
+            Err(e) => panic!("the exec did not start: {e:?}"),
+            Ok(mut exec) => {
+                let flow = last_flow().expect("the exec's flow");
+                let ready = waits_on_pipes(&flow, started + window);
+                assert_eq!(exec.wait(Some(BOUND)), Err(ExecError::TimedOut));
+                ready
+            }
+        };
+        tried.push((window, ready.map(|at| at - started)));
+        if ready.is_some() {
+            assert!(started.elapsed() < grace - Duration::from_secs(1));
+            end_descendants([Some(orphan)]);
+            break;
+        }
+    }
+    assert!(
+        tried.last().is_some_and(|(_, ready)| ready.is_some()),
+        "no run came to the wait on the pipes before its deadline: {tried:?}"
+    );
 
     let cancel = SshCancel::new();
     let options = ExecOptions {
@@ -359,31 +718,42 @@ fn the_deadline_and_a_cancel_hold_while_a_descendant_keeps_the_pipes() {
         cancel: Some(cancel.clone()),
         ..ExecOptions::default()
     };
-    let started = Instant::now();
-    let mut exec = c.exec(&target(), HELD, options).expect("exec");
-    // Past the exit of `ssh`, inside the grace.
-    std::thread::sleep(Duration::from_millis(500));
+    let cancelled = crate::test_helper::Orphan::new("exec-grace-cancel");
+    let mut exec = c
+        .exec(&target(), &held_recorded(&cancelled), options)
+        .expect("exec");
+    let flow = last_flow().expect("the exec's flow");
+    let ready = waits_on_pipes(&flow, Instant::now() + BOUND).expect("the wait on the pipes");
     cancel.cancel();
     assert_eq!(exec.wait(Some(BOUND)), Err(ExecError::Cancelled));
-    assert!(started.elapsed() < grace - Duration::from_secs(1));
+    assert!(ready.elapsed() < grace - Duration::from_secs(1));
 
     // Against: with neither, the exit comes once the grace passed.
     let short = Duration::from_secs(1);
     let c = fake.connector(&[("discovery.stderr_grace", Value::Duration(short))]);
     let started = Instant::now();
-    assert_eq!(run(&c, HELD).status, ExitStatus::Code(0));
+    let neither = crate::test_helper::Orphan::new("exec-grace-neither");
+    assert_eq!(
+        run(&c, &held_recorded(&neither)).status,
+        ExitStatus::Code(0)
+    );
     assert!(started.elapsed() >= short);
+    end_descendants([Some(cancelled), Some(neither)]);
 }
 
 #[test]
 fn a_zero_grace_still_ends_while_a_quiet_descendant_keeps_the_pipes() {
-    // The `sleep` keeps both pipes open and writes nothing: once all `ssh` wrote was read,
-    // the exec ends without their end.
-    const HELD: &str = "printf x; sleep 8 & exit 0";
+    // The `sleep` keeps both pipes open (stderr only on Windows) and writes nothing: once all
+    // `ssh` wrote was read, the exec ends without their end.
+    let orphan = descendant("exec-quiet");
+    let command = match &orphan {
+        Some(_) => held(&orphan),
+        None => "printf x; sleep 8 & exit 0".to_string(),
+    };
     let fake = FakeSsh::new("quiet", Probe::Knows);
     let c = fake.connector(&[("discovery.stderr_grace", Value::Duration(Duration::ZERO))]);
     let started = Instant::now();
-    let out = run(&c, HELD);
+    let out = run(&c, &command);
     assert_eq!(out.status, ExitStatus::Code(0));
     assert_eq!(out.stdout, b"x");
     // Against the `sleep`: the exec did not wait for the pipes' end.
@@ -392,10 +762,15 @@ fn a_zero_grace_still_ends_while_a_quiet_descendant_keeps_the_pipes() {
         "{:?}",
         started.elapsed()
     );
+    end_descendants([orphan]);
 }
 
+// Unix only: the descendant waits for `ssh` to be gone (`kill -0`) and writes on a timer, which
+// the Windows helper has no command for.
+#[cfg(unix)]
 #[test]
 fn output_that_goes_on_after_ssh_exited_is_waited_for_within_the_deadline() {
+    use crate::exec::ExecEvent;
     // A descendant writes on stderr after `ssh` exited and leaves stdout to end with `ssh`.
     // The two runs differ only in how often it writes: faster than a read gives up
     // (`discovery.poll_max`), nothing tells its output from what `ssh` left before a read
@@ -487,11 +862,15 @@ fn output_that_goes_on_after_ssh_exited_is_waited_for_within_the_deadline() {
 fn an_ssh_before_8_7_runs_without_the_session_type_once() {
     let old = FakeSsh::new("old", Probe::Refuses);
     let c = old.connector(&[]);
-    assert_eq!(run(&c, "exit 0").status, ExitStatus::Code(0));
+    let exit_0 = sh_or("exit 0", "exit:0");
+    assert_eq!(run(&c, &exit_0).status, ExitStatus::Code(0));
     // The remote command writes the option error and exits 255: it still ran once.
     let out = run(
         &c,
-        "echo 'command-line: line 0: Bad configuration option: sessiontype' >&2; exit 255",
+        &sh_or(
+            "echo 'command-line: line 0: Bad configuration option: sessiontype' >&2; exit 255",
+            "print::Bad configuration option sessiontype:255",
+        ),
     );
     assert!(
         matches!(out.status, ExitStatus::Ambiguous255 { .. }),
@@ -523,7 +902,7 @@ fn an_ssh_before_8_7_runs_without_the_session_type_once() {
     let new = FakeSsh::new("new", Probe::Knows);
     let c = new.connector(&[]);
     for _ in 0..2 {
-        assert_eq!(run(&c, "exit 0").status, ExitStatus::Code(0));
+        assert_eq!(run(&c, &exit_0).status, ExitStatus::Code(0));
     }
     assert_eq!(new.probes().len(), 1);
     assert!(new.runs().iter().all(|r| r.contains("SessionType=default")
@@ -541,6 +920,8 @@ fn what_ssh_wrote_before_it_exited_comes_back_whatever_the_grace() {
     const THREADS: usize = 32;
     const RUNS: usize = 10;
     let fake = FakeSsh::new("drain", Probe::Knows);
+    #[cfg(windows)]
+    fake.payload(BYTES);
     let fast = [
         (
             "discovery.poll_min",
@@ -560,8 +941,11 @@ fn what_ssh_wrote_before_it_exited_comes_back_whatever_the_grace() {
     let mut total = 0;
     for (grace, settings) in [("0 ms", &zero[..]), ("default", &fast[..])] {
         let c = fake.connector(settings);
-        for (name, redirect) in [("stdout", ""), ("stderr", " >&2")] {
-            let command = format!("head -c {BYTES} /dev/zero{redirect}");
+        for (name, redirect, op) in [("stdout", "", "out"), ("stderr", " >&2", "err")] {
+            let command = sh_or(
+                &format!("head -c {BYTES} /dev/zero{redirect}"),
+                &format!("type-{op}"),
+            );
             std::thread::scope(|s| {
                 let runs: Vec<_> = (0..THREADS)
                     .map(|t| {
@@ -569,7 +953,7 @@ fn what_ssh_wrote_before_it_exited_comes_back_whatever_the_grace() {
                         s.spawn(move || {
                             let mut short = Vec::new();
                             for i in 0..RUNS {
-                                let out = run(c, command);
+                                let out = run_raw(c, command);
                                 assert_eq!(out.status, ExitStatus::Code(0), "{grace} {name}");
                                 let got = if redirect.is_empty() {
                                     out.stdout.len()
@@ -600,7 +984,14 @@ fn what_ssh_wrote_before_it_exited_comes_back_whatever_the_grace() {
 
 /// A child that already ended, for the parts that need one.
 fn ended_child() -> std::sync::Arc<super::Running> {
-    let mut child = std::process::Command::new("true").spawn().expect("true");
+    let mut exits = if cfg!(windows) {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/c", "exit 0"]);
+        c
+    } else {
+        std::process::Command::new("true")
+    };
+    let mut child = exits.spawn().expect("a child that exits");
     child.wait().expect("wait");
     std::sync::Arc::new(super::Running {
         child: std::sync::Mutex::new(child),
@@ -668,7 +1059,7 @@ fn pipes_seen_closed_after_the_deadline_end_the_exec_as_timed_out() {
 
 /// A pipe end that counts its reads.
 struct Counted {
-    inner: std::os::unix::net::UnixStream,
+    inner: Box<dyn super::OutputRead>,
     reads: std::sync::Arc<AtomicUsize>,
 }
 
@@ -681,16 +1072,14 @@ impl std::io::Read for Counted {
 
 impl super::OutputRead for Counted {
     fn settle(&mut self) -> std::io::Result<()> {
-        super::OutputRead::settle(&mut self.inner)
+        self.inner.settle()
     }
 }
 
 /// How many reads a reader makes in `span` on a pipe a descendant holds and writes nothing
 /// on, with a read timeout of 1 ms, after the exit and with the exec `ended` or not.
 fn reads_on_a_quiet_pipe(ended: bool, span: Duration) -> usize {
-    let (ours, theirs) = std::os::unix::net::UnixStream::pair().expect("pair");
-    ours.set_read_timeout(Some(Duration::from_millis(1)))
-        .expect("timeout");
+    let (ours, theirs) = super::output_pair(Duration::from_millis(1)).expect("pair");
     let state = crate::exec::ExecState::new(1024);
     if ended {
         state.fail(ExecError::Cancelled);
@@ -721,7 +1110,9 @@ fn reads_on_a_quiet_pipe(ended: bool, span: Duration) -> usize {
 
 #[test]
 fn a_reader_past_the_exec_end_sleeps_in_its_read() {
-    let span = Duration::from_millis(300);
+    // Long enough for 20 timeouts on Windows too, where a wait of 1 ms takes up to a timer
+    // tick (about 16 ms).
+    let span = Duration::from_secs(1);
     let past = reads_on_a_quiet_pipe(true, span);
     // Against: while the exec goes on, each timeout is a new read.
     let running = reads_on_a_quiet_pipe(false, span);
@@ -761,4 +1152,252 @@ fn an_end_the_waiting_thread_sees_came_before_the_time_it_judges_by() {
         early, 0,
         "{early} of {TRIES} looks saw the end with an earlier time"
     );
+}
+
+/// What the spawn hook of [`counted_launcher`] saw, on this side.
+#[derive(Default)]
+struct Spawns {
+    /// Calls of the hook, counted as it is entered, whether the child starts or not.
+    calls: AtomicUsize,
+    /// The PIDs of the children it started.
+    pids: std::sync::Mutex<Vec<u32>>,
+}
+
+impl Spawns {
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn last_pid(&self) -> u32 {
+        *self.pids.lock().expect("pids").last().expect("a child")
+    }
+}
+
+/// A launcher of the fake with the default settings, for [`super::exec_with`], whose spawn
+/// hook counts its calls and records the PID of each child it starts.
+fn counted_launcher(fake: &FakeSsh) -> (SshLauncher, std::sync::Arc<Spawns>) {
+    let spawns = std::sync::Arc::new(Spawns::default());
+    let hook = {
+        let spawns = std::sync::Arc::clone(&spawns);
+        crate::SpawnHook::new(move |mut cmd| {
+            spawns.calls.fetch_add(1, Ordering::SeqCst);
+            let child = cmd.spawn()?;
+            spawns.pids.lock().expect("pids").push(child.id());
+            Ok(child)
+        })
+    };
+    (fake.launcher().with_spawn_hook(hook), spawns)
+}
+
+/// Polls `done` every 20 ms up to `BOUND` from `started`; whether it came.
+fn comes(started: Instant, mut done: impl FnMut() -> bool) -> bool {
+    loop {
+        if done() {
+            return true;
+        }
+        if started.elapsed() > BOUND {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// This side's end of a pipe whose reads fail as a pipe's I/O can (not its end). It holds
+/// the real end, so the child's writes go on, and its first read fails only once `ready`
+/// (or after `BOUND`).
+struct Failing {
+    _real: Box<dyn super::OutputRead>,
+    ready: Box<dyn Fn() -> bool + Send>,
+}
+
+impl std::io::Read for Failing {
+    fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+        let _ready = comes(Instant::now(), &self.ready);
+        Err(std::io::Error::other("an injected read failure"))
+    }
+}
+
+impl super::OutputRead for Failing {
+    fn settle(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_failed_read_ends_the_exec_as_an_error() {
+    let fake = FakeSsh::new("failed-read", Probe::Knows);
+    let (launcher, spawns) = counted_launcher(&fake);
+    let options = || ExecOptions {
+        close_stdin: true,
+        ..ExecOptions::default()
+    };
+    // A child that runs on (60 s) once it wrote: on Unix the fake's shell itself, on Windows
+    // the helper under `cmd.exe`. Its PID file says it got there.
+    let mut held = crate::test_helper::Orphan::new("exec-failed-read");
+    let pid = held.pid_file().to_path_buf();
+    let command = sh_or(
+        &format!(
+            "printf out; echo $$ > '{p}.partial' && mv '{p}.partial' '{p}'; exec sleep 60",
+            p = pid.display()
+        ),
+        &format!("hold:{}", pid.display()),
+    );
+    // The real pipes, with this side's stdout end failing at its first read once the child
+    // got there: what `ssh` wrote on stdout is never read, so the exec must not end as
+    // `Code(0)`, and the child must not be left running.
+    let failing = |timeout| {
+        let super::OutputPipes {
+            stdout,
+            stderr,
+            ours: (out, err),
+        } = super::OutputPipes::open(timeout)?;
+        let ready = pid.clone();
+        let out: Box<dyn super::OutputRead> = Box::new(Failing {
+            _real: out,
+            ready: Box::new(move || ready.exists()),
+        });
+        Ok(super::OutputPipes {
+            stdout,
+            stderr,
+            ours: (out, err),
+        })
+    };
+    let started = Instant::now();
+    let ended = super::exec_with(&launcher, &target(), &command, options(), failing)
+        .and_then(|mut exec| exec.wait(Some(BOUND)));
+    match ended {
+        Err(ExecError::Backend(crate::SshBackendError::Session { detail })) => {
+            assert!(detail.contains("ssh stdout"), "{detail}");
+            assert!(detail.contains("not whole"), "{detail}");
+        }
+        other => panic!("the exec ended as {other:?}"),
+    }
+    // Apart from the error: the `ssh` child (the last one the hook started) was ended long
+    // before its 60 s, by the exec, and on Unix reaped too (no zombie is left).
+    let child = spawns.last_pid();
+    assert!(
+        comes(started, || !crate::test_helper::process_runs(child)),
+        "the ssh child still runs"
+    );
+    if cfg!(unix) {
+        assert!(
+            comes(started, || !crate::test_helper::process_exists(child)),
+            "the ssh child was not reaped"
+        );
+    }
+    assert!(held.end(), "the held child did not end");
+    // Against: the same pipes read as they are.
+    let out = super::exec_with(
+        &launcher,
+        &target(),
+        &sh_or("printf out; exit 0", "print:out::0"),
+        options(),
+        super::OutputPipes::open,
+    )
+    .expect("exec")
+    .wait_with_output(Some(BOUND))
+    .expect("the end");
+    assert_eq!(out.status, ExitStatus::Code(0));
+    assert_eq!(stdout_of(&out.stdout), b"out");
+}
+
+#[test]
+fn a_deadline_or_a_cancel_during_the_pipes_goes_before_the_child_and_their_failure() {
+    let fake = FakeSsh::new("pipes-stop", Probe::Knows);
+    let (launcher, spawns) = counted_launcher(&fake);
+    let command = sh_or("exit 0", "exit:0");
+    let options = || ExecOptions {
+        close_stdin: true,
+        ..ExecOptions::default()
+    };
+    // The options check runs once and is kept, so no child of it runs while the pipes are
+    // made below.
+    let out = super::exec_with(
+        &launcher,
+        &target(),
+        &command,
+        options(),
+        super::OutputPipes::open,
+    )
+    .expect("exec")
+    .wait_with_output(Some(BOUND))
+    .expect("the end");
+    assert_eq!(out.status, ExitStatus::Code(0));
+    let calls = spawns.calls();
+    assert!(calls > 0);
+    let failed = || -> std::io::Result<super::OutputPipes> {
+        Err(std::io::Error::other("an injected pipe failure"))
+    };
+
+    // A cancel that comes while the pipes are made, whether they open or not.
+    for open in [true, false] {
+        let cancel = SshCancel::new();
+        let made = AtomicUsize::new(0);
+        let pipes = |timeout| {
+            made.fetch_add(1, Ordering::Relaxed);
+            cancel.cancel();
+            if open {
+                super::OutputPipes::open(timeout)
+            } else {
+                failed()
+            }
+        };
+        let options = ExecOptions {
+            cancel: Some(cancel.clone()),
+            ..options()
+        };
+        let ended = super::exec_with(&launcher, &target(), &command, options, pipes);
+        assert_eq!(made.load(Ordering::Relaxed), 1, "open {open}");
+        assert!(matches!(ended, Err(ExecError::Cancelled)), "open {open}");
+    }
+
+    // A deadline that passes while the pipes are made, whether they open or not. The pipes
+    // wait for it to pass; the deadline is far enough for the steps before to reach them.
+    for open in [true, false] {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let made = AtomicUsize::new(0);
+        let pipes = |timeout| {
+            made.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            if open {
+                super::OutputPipes::open(timeout)
+            } else {
+                failed()
+            }
+        };
+        let options = ExecOptions {
+            deadline: Some(deadline),
+            ..options()
+        };
+        let ended = super::exec_with(&launcher, &target(), &command, options, pipes);
+        assert_eq!(made.load(Ordering::Relaxed), 1, "open {open}");
+        assert!(matches!(ended, Err(ExecError::TimedOut)), "open {open}");
+    }
+    // The hook, on this side, was not called once the deadline or the cancel came.
+    assert_eq!(spawns.calls(), calls);
+
+    // Against: with neither, a failure of the pipes is the exec's error, and pipes as they
+    // are start the child through the hook.
+    let ended = super::exec_with(&launcher, &target(), &command, options(), |_timeout| {
+        failed()
+    });
+    match ended {
+        Err(ExecError::Backend(crate::SshBackendError::Session { detail })) => {
+            assert!(detail.contains("the output pipes did not open"), "{detail}");
+        }
+        other => panic!("the exec ended as {:?}", other.map(|_| ())),
+    }
+    assert_eq!(spawns.calls(), calls);
+    let out = super::exec_with(
+        &launcher,
+        &target(),
+        &command,
+        options(),
+        super::OutputPipes::open,
+    )
+    .expect("exec")
+    .wait_with_output(Some(BOUND))
+    .expect("the end");
+    assert_eq!(out.status, ExitStatus::Code(0));
+    assert_eq!(spawns.calls(), calls + 1);
 }
