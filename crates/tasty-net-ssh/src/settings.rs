@@ -208,6 +208,11 @@ const GEX_MIN_BITS: &str = "embedded.gex.min_bits";
 const GEX_PREFERRED_BITS: &str = "embedded.gex.preferred_bits";
 const GEX_MAX_BITS: &str = "embedded.gex.max_bits";
 const EXEC_OUTPUT_BUFFER: &str = "exec.output_buffer";
+const SFTP_MAX_PACKET: &str = "sftp.max_packet";
+const SFTP_MAX_CONCURRENT_READS: &str = "sftp.max_concurrent_reads";
+const SFTP_MAX_CONCURRENT_WRITES: &str = "sftp.max_concurrent_writes";
+const SFTP_MAX_WRITE_PACKET: &str = "sftp.max_write_packet";
+const SFTP_REQUEST_TIMEOUT: &str = "sftp.request_timeout";
 
 /// Every setting with its default and range, in the order of the design table.
 pub static DEFAULTS: &[Setting] = &[
@@ -462,6 +467,41 @@ pub static DEFAULTS: &[Setting] = &[
         Value::Bytes(MIB),
         Value::Bytes(4 * KIB),
         Value::Bytes(64 * MIB),
+    ),
+    entry(
+        "sftp.max_packet",
+        Kind::Bytes,
+        Value::Bytes(256 * KIB),
+        Value::Bytes(32 * KIB),
+        Value::Bytes(256 * KIB),
+    ),
+    entry(
+        "sftp.max_concurrent_reads",
+        Kind::Count,
+        Value::Count(16),
+        Value::Count(1),
+        Value::Count(64),
+    ),
+    entry(
+        "sftp.max_concurrent_writes",
+        Kind::Count,
+        Value::Count(16),
+        Value::Count(1),
+        Value::Count(64),
+    ),
+    entry(
+        "sftp.max_write_packet",
+        Kind::Bytes,
+        Value::Bytes(32 * KIB),
+        Value::Bytes(4 * KIB),
+        Value::Bytes(256 * KIB),
+    ),
+    entry(
+        "sftp.request_timeout",
+        Kind::Seconds,
+        secs(10),
+        secs(1),
+        secs(600),
     ),
 ];
 
@@ -1375,6 +1415,38 @@ impl SshSettings {
     /// unread; one more byte ends that exec with `ExecError::OutputLimitExceeded`.
     pub fn exec_output_buffer(&self) -> usize {
         self.bytes(EXEC_OUTPUT_BUFFER)
+    }
+
+    /// `sftp.max_packet`: the russh-sftp `Config::max_packet_len`, the largest SFTP packet
+    /// either backend reads (a read asks for at most this much less the packet's head).
+    pub fn sftp_max_packet(&self) -> u32 {
+        // The range (at most 256 KiB) fits u32.
+        u32::try_from(self.bytes(SFTP_MAX_PACKET)).unwrap_or(u32::MAX)
+    }
+
+    /// `sftp.max_concurrent_reads`: the russh-sftp `Config::max_concurrent_reads`, how many
+    /// read requests of one file wait for their answers at once.
+    pub fn sftp_max_concurrent_reads(&self) -> usize {
+        // The range (at most 64) fits usize.
+        usize::try_from(self.count(SFTP_MAX_CONCURRENT_READS)).unwrap_or(usize::MAX)
+    }
+
+    /// `sftp.max_concurrent_writes`: the russh-sftp `Config::max_concurrent_writes`.
+    pub fn sftp_max_concurrent_writes(&self) -> usize {
+        // The range (at most 64) fits usize.
+        usize::try_from(self.count(SFTP_MAX_CONCURRENT_WRITES)).unwrap_or(usize::MAX)
+    }
+
+    /// `sftp.max_write_packet`: the russh-sftp `Config::max_write_packet_len`.
+    pub fn sftp_max_write_packet(&self) -> u32 {
+        // The range (at most 256 KiB) fits u32.
+        u32::try_from(self.bytes(SFTP_MAX_WRITE_PACKET)).unwrap_or(u32::MAX)
+    }
+
+    /// `sftp.request_timeout`: the russh-sftp `Config::request_timeout_secs`, how long an SFTP
+    /// request waits for its answer once it is sent (whole seconds).
+    pub fn sftp_request_timeout(&self) -> Duration {
+        self.duration(SFTP_REQUEST_TIMEOUT)
     }
 
     /// `embedded.gex.min_bits`, `preferred_bits`, `max_bits` (`min ≤ preferred ≤ max`).

@@ -728,3 +728,48 @@ fn the_tunnel_stderr_relay_buffer_is_a_size_of_its_range() {
         );
     }
 }
+
+#[test]
+fn the_sftp_settings_are_values_of_their_ranges() {
+    let mut settings = SshSettings::new();
+    assert_eq!(settings.sftp_max_packet(), 256 * 1024);
+    assert_eq!(settings.sftp_max_concurrent_reads(), 16);
+    assert_eq!(settings.sftp_max_concurrent_writes(), 16);
+    assert_eq!(settings.sftp_max_write_packet(), 32 * 1024);
+    assert_eq!(settings.sftp_request_timeout(), Duration::from_secs(10));
+    for (key, inside, outside) in [
+        (
+            "sftp.max_packet",
+            Value::Bytes(32 * 1024),
+            Value::Bytes(32 * 1024 - 1),
+        ),
+        (
+            "sftp.max_concurrent_reads",
+            Value::Count(64),
+            Value::Count(65),
+        ),
+        (
+            "sftp.max_concurrent_writes",
+            Value::Count(1),
+            Value::Count(0),
+        ),
+        (
+            "sftp.max_write_packet",
+            Value::Bytes(4 * 1024),
+            Value::Bytes(256 * 1024 + 1),
+        ),
+        ("sftp.request_timeout", secs(600), secs(601)),
+    ] {
+        settings
+            .set(key, inside)
+            .unwrap_or_else(|e| panic!("{key}: {e}"));
+        assert!(settings.set(key, outside).is_err(), "{key}");
+    }
+    assert_eq!(settings.sftp_max_packet(), 32 * 1024);
+    assert_eq!(settings.sftp_max_concurrent_reads(), 64);
+    assert_eq!(settings.sftp_max_concurrent_writes(), 1);
+    assert_eq!(settings.sftp_max_write_packet(), 4 * 1024);
+    assert_eq!(settings.sftp_request_timeout(), Duration::from_secs(600));
+    // The ssh option form: whole seconds only.
+    assert!(settings.set("sftp.request_timeout", ms(1500)).is_err());
+}

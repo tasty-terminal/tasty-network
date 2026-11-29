@@ -253,6 +253,11 @@ P2P에서 두 endpoint 사이의 QUIC 연결 하나를 그 위의 모든 링크�
 | `embedded.gex.preferred_bits` | 8192 | 2048 ~ 8192 | 같다 |
 | `embedded.gex.max_bits` | 8192 | 2048 ~ 8192 | 같다 |
 | `exec.output_buffer` | 1 MiB | 4 KiB ~ 64 MiB | exec의 stdout·stderr마다 앱이 아직 읽지 않은 바이트의 상한. 정확히 상한까지는 담고, 넘는 첫 바이트가 오면 그 exec만 `ExecError::OutputLimitExceeded`로 끝낸다([SSH 백엔드](ssh-backends.md#출력-상한과-세션-수신-루프)) |
+| `sftp.max_packet` | 256 KiB | 32 KiB ~ 256 KiB | 두 백엔드의 russh-sftp `Config::max_packet_len`(그 기본 262144). 받는 SFTP 패킷의 상한이고, 한 번의 읽기 요청은 이 값에서 패킷 머리를 뺀 만큼까지 묻는다. 서버가 `limits@openssh.com`으로 더 작은 값을 알리면 그 값이다([SSH 백엔드](ssh-backends.md#설정값)) |
+| `sftp.max_concurrent_reads` | 16 | 1 ~ 64 | russh-sftp `Config::max_concurrent_reads`(기본 16). 한 파일의 읽기에서 답을 기다리는 요청 수 |
+| `sftp.max_concurrent_writes` | 16 | 1 ~ 64 | russh-sftp `Config::max_concurrent_writes`(기본 16). 쓰기(SFTP 쓰기 작업)에서 답을 기다리는 요청 수 |
+| `sftp.max_write_packet` | 32 KiB | 4 KiB ~ 256 KiB | russh-sftp `Config::max_write_packet_len`(기본 32768). 쓰기 요청 하나의 크기 |
+| `sftp.request_timeout` | 10 s | 1 s ~ 10 min | russh-sftp `Config::request_timeout_secs`(기본 10). SFTP 요청 하나가 보낸 뒤 답을 기다리는 시간이고 1초 단위다. 넘으면 그 요청이 `SftpError::Timeout`이다. 내장 백엔드는 판 협상(`SSH_FXP_INIT`)의 답도 이 안에서 기다린다. 시스템 백엔드의 협상은 `ssh`가 그 사이에 연결·인증하므로 이 상한이 없고 자식의 끝과 취소로만 끝난다 |
 
 - `backoff.*`와 transport의 `redial.initial`·`redial.multiplier`·`redial.max_delay`(아래 "보관 상한과 재연결 도우미")는 기본값이 같지만 원천은 따로다. `Backoff`는 소비자가 직접 쓰는 도구이고, `Redialer`는 transport 설정으로 받는다. 한쪽을 바꿔도 다른 쪽은 바뀌지 않는다.
 - 설정이 아닌 값:
