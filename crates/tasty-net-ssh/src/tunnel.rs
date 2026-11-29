@@ -25,10 +25,14 @@ pub enum TunnelError {
     #[cfg(feature = "system-ssh")]
     Spawn(io::Error),
     /// ssh exited before the local end was ready (authentication or forward failure, for
-    /// example). Its stderr was passed on before this error returned.
+    /// example). Before this error returns, the stderr relay gets up to
+    /// `tunnel.stderr_drain_limit` to pass ssh's last stderr on. Bytes past
+    /// `tunnel.stderr_relay_buffer` that waited for the app's stderr were dropped, and a write to
+    /// it that blocks may still hold the rest when the error returns.
     #[cfg(feature = "system-ssh")]
     ExitedBeforeReady { status: ExitStatus },
-    /// The local end did not accept connections in time.
+    /// The tunnel was not ready in time: the local end did not accept a connection, or (the
+    /// system backend) ssh did not say its forward listens.
     ReadyTimeout { local_port: u16, waited: Duration },
     /// The state of the ssh child could not be read.
     #[cfg(feature = "system-ssh")]
@@ -114,9 +118,11 @@ enum Inner {
 }
 
 impl SshTunnel {
-    /// Starts `ssh -N -L 127.0.0.1:<local>:127.0.0.1:<remote_port>` for `target` with
-    /// `launcher`'s program as given, and waits until the local end accepts connections (the
-    /// system backend; [`crate::SshConnector::tunnel`] chooses the backend).
+    /// Starts `ssh -N -v -L 127.0.0.1:<local>:127.0.0.1:<remote_port>` for `target` with
+    /// `launcher`'s program as given (the system backend; [`crate::SshConnector::tunnel`]
+    /// chooses the backend). It waits until ssh's stderr has the listening line of that local
+    /// port and then its ready line, and only then until the local end accepts a connection; a
+    /// connection before those lines does not count (docs/design/ssh-backends.md "터널 준비").
     #[cfg(feature = "system-ssh")]
     pub fn establish(
         launcher: &SshLauncher,

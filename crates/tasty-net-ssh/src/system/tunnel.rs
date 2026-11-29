@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::cancel::recover_mutex;
-use crate::listener::{ListenerVerdict, StderrMarks, VerdictTiming, relay_stderr};
+use crate::listener::{ListenerVerdict, RelayLimits, StderrMarks, VerdictTiming, relay_stderr};
 use crate::settings::SshSettings;
 use crate::system::cancel::kill_and_reap;
 use crate::tunnel::TunnelError;
@@ -26,7 +26,11 @@ use std::error::Error;
 const LOG_TARGET: &str = "tasty_net_ssh::tunnel";
 
 /// Returns a free local port and the listener holding it. Between dropping the listener and
-/// ssh binding the port, another process can take it.
+/// ssh binding the port (after it authenticated), another process can take it. Then ssh cannot
+/// bind and exits ([`TUNNEL_FORCED_OPTIONS`]), and the tunnel is not ready: readiness waits for
+/// ssh's own word that it listens (its listening line for this port, then
+/// [`crate::listener::FORWARDING_READY_LINE`]), so a connection the other process accepts does
+/// not count.
 fn reserve_local_port() -> io::Result<(TcpListener, u16)> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
@@ -49,8 +53,10 @@ pub struct SshTunnel {
 
 /// Options every tunnel forces. They go before the target's extra options, and ssh keeps the
 /// first value of an option, so the target's options and the ssh config cannot undo them.
-/// - `ExitOnForwardFailure=yes`: exit at once if the forward fails, so the ready probe sees the
-///   child die.
+/// - `ExitOnForwardFailure=yes`: exit at once if the forward fails (another process holds the
+///   local port, for one), so the child dies before it writes
+///   [`crate::listener::FORWARDING_READY_LINE`] after its listening line, which the ready wait
+///   needs.
 /// - `ControlMaster=no`, `ControlPath=none`: no connection sharing. A multiplexed forward would
 ///   belong to the master process, not to this child.
 /// - `ClearAllForwardings=no`: a `ClearAllForwardings=yes` in the target's options or the ssh
@@ -67,6 +73,13 @@ const TUNNEL_FORCED_OPTIONS: [&str; 4] = [
 /// the option, the tunnel starts again without it.
 const NO_FORK_OPTION: &str = "ForkAfterAuthentication=no";
 
+/// Runs ssh at debug level 1, so it writes [`crate::listener::forwarding_listening_line`] and,
+/// once its forward listens, [`crate::listener::FORWARDING_READY_LINE`]. The stderr relay only
+/// judges ssh's debug lines and passes them on nowhere. On the command line it wins over a
+/// `LogLevel` of the target's options and the ssh config (ssh keeps the first value). The
+/// `ssh -G` of the tunnel does without it: it changes only what ssh logs.
+const VERBOSE_FLAG: &str = "-v";
+
 /// The ssh command of a tunnel from `local_port` to `remote_port`.
 fn tunnel_command(
     launcher: &SshLauncher,
@@ -82,7 +95,12 @@ fn tunnel_command(
     // Bind only to loopback. That does not keep other users of the same host out.
     let forward = format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}");
     // No remote command, only the tunnel.
-    let flags = ["-N".to_string(), "-L".to_string(), forward];
+    let flags = [
+        "-N".to_string(),
+        VERBOSE_FLAG.to_string(),
+        "-L".to_string(),
+        forward,
+    ];
     launcher.command(target, &forced, &flags, &[])
 }
 
@@ -113,13 +131,16 @@ const TUNNEL_CHILD_WHAT: &str = "the ssh tunnel child";
 static TUNNEL_CHILD_POISON_REPORTED: AtomicBool = AtomicBool::new(false);
 
 impl SshTunnel {
-    /// Starts `ssh -N -L 127.0.0.1:<local>:127.0.0.1:<remote_port>` for `target` in the
-    /// background, then polls until the local end accepts connections. The forced options
-    /// ([`TUNNEL_FORCED_OPTIONS`], `ForkAfterAuthentication=no` where ssh knows it) win over the
-    /// target's options and the ssh config.
+    /// Starts `ssh -N -v -L 127.0.0.1:<local>:127.0.0.1:<remote_port>` for `target` in the
+    /// background, then waits until ssh says its forward listens (the ready line after the
+    /// listening line of this local port, [`crate::listener::FORWARDING_READY_LINE`]) and the
+    /// local end accepts a connection.
+    /// The forced options ([`TUNNEL_FORCED_OPTIONS`], `ForkAfterAuthentication=no` where ssh
+    /// knows it) and `-v` win over the target's options and the ssh config.
     ///
-    /// ssh's stderr goes on to this process's stderr (authentication messages stay visible;
-    /// a first connection's host key and passphrase prompts go to the terminal directly). The
+    /// ssh's stderr goes on to this process's stderr without ssh's debug lines, which go
+    /// nowhere, not to tracing either (authentication messages stay visible; a first
+    /// connection's host key and passphrase prompts go to the terminal directly). The
     /// child is created through the launcher's [`crate::SpawnHook`]. It blocks for up to
     /// `tunnel.ready_timeout` of the launcher's settings (5 s by default).
     pub fn establish(
@@ -131,7 +152,7 @@ impl SshTunnel {
     }
 
     /// [`Self::establish`], passing ssh's stderr to what `sink` makes (a sink per attempt).
-    fn establish_relaying_to<W: io::Write + 'static>(
+    fn establish_relaying_to<W: io::Write + Send + 'static>(
         launcher: &SshLauncher,
         target: &SshTarget,
         remote_port: u16,
@@ -162,18 +183,19 @@ impl SshTunnel {
     }
 
     /// Starts one ssh and waits until it is ready.
-    fn attempt<W: io::Write + 'static>(
+    fn attempt<W: io::Write + Send + 'static>(
         launcher: &SshLauncher,
         target: &SshTarget,
         remote_port: u16,
         no_fork_option: bool,
         sink: impl FnOnce() -> W + Send + 'static,
     ) -> Result<Self, AttemptError> {
-        // Release the reservation so ssh can bind it. Another process can take it meanwhile.
+        // Release the reservation so ssh can bind it. Another process can take it meanwhile;
+        // the ready wait then does not take its connection for the tunnel.
         let (reservation, local_port) = reserve_local_port().map_err(TunnelError::LocalPort)?;
         drop(reservation);
         let settings = launcher.settings();
-        let max_line = settings.stderr_max_line();
+        let limits = RelayLimits::new(settings);
         let mut cmd = tunnel_command(launcher, target, local_port, remote_port, no_fork_option);
         cmd.stdin(Stdio::null()).stderr(Stdio::piped());
         let mut child = launcher
@@ -183,11 +205,14 @@ impl SshTunnel {
         let marks = Arc::new(StderrMarks::default());
         let mut stderr_relay = child.stderr.take().and_then(|stderr| {
             let seen = Arc::clone(&marks);
-            // The thread ends when ssh exits and stderr closes. Nobody waits for it after the
-            // tunnel is ready.
+            // The thread ends when ssh exits, stderr closes and its writer passed on what was
+            // queued (a write that never returns keeps both threads; nothing waits for them
+            // past `tunnel.stderr_drain_limit`). Nobody waits for it after the tunnel is ready.
+            // Without it nobody reads the ready line, so the wait ends in `ReadyTimeout` and the
+            // child is reaped.
             std::thread::Builder::new()
                 .name("ssh-tunnel-stderr".into())
-                .spawn(move || relay_stderr(stderr, sink(), &seen, max_line))
+                .spawn(move || relay_stderr(stderr, sink, &seen, limits, local_port))
                 .map_err(|e| {
                     tracing::warn!(
                         target: LOG_TARGET,
@@ -229,9 +254,11 @@ impl SshTunnel {
         )
     }
 
-    /// Polls the local end every `tunnel.ready_poll` (cut to the time left) until
-    /// `tunnel.ready_timeout` ([`poll_until_ready`]). Each attempt connects with the time left
-    /// as its timeout.
+    /// Polls every `tunnel.ready_poll` (cut to the time left) until `tunnel.ready_timeout`
+    /// ([`poll_until_ready`]). Once the stderr relay read ssh's ready line after its listening
+    /// line for this port, each attempt connects to the local end with the time left as its
+    /// timeout. Before that no attempt connects: whatever accepts on the port then is not ssh.
+    /// A ready line before the listening line (a `ProxyJump` hop's) does not count.
     fn wait_ready(
         &self,
         stderr_relay: &mut Option<JoinHandle<()>>,
@@ -244,6 +271,7 @@ impl SshTunnel {
             deadline,
             settings.ready_poll(),
             || self.lock_child().try_wait().map_err(TunnelError::Wait),
+            || self.marks.forwarding_ready.load(Ordering::Acquire),
             |left| TcpStream::connect_timeout(&local, left).is_ok(),
         )?;
         match readiness {
@@ -369,13 +397,15 @@ enum Readiness {
     TimedOut,
 }
 
-/// Until `deadline`: checks the child's exit, then attempts `connect` with the time left as its
-/// timeout, then sleeps `poll` (cut to the time left). No attempt starts after the deadline, and
-/// a connection counts only when it is made by the deadline, so a late success is a timeout.
+/// Until `deadline`: checks the child's exit, then, once `forwarding` says ssh listens, attempts
+/// `connect` with the time left as its timeout, then sleeps `poll` (cut to the time left). No
+/// attempt starts before `forwarding` or after the deadline, and a connection counts only when
+/// it is made by the deadline, so a late success is a timeout.
 fn poll_until_ready(
     deadline: Instant,
     poll: Duration,
     mut exited: impl FnMut() -> Result<Option<ExitStatus>, TunnelError>,
+    mut forwarding: impl FnMut() -> bool,
     mut connect: impl FnMut(Duration) -> bool,
 ) -> Result<Readiness, TunnelError> {
     loop {
@@ -386,7 +416,7 @@ fn poll_until_ready(
         if left.is_zero() {
             return Ok(Readiness::TimedOut);
         }
-        if connect(left) && Instant::now() <= deadline {
+        if forwarding() && connect(left) && Instant::now() <= deadline {
             return Ok(Readiness::Ready);
         }
         let left = deadline.saturating_duration_since(Instant::now());
@@ -403,8 +433,8 @@ mod tests {
 
     /// `establish` lets go of its reserved local port before ssh starts, and a test may free a
     /// port it reserved and bind it again later. Meanwhile a listener that another test of this
-    /// binary opens on a port the kernel picks can land on that port: it answers the ready probe
-    /// of a fake ssh that never forwards, or the later bind fails. Every test that opens a
+    /// binary opens on a port the kernel picks can land on that port: the fake ssh's bind fails,
+    /// or the later bind fails. Every test that opens a
     /// listener on a kernel-picked port (an `establish` or `reserve_local_port` call, an echo
     /// server, a forwarding fake ssh) holds this lock for its whole run.
     static PORTS: Mutex<()> = Mutex::new(());
@@ -587,6 +617,7 @@ mod tests {
         }
         assert_eq!(args[at("-L") + 1], "127.0.0.1:4001:127.0.0.1:4002");
         assert!(at("-N") < at("me@box"));
+        assert!(at(VERBOSE_FLAG) < at("me@box"), "{args:?}");
         assert_eq!(args.last().map(String::as_str), Some("me@box"));
 
         let without = args_of(&tunnel_command(&launcher, &target, 4001, 4002, false));
@@ -620,6 +651,7 @@ mod tests {
             deadline,
             Duration::from_millis(10),
             || Ok(None),
+            || true,
             |left| {
                 given.push((Instant::now(), left));
                 std::thread::sleep(left + Duration::from_millis(20));
@@ -647,6 +679,7 @@ mod tests {
             deadline,
             Duration::from_secs(1),
             || Ok(None),
+            || true,
             |_| {
                 let at = Instant::now();
                 attempts.push(at);
@@ -664,6 +697,41 @@ mod tests {
         );
     }
 
+    /// No attempt connects before ssh said its forward listens: until then the wait sees only
+    /// the child, and the first attempt follows the line.
+    #[test]
+    fn no_ready_attempt_connects_before_the_forwarding_line() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut looks = 0;
+        let mut attempts = 0;
+        let readiness = poll_until_ready(
+            deadline,
+            Duration::from_millis(1),
+            || Ok(None),
+            || {
+                looks += 1;
+                looks > 3
+            },
+            |_| {
+                attempts += 1;
+                true
+            },
+        )
+        .expect("no wait error");
+        assert_eq!(readiness, Readiness::Ready);
+        assert_eq!((looks, attempts), (4, 1));
+
+        let readiness = poll_until_ready(
+            Instant::now() + Duration::from_millis(50),
+            Duration::from_millis(5),
+            || Ok(None),
+            || false,
+            |_| panic!("an attempt before the forwarding line"),
+        )
+        .expect("no wait error");
+        assert_eq!(readiness, Readiness::TimedOut);
+    }
+
     /// Every ready attempt gets the time left at that moment: after a first attempt used part of
     /// the time, the second gets less than the first, and no more than was left when the first
     /// ended.
@@ -675,6 +743,7 @@ mod tests {
             deadline,
             Duration::from_millis(10),
             || Ok(None),
+            || true,
             |left| {
                 let first = given.is_empty();
                 if first {
@@ -933,13 +1002,19 @@ mod tests {
             let parts: Vec<&str> = spec.split(':').collect();
             let local: u16 = parts[1].parse().expect("local port");
             let remote: u16 = parts[3].parse().expect("remote port");
+            // What ssh at -v writes right before it binds the forward's port, then on a bind
+            // failure, then once its forwards listen.
+            eprintln!("debug1: Local forwarding listening on 127.0.0.1 port {local}.");
             let listener = match TcpListener::bind(("127.0.0.1", local)) {
                 Ok(l) => l,
                 Err(e) => {
                     eprintln!("bind [127.0.0.1]:{local}: {e}");
+                    eprintln!("channel_setup_fwd_listener_tcpip: cannot listen to port: {local}");
+                    eprintln!("Could not request local forwarding.");
                     std::process::exit(255);
                 }
             };
+            eprintln!("debug1: Entering interactive session.");
             for (n, conn) in listener.incoming().enumerate() {
                 let Ok(conn) = conn else { continue };
                 std::thread::spawn(move || forward(n, conn, remote));
@@ -1016,6 +1091,154 @@ mod tests {
             drop(tunnel);
             assert!(tunnel_drop_totals().1 > drops_before);
             assert!(pid_is_gone(pid), "the tunnel child {pid} was not reaped");
+        }
+
+        /// The local port of the `-L` forward in `args`.
+        fn forward_local_port(args: &[String]) -> u16 {
+            let spec = args
+                .iter()
+                .position(|a| a == "-L")
+                .and_then(|i| args.get(i + 1))
+                .expect("-L spec");
+            spec.split(':')
+                .nth(1)
+                .and_then(|p| p.parse().ok())
+                .expect("local port")
+        }
+
+        /// Another process takes the local port after the reservation is released and before
+        /// ssh binds it: the hook binds it before it starts the fake ssh. That ssh cannot bind
+        /// and exits 255 without its ready line, so the tunnel is not ready, and the ready wait
+        /// made no connection to the other listener.
+        #[test]
+        fn a_local_port_taken_before_ssh_binds_it_is_not_ready() {
+            let _ports = ports_to_myself();
+            let fake = forwarder();
+            let (hook, taken) = port_taking_hook();
+            let launcher = SshLauncher::new(fake.path())
+                .with_spawn_hook(hook)
+                .with_settings(busy_host_drain_settings());
+            let remote = echo_server();
+            let error = SshTunnel::establish_relaying_to(
+                &launcher,
+                &SshTarget::parse("fake-host"),
+                remote,
+                io::sink,
+            )
+            .err()
+            .expect("a tunnel whose ssh could not bind its local port is not ready");
+            match error {
+                TunnelError::ExitedBeforeReady { status } => assert_eq!(status.code(), Some(255)),
+                other => panic!("unexpected error: {other:?}"),
+            }
+            assert_untouched(&taken);
+        }
+
+        /// Binds the `-L` local port of each ssh command before it starts that ssh, as another
+        /// process could after the reservation is released. Returns the hook and where it keeps
+        /// the listener.
+        fn port_taking_hook() -> (SpawnHook, Arc<Mutex<Option<TcpListener>>>) {
+            let taken: Arc<Mutex<Option<TcpListener>>> = Arc::default();
+            let slot = Arc::clone(&taken);
+            let hook = SpawnHook::new(move |mut cmd| {
+                let port = forward_local_port(&args_of(&cmd));
+                let other = TcpListener::bind(("127.0.0.1", port)).expect("take the port first");
+                *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(other);
+                cmd.spawn()
+            });
+            (hook, taken)
+        }
+
+        /// The listener the hook took the port with accepted no connection.
+        fn assert_untouched(taken: &Mutex<Option<TcpListener>>) {
+            let other = taken
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+                .expect("the hook took the port");
+            other.set_nonblocking(true).expect("nonblocking");
+            match other.accept() {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Ok((_, peer)) => panic!("the other listener got a connection from {peer}"),
+                Err(e) => panic!("accept: {e}"),
+            }
+        }
+
+        /// The `ProxyJump` shape: the hop's ssh shares the tunnel ssh's stderr and `-v`, and
+        /// writes the ready line from its own session loop before the tunnel's ssh got to its
+        /// forward. Here the fake writes that line, waits 1 s, and then, as the tunnel's ssh,
+        /// writes the listening line and fails its bind on the port another process took. The
+        /// early ready line does not make the tunnel ready: it ends as an exit before ready,
+        /// and the other listener got no connection.
+        #[test]
+        fn a_hop_ready_line_before_the_listening_line_is_not_ready() {
+            let _ports = ports_to_myself();
+            let fake = forwarder_after(
+                "jump-shaped",
+                "echo 'debug1: Entering interactive session.' >&2\nsleep 1\n",
+            );
+            let (hook, taken) = port_taking_hook();
+            let launcher = SshLauncher::new(fake.path())
+                .with_spawn_hook(hook)
+                .with_settings(busy_host_drain_settings());
+            let remote = echo_server();
+            let result = SshTunnel::establish_relaying_to(
+                &launcher,
+                &SshTarget::parse("fake-host"),
+                remote,
+                io::sink,
+            );
+            match result {
+                Err(TunnelError::ExitedBeforeReady { status }) => {
+                    assert_eq!(status.code(), Some(255));
+                }
+                Err(other) => panic!("unexpected error: {other:?}"),
+                Ok(_) => panic!("the hop's ready line made the tunnel ready"),
+            }
+            assert_untouched(&taken);
+        }
+
+        /// An app stderr that is a full pipe nobody reads: every write blocks until the gate
+        /// opens, and then fails.
+        struct StuckStderr(Arc<(Mutex<bool>, std::sync::Condvar)>);
+
+        impl Write for StuckStderr {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                let (open, opened) = &*self.0;
+                let mut open = open.lock().unwrap_or_else(PoisonError::into_inner);
+                while !*open {
+                    open = opened.wait(open).unwrap_or_else(PoisonError::into_inner);
+                }
+                Err(io::Error::from(io::ErrorKind::BrokenPipe))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        /// ssh writes a line for the app's stderr before its ready line, and the app's stderr
+        /// blocks every write. The relay still reads the ready line, so the tunnel is ready.
+        #[test]
+        fn a_blocked_app_stderr_does_not_hold_the_ready_wait() {
+            let _ports = ports_to_myself();
+            let fake = forwarder_after("chatty", "echo 'Warning: a line for the app stderr' >&2\n");
+            let launcher = SshLauncher::new(fake.path());
+            let remote = echo_server();
+            let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            let stuck = Arc::clone(&gate);
+            let result = SshTunnel::establish_relaying_to(
+                &launcher,
+                &SshTarget::parse("fake-host"),
+                remote,
+                move || StuckStderr(Arc::clone(&stuck)),
+            );
+            // Let the held write fail, so the relay threads end with the tunnel.
+            let (open, opened) = &*gate;
+            *open.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            opened.notify_all();
+            let tunnel =
+                result.unwrap_or_else(|e| panic!("the ready wait waited for the app stderr: {e}"));
+            assert!(tunnel.is_alive());
         }
 
         fn connection_closed() -> io::Error {

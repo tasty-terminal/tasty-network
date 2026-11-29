@@ -203,6 +203,7 @@ P2P에서 두 endpoint 사이의 QUIC 연결 하나를 그 위의 모든 링크�
 | `tunnel.stderr_drain_limit` | 500 ms | 0 ms ~ 10 s | 준비 전에 끝난 ssh의 마지막 stderr(인증 거절 등)를 오류보다 먼저 넘기려고 기다리는 시간. ssh가 끝나면 파이프가 닫히지만 파이프를 물려받은 다른 프로세스(ProxyCommand 등)가 열어 둘 수 있어 상한을 둔다 |
 | `tunnel.stderr_drain_poll` | 10 ms | 1 ms ~ 1 s | 그 대기 간격 |
 | `tunnel.stderr_max_line` | 1 KiB | 256 B ~ 64 KiB | 터널 stderr 한 줄을 판정할 때 남기는 길이. 판정할 줄(채널 연결 거절, `ForkAfterAuthentication` 거절)은 짧다. 잘린 줄로는 옵션 거절을 판정하지 않는다 |
+| `tunnel.stderr_relay_buffer` | 64 KiB | 256 B ~ 64 KiB | 터널 stderr에서 앱 stderr로 넘길 바이트가 쓰기를 기다리며 쌓이는 상한. 읽기와 줄 판정은 앱 stderr 쓰기를 기다리지 않는다(쓰기는 따로 도는 스레드가 한다). 앱 stderr가 읽히지 않아 쓰기가 막히면 상한을 넘는 바이트는 버리고, 처음 버릴 때 tracing debug를 남긴다 |
 | `tunnel.verdict_grace` | 500 ms | 0 ms ~ 10 s | 채널이 응답 없이 끊긴 뒤 ssh의 거절 줄을 기다리는 시간. ssh는 거절 줄을 쓰고 로컬 연결을 닫지만, 호출자가 중계 스레드보다 먼저 실패를 볼 수 있다. 판정은 기한 안에 본 수의 증가만 센다. 마지막 잠은 남은 시간으로 잘리고, 기한 직후 한 번 보는 순간에 도착한 줄은 세지 않는다. 기록은 수 하나라 터널이 오래 살아도 크기가 같다 |
 | `tunnel.verdict_poll` | 20 ms | 1 ms ~ 1 s | 그 대기 간격 |
 | `backoff.initial` | 500 ms | 1 ms ~ 1 min | `Backoff`의 처음 대기이자 `reset`이 돌아가는 값 |

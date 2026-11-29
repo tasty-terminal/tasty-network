@@ -143,6 +143,7 @@ fn settings_list_matches_query() {
     assert_eq!(s.stderr_drain_limit(), Duration::from_millis(500));
     assert_eq!(s.stderr_drain_poll(), Duration::from_millis(10));
     assert_eq!(s.stderr_max_line(), 1024);
+    assert_eq!(s.stderr_relay_buffer(), 64 * 1024);
     assert_eq!(s.verdict_grace(), Duration::from_millis(500));
     assert_eq!(s.verdict_poll(), Duration::from_millis(20));
     assert_eq!(s.backoff_initial(), Duration::from_millis(500));
@@ -709,4 +710,21 @@ fn the_exec_output_buffer_is_a_size_of_its_range() {
             .set("exec.output_buffer", Value::Bytes(4 * 1024 - 1))
             .is_err()
     );
+}
+
+#[test]
+fn the_tunnel_stderr_relay_buffer_is_a_size_of_its_range() {
+    let mut settings = SshSettings::new();
+    settings
+        .set("tunnel.stderr_relay_buffer", Value::Bytes(256))
+        .unwrap();
+    assert_eq!(settings.stderr_relay_buffer(), 256);
+    for outside in [255, 64 * 1024 + 1] {
+        assert!(
+            settings
+                .set("tunnel.stderr_relay_buffer", Value::Bytes(outside))
+                .is_err(),
+            "{outside}"
+        );
+    }
 }

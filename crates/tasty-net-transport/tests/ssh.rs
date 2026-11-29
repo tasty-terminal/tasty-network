@@ -287,6 +287,9 @@ fn fake_ssh_forwarder_entry() {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+    // What ssh at -v writes right before it binds the forward's port, and once its forwards
+    // listen; the tunnel is ready only after both.
+    eprintln!("debug1: Local forwarding listening on 127.0.0.1 port {local}.");
     let listener = match TcpListener::bind(("127.0.0.1", local)) {
         Ok(l) => l,
         Err(e) => {
@@ -294,6 +297,7 @@ fn fake_ssh_forwarder_entry() {
             std::process::exit(255);
         }
     };
+    eprintln!("debug1: Entering interactive session.");
     for (n, conn) in listener.incoming().enumerate() {
         let Ok(conn) = conn else { continue };
         std::thread::spawn(move || forward(n, conn, remote));

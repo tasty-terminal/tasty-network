@@ -69,6 +69,37 @@ pub(crate) fn is_fork_option_refusal(line: &str) -> bool {
     })
 }
 
+/// The line ssh at `-v` writes once it set up its forwards and runs its session loop
+/// (`ssh_session2` calls `ssh_init_forwarding` and then `client_loop`, which writes it). The
+/// same text in OpenSSH 7.6p1, 8.2p1, 9.6p1, 10.5p1 and OpenSSH for Windows 9.5p2.
+///
+/// The line alone does not say which ssh wrote it: the ssh of a `ProxyJump` hop gets the
+/// tunnel's `-v` and its stderr, and writes the line from its own session loop before the
+/// tunnel's ssh authenticated to the target. The tunnel counts it only after
+/// [`forwarding_listening_line`] of its own local port ([`LineScanner`]).
+#[cfg(feature = "system-ssh")]
+pub(crate) const FORWARDING_READY_LINE: &str = "debug1: Entering interactive session.";
+
+/// The line ssh at `-v` writes for a `-L` forward on `127.0.0.1:<local_port>` right before it
+/// binds that port (`channel_setup_fwd_listener_tcpip`), in the same OpenSSH versions as
+/// [`FORWARDING_READY_LINE`]. A hop ssh has no `-L` and writes none. The bind comes after the
+/// line, so the line alone is no readiness either; the tunnel forces
+/// `ExitOnForwardFailure=yes`, so an ssh that wrote it and could not bind ends before its
+/// [`FORWARDING_READY_LINE`].
+#[cfg(feature = "system-ssh")]
+pub(crate) fn forwarding_listening_line(local_port: u16) -> String {
+    format!("debug1: Local forwarding listening on 127.0.0.1 port {local_port}.")
+}
+
+/// How ssh at `-v` starts its debug lines. The tunnel child runs with `-v` for
+/// [`FORWARDING_READY_LINE`]. The relay reads its debug lines only to judge them and passes
+/// them on nowhere, neither to the stderr it writes to nor to tracing: many of them carry text
+/// the server chose (its version banner, its SSH debug messages, the type of a global request
+/// it sent), which could be the connection token, and the token is never logged
+/// (docs/design/threat-model.md T1).
+#[cfg(feature = "system-ssh")]
+const DEBUG_LINE_PREFIX: &[u8] = b"debug1: ";
+
 /// What the stderr relay of one tunnel marked.
 #[derive(Debug, Default)]
 pub(crate) struct StderrMarks {
@@ -80,6 +111,10 @@ pub(crate) struct StderrMarks {
     /// ssh refused `ForkAfterAuthentication` ([`is_fork_option_refusal`]).
     #[cfg(feature = "system-ssh")]
     pub(crate) fork_option_refused: AtomicBool,
+    /// ssh wrote [`FORWARDING_READY_LINE`] after [`forwarding_listening_line`] of the tunnel's
+    /// local port: its forward listens there.
+    #[cfg(feature = "system-ssh")]
+    pub(crate) forwarding_ready: AtomicBool,
 }
 
 impl StderrMarks {
@@ -259,16 +294,22 @@ struct LineScanner {
     /// A `\r` was read and not yet kept: it ends the line if `\n` follows (CRLF), so it does
     /// not count toward the line's length.
     pending_cr: bool,
+    /// [`forwarding_listening_line`] of the tunnel's local port.
+    listening_line: String,
+    /// That line came, so a [`FORWARDING_READY_LINE`] after it is this ssh's.
+    listening_seen: bool,
 }
 
 #[cfg(feature = "system-ssh")]
 impl LineScanner {
-    fn new(max_line: usize) -> Self {
+    fn new(max_line: usize, local_port: u16) -> Self {
         Self {
             line: Vec::new(),
             max_line,
             truncated: false,
             pending_cr: false,
+            listening_line: forwarding_listening_line(local_port),
+            listening_seen: false,
         }
     }
 
@@ -307,25 +348,129 @@ impl LineScanner {
         if !self.truncated && is_fork_option_refusal(&line) {
             seen.fork_option_refused.store(true, Ordering::Release);
         }
+        // Exact lines: the scanner already dropped the CR of a CRLF end. A ready line counts
+        // only after this tunnel's listening line; one before it is another ssh's (a hop's)
+        // or not ssh's at all.
+        if !self.truncated {
+            if line == self.listening_line.as_str() {
+                self.listening_seen = true;
+            } else if self.listening_seen && line == FORWARDING_READY_LINE {
+                seen.forwarding_ready.store(true, Ordering::Release);
+            }
+        }
         self.line.clear();
         self.truncated = false;
         self.pending_cr = false;
     }
 }
 
-/// Passes the tunnel ssh's stderr on unchanged and marks the channel connect failure line. It
-/// reads until stderr closes (ssh exits). Reading goes on even if passing on fails; if it
-/// stopped, ssh would block on the pipe. Lines are judged up to `max_line` bytes.
+/// Decides for each stderr line whether the relay passes it on: a line that starts with
+/// [`DEBUG_LINE_PREFIX`] does not pass (it goes nowhere, not to tracing either), every other
+/// line passes unchanged. A line's bytes
+/// wait only until its first bytes decide it (or it ends), so a line of any length passes
+/// without being held whole.
 #[cfg(feature = "system-ssh")]
-pub(crate) fn relay_stderr(
+#[derive(Default)]
+struct DebugLineFilter {
+    /// The current line's first bytes while they do not decide it yet.
+    head: Vec<u8>,
+    /// Whether the current line passes, once its first bytes decided it.
+    passes: Option<bool>,
+}
+
+#[cfg(feature = "system-ssh")]
+impl DebugLineFilter {
+    /// Appends to `out` the bytes of `bytes` that pass, in order.
+    fn filter(&mut self, bytes: &[u8], out: &mut Vec<u8>) {
+        for &b in bytes {
+            match self.passes {
+                Some(passes) => {
+                    if passes {
+                        out.push(b);
+                    }
+                }
+                None => {
+                    self.head.push(b);
+                    if b != b'\n' && self.head.len() < DEBUG_LINE_PREFIX.len() {
+                        continue;
+                    }
+                    let passes = !self.head.starts_with(DEBUG_LINE_PREFIX);
+                    if passes {
+                        out.append(&mut self.head);
+                    }
+                    self.head.clear();
+                    self.passes = Some(passes);
+                }
+            }
+            if b == b'\n' {
+                self.passes = None;
+            }
+        }
+    }
+
+    /// Appends to `out` what is left when stderr closes: a last line too short to be decided
+    /// is not a debug line.
+    fn finish(&mut self, out: &mut Vec<u8>) {
+        out.append(&mut self.head);
+    }
+}
+
+/// The sizes the stderr relay of a tunnel works with, from its launcher's settings.
+#[cfg(feature = "system-ssh")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RelayLimits {
+    /// Lines are judged up to this many bytes (`tunnel.stderr_max_line`).
+    pub(crate) max_line: usize,
+    /// At most this many bytes wait to be passed on (`tunnel.stderr_relay_buffer`).
+    pub(crate) buffer: usize,
+}
+
+#[cfg(feature = "system-ssh")]
+impl RelayLimits {
+    pub(crate) fn new(settings: &SshSettings) -> Self {
+        Self {
+            max_line: settings.stderr_max_line(),
+            buffer: settings.stderr_relay_buffer(),
+        }
+    }
+}
+
+/// Passes the tunnel ssh's stderr on and marks its lines. ssh's debug lines (the tunnel runs
+/// ssh with `-v`) are only judged and go nowhere, not to tracing either
+/// ([`DEBUG_LINE_PREFIX`]); every other line passes unchanged. It
+/// reads until stderr closes (ssh exits), and judges lines up to `limits.max_line` bytes; the
+/// ready line counts after the listening line of `local_port`.
+///
+/// Reading never waits for the stderr it passes on to (the app's, which may be a full pipe
+/// nobody reads): a writer thread writes what `sink` makes, and the bytes wait in a queue of at
+/// most `limits.buffer` bytes. Bytes past that are dropped, the first time with a debug event.
+/// Reading goes on if the writer fails, and the bytes are dropped from then on; if reading
+/// stopped, ssh would block on the pipe. Once stderr closes this waits for the writer to pass
+/// on what is queued, so an early exit's last lines come before its error
+/// (`tunnel.stderr_drain_limit` bounds that wait for the caller, not this thread).
+#[cfg(feature = "system-ssh")]
+pub(crate) fn relay_stderr<W: Write + 'static>(
     mut from: impl Read,
-    mut to: impl Write,
+    sink: impl FnOnce() -> W + Send + 'static,
     seen: &StderrMarks,
-    max_line: usize,
+    limits: RelayLimits,
+    local_port: u16,
 ) {
+    let queue = Arc::new(RelayQueue::default());
+    let writer = {
+        let queue = Arc::clone(&queue);
+        std::thread::Builder::new()
+            .name("ssh-tunnel-stderr-out".into())
+            .spawn(move || queue.write_all_to(sink()))
+            .map_err(|e| tracing::warn!(%e, "ssh tunnel stderr writer thread could not start"))
+            .ok()
+    };
+    let mut relaying = writer.is_some();
+    let mut drop_reported = false;
     let mut buf = [0u8; 4096];
-    let mut scanner = LineScanner::new(max_line);
-    let mut relaying = true;
+    let mut scanner = LineScanner::new(limits.max_line, local_port);
+    let mut filter = DebugLineFilter::default();
+    let mut passing = Vec::new();
     loop {
         let n = match from.read(&mut buf) {
             Ok(0) => break,
@@ -336,13 +481,121 @@ pub(crate) fn relay_stderr(
                 break;
             }
         };
-        if relaying && let Err(e) = to.write_all(&buf[..n]).and_then(|()| to.flush()) {
-            tracing::debug!(%e, "ssh tunnel stderr relay stopped");
-            relaying = false;
+        filter.filter(&buf[..n], &mut passing);
+        if relaying {
+            relaying = queue.push(&mut passing, limits.buffer, &mut drop_reported);
         }
+        passing.clear();
         scanner.feed(&buf[..n], seen);
     }
+    drop(from);
+    filter.finish(&mut passing);
+    if relaying {
+        queue.push(&mut passing, limits.buffer, &mut drop_reported);
+    }
     scanner.finish_line(seen);
+    queue.close();
+    if let Some(writer) = writer
+        && writer.join().is_err()
+    {
+        tracing::warn!("ssh tunnel stderr writer thread panicked");
+    }
+}
+
+/// The bytes the stderr relay read and its writer thread has not written yet.
+#[cfg(feature = "system-ssh")]
+#[derive(Default)]
+struct RelayQueue {
+    state: Mutex<RelayQueueState>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(feature = "system-ssh")]
+#[derive(Default)]
+struct RelayQueueState {
+    chunks: std::collections::VecDeque<Vec<u8>>,
+    /// The bytes in `chunks`.
+    bytes: usize,
+    /// Reading ended: the writer writes what is queued and ends.
+    closed: bool,
+    /// The writer ended (a write failed, or it wrote everything after `closed`).
+    finished: bool,
+}
+
+#[cfg(feature = "system-ssh")]
+impl RelayQueue {
+    fn lock(&self) -> std::sync::MutexGuard<'_, RelayQueueState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Queues what fits of `passing` under `limit` queued bytes and drops the rest, the first
+    /// time with a debug event (`reported`). Returns whether the writer still writes.
+    fn push(&self, passing: &mut Vec<u8>, limit: usize, reported: &mut bool) -> bool {
+        if passing.is_empty() {
+            return !self.lock().finished;
+        }
+        let mut state = self.lock();
+        if state.finished {
+            return false;
+        }
+        let read = passing.len();
+        let keep = read.min(limit.saturating_sub(state.bytes));
+        passing.truncate(keep);
+        if !passing.is_empty() {
+            state.bytes += keep;
+            state.chunks.push_back(std::mem::take(passing));
+            self.changed.notify_one();
+        }
+        drop(state);
+        if keep < read && !std::mem::replace(reported, true) {
+            tracing::debug!(
+                dropped = read - keep,
+                limit,
+                "ssh tunnel stderr waits for its writer; dropping bytes past the relay buffer",
+            );
+        }
+        true
+    }
+
+    /// Reading ended.
+    fn close(&self) {
+        self.lock().closed = true;
+        self.changed.notify_all();
+    }
+
+    /// The writer thread: writes and flushes each queued chunk in order until the queue is
+    /// closed and empty, or until a write fails.
+    fn write_all_to(&self, mut to: impl Write) {
+        loop {
+            let chunk = {
+                let mut state = self.lock();
+                loop {
+                    if let Some(chunk) = state.chunks.pop_front() {
+                        state.bytes -= chunk.len();
+                        break chunk;
+                    }
+                    if state.closed {
+                        state.finished = true;
+                        return;
+                    }
+                    state = self
+                        .changed
+                        .wait(state)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            };
+            if let Err(e) = to.write_all(&chunk).and_then(|()| to.flush()) {
+                tracing::debug!(%e, "ssh tunnel stderr relay stopped");
+                let mut state = self.lock();
+                state.finished = true;
+                state.chunks.clear();
+                std::mem::take(&mut state.bytes);
+                return;
+            }
+        }
+    }
 }
 
 /// If the failure is a dropped connection, waits up to the grace for a failure line after
@@ -570,8 +823,41 @@ mod tests {
 
     // The functions below run with the default settings.
 
-    fn relay_stderr(from: impl Read, to: impl Write, seen: &StderrMarks) {
-        super::relay_stderr(from, to, seen, defaults().stderr_max_line());
+    /// The local port of the tunnel the relays below run for.
+    const PORT: u16 = 4000;
+
+    /// A writer the test reads back: what the relay passed on.
+    #[derive(Clone, Default)]
+    struct Shared(Arc<Mutex<Vec<u8>>>);
+
+    impl Shared {
+        fn bytes(&self) -> Vec<u8> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl Write for Shared {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Relays `from` for [`PORT`] with the default limits and returns what passed on.
+    fn relay_stderr(from: impl Read, seen: &StderrMarks) -> Vec<u8> {
+        let out = Shared::default();
+        let to = out.clone();
+        super::relay_stderr(from, move || to, seen, RelayLimits::new(&defaults()), PORT);
+        out.bytes()
     }
 
     fn judge_after_failure(
@@ -679,36 +965,19 @@ mod tests {
     /// The bytes pass unchanged, and a line split over reads is still recognized.
     #[test]
     fn the_relay_forwards_everything_and_marks_a_split_failure_line() {
-        struct Chunks(Vec<&'static [u8]>);
-        impl Read for Chunks {
-            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                if self.0.is_empty() {
-                    return Ok(0);
-                }
-                let chunk = self.0.remove(0);
-                buf[..chunk.len()].copy_from_slice(chunk);
-                Ok(chunk.len())
-            }
-        }
         let input: Vec<&'static [u8]> = vec![
             b"Warning: added host\nchannel 1: open fa",
             b"iled: connect failed: Connection refused\n",
         ];
         let expected: Vec<u8> = input.concat();
         let seen = StderrMarks::default();
-        let mut out = Vec::new();
-        relay_stderr(Chunks(input), &mut out, &seen);
+        let out = relay_stderr(Chunks(input), &seen);
         assert_eq!(out, expected);
         assert_eq!(seen.connect_failures(), 1);
         assert!(!seen.fork_option_refused.load(Ordering::Acquire));
 
         let seen = StderrMarks::default();
-        let mut out = Vec::new();
-        relay_stderr(
-            Chunks(vec![b"Warning: added host\n" as &[u8]]),
-            &mut out,
-            &seen,
-        );
+        relay_stderr(Chunks(vec![b"Warning: added host\n" as &[u8]]), &seen);
         assert_eq!(seen.connect_failures(), 0);
 
         let seen = StderrMarks::default();
@@ -717,7 +986,6 @@ mod tests {
                 b"command-line: line 0: Bad configuration option: forkafterauthentication\n"
                     as &[u8],
             ]),
-            &mut Vec::new(),
             &seen,
         );
         assert!(seen.fork_option_refused.load(Ordering::Acquire));
@@ -734,6 +1002,313 @@ mod tests {
         ));
     }
 
+    /// Reads the chunks in turn, one per read.
+    struct Chunks(Vec<&'static [u8]>);
+
+    impl Read for Chunks {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.0.is_empty() {
+                return Ok(0);
+            }
+            let chunk = self.0.remove(0);
+            buf[..chunk.len()].copy_from_slice(chunk);
+            Ok(chunk.len())
+        }
+    }
+
+    /// Relays `input` for [`PORT`] and returns what passed and whether the tunnel is ready.
+    fn relay_ready(input: Vec<&'static [u8]>) -> (String, bool) {
+        let seen = StderrMarks::default();
+        let out = relay_stderr(Chunks(input), &seen);
+        (
+            String::from_utf8(out).expect("utf-8"),
+            seen.forwarding_ready.load(Ordering::Acquire),
+        )
+    }
+
+    /// ssh's `debug1:` lines do not pass, even split over reads (the prefix too); every other
+    /// line passes unchanged, a short one and an unfinished last one too. The ready line after
+    /// the listening line is marked, with or without the CR of a CRLF end, and a longer line
+    /// that starts the same is not.
+    #[test]
+    fn the_relay_holds_back_debug_lines_and_marks_the_ready_line() {
+        let (out, ready) = relay_ready(vec![
+            b"debug1: Local connections to 127.0.0.1:4000 forwarded\nAuthenticated to h",
+            b"ost.\ndebug1: Local forwarding listening on 127.0.0.1 port 4000.\ndeb",
+            b"ug1: Entering interactive session.\nx\n",
+            b"debug1: chan",
+            b"nel 0: free\r\nchannel 1: open failed: connect failed: refused\r\ndebug",
+        ]);
+        assert_eq!(
+            out,
+            "Authenticated to host.\nx\nchannel 1: open failed: connect failed: refused\r\ndebug"
+        );
+        assert!(ready);
+        let (out, ready) = relay_ready(vec![
+            b"debug1: Local forwarding listening on 127.0.0.1 port 4000.\r\n",
+            b"debug1: Entering interactive session.\r\n",
+        ]);
+        assert_eq!(out, "");
+        assert!(ready);
+        let (out, ready) = relay_ready(vec![
+            b"debug1: Local forwarding listening on 127.0.0.1 port 4000.\n",
+            b"debug1: Entering interactive session. not\n",
+        ]);
+        assert_eq!(out, "");
+        assert!(!ready);
+        let (out, ready) = relay_ready(vec![
+            b"debug1: Local forwarding listening on 127.0.0.1 port 4000.\n",
+            b"Entering interactive session.\ndebug2: x\n",
+        ]);
+        assert_eq!(out, "Entering interactive session.\ndebug2: x\n");
+        assert!(!ready);
+    }
+
+    /// The ready line counts only after the listening line of the tunnel's own port: a hop's
+    /// ready line before it (a `ProxyJump` shape, the tunnel's ssh then fails its bind), a ready
+    /// line after another port's listening line, and lines with one more CR than a CRLF end are
+    /// not ready.
+    #[test]
+    fn the_ready_line_counts_only_after_the_listening_line_of_the_port() {
+        let (out, ready) = relay_ready(vec![
+            b"debug1: Entering interactive session.\n",
+            b"Authenticated to 127.0.0.1 (via proxy) using \"publickey\".\n",
+            b"debug1: Local forwarding listening on 127.0.0.1 port 4000.\n",
+            b"bind [127.0.0.1]:4000: Address already in use\n",
+            b"channel_setup_fwd_listener_tcpip: cannot listen to port: 4000\n",
+            b"Could not request local forwarding.\n",
+        ]);
+        assert!(!ready, "a hop's ready line came before the listening line");
+        assert!(out.starts_with("Authenticated to 127.0.0.1"), "{out}");
+        let (_, ready) = relay_ready(vec![
+            b"debug1: Local forwarding listening on 127.0.0.1 port 4001.\n",
+            b"debug1: Entering interactive session.\n",
+        ]);
+        assert!(!ready, "another port's listening line");
+        let (_, ready) = relay_ready(vec![
+            b"debug1: Local forwarding listening on 127.0.0.1 port 40000.\n",
+            b"debug1: Entering interactive session.\n",
+        ]);
+        assert!(!ready, "a longer port that starts the same");
+        let (_, ready) = relay_ready(vec![
+            b"debug1: Local forwarding listening on 127.0.0.1 port 4000.\n",
+            b"debug1: Entering interactive session.\r\r\n",
+        ]);
+        assert!(!ready, "a ready line with a CR left after the CRLF end");
+        let (_, ready) = relay_ready(vec![
+            b"debug1: Local forwarding listening on 127.0.0.1 port 4000.\r\r\n",
+            b"debug1: Entering interactive session.\n",
+        ]);
+        assert!(!ready, "a listening line with a CR left after the CRLF end");
+        let (_, ready) = relay_ready(vec![
+            b"debug1: Local forwarding listening on 127.0.0.1 port 4001.\n",
+            b"debug1: Local forwarding listening on 127.0.0.1 port 4000.\n",
+            b"debug1: Entering interactive session.\n",
+        ]);
+        assert!(ready, "the own listening line after another forward's");
+    }
+
+    /// A gate that opens once and stays open.
+    #[derive(Default)]
+    struct Gate {
+        open: Mutex<bool>,
+        opened: std::sync::Condvar,
+    }
+
+    impl Gate {
+        fn open(&self) {
+            *self
+                .open
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+            self.opened.notify_all();
+        }
+
+        fn wait(&self) {
+            let mut open = self
+                .open
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !*open {
+                open = self
+                    .opened
+                    .wait(open)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+    }
+
+    /// Opens `entered` at its first write and waits there until `release` opens.
+    struct HeldWriter {
+        entered: Arc<Gate>,
+        release: Arc<Gate>,
+        out: Shared,
+    }
+
+    impl Write for HeldWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.entered.open();
+            self.release.wait();
+            self.out.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Gives its first chunk, then the others once `after_first` opens, one per read.
+    struct AfterFirst {
+        chunks: std::collections::VecDeque<Vec<u8>>,
+        after_first: Arc<Gate>,
+        first_given: bool,
+    }
+
+    impl Read for AfterFirst {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if std::mem::replace(&mut self.first_given, true) {
+                self.after_first.wait();
+            }
+            let Some(chunk) = self.chunks.pop_front() else {
+                return Ok(0);
+            };
+            buf[..chunk.len()].copy_from_slice(&chunk);
+            Ok(chunk.len())
+        }
+    }
+
+    /// While the stderr the relay passes on to blocks in a write, the relay goes on reading
+    /// and marks the ready line, and at most the relay buffer of bytes waits: the writer holds
+    /// the first line, the next 200 bytes fit the 256 B buffer, and of the 200 after them only
+    /// the 56 that fit are kept. Once the write returns, what was kept passes on in order.
+    #[test]
+    fn a_blocked_stderr_writer_holds_neither_reading_nor_the_ready_line() {
+        let entered = Arc::new(Gate::default());
+        let release = Arc::new(Gate::default());
+        let second = format!("{}\n", "x".repeat(199)).into_bytes();
+        let third = format!("{}\n", "y".repeat(199)).into_bytes();
+        let reader = AfterFirst {
+            chunks: [
+                b"first\n".to_vec(),
+                second.clone(),
+                third.clone(),
+                b"debug1: Local forwarding listening on 127.0.0.1 port 4000.\n\
+                  debug1: Entering interactive session.\n"
+                    .to_vec(),
+            ]
+            .into(),
+            after_first: Arc::clone(&entered),
+            first_given: false,
+        };
+        let out = Shared::default();
+        let writer = HeldWriter {
+            entered,
+            release: Arc::clone(&release),
+            out: out.clone(),
+        };
+        let seen = Arc::new(StderrMarks::default());
+        let relay = {
+            let seen = Arc::clone(&seen);
+            let limits = RelayLimits {
+                buffer: 256,
+                ..RelayLimits::new(&defaults())
+            };
+            std::thread::spawn(move || {
+                super::relay_stderr(reader, move || writer, &seen, limits, PORT);
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !seen.forwarding_ready.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            seen.forwarding_ready.load(Ordering::Acquire),
+            "the ready line waited for the blocked writer"
+        );
+        assert!(out.bytes().is_empty(), "the writer is still held");
+        release.open();
+        relay.join().expect("the relay thread");
+        let mut expected = b"first\n".to_vec();
+        expected.extend_from_slice(&second);
+        expected.extend_from_slice(&third[..56]);
+        assert_eq!(out.bytes(), expected);
+    }
+
+    /// Records the messages of every event sent to it, whatever their target.
+    struct Messages(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for Messages {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Message(String);
+            impl tracing::field::Visit for Message {
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+                    if field.name() == "message" {
+                        self.0 = format!("{value:?}");
+                    }
+                }
+            }
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(message.0);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// No debug line of the tunnel ssh goes to tracing or to the app's stderr. Many carry text
+    /// the server chose and could carry the connection token: the shapes below are lines of
+    /// the server's version banner, its SSH debug messages and its global requests, next to
+    /// ssh's own debug lines. Only the other line passes.
+    #[test]
+    fn a_debug_line_goes_neither_to_tracing_nor_to_stderr() {
+        let messages = Arc::default();
+        let recorder = tracing::Dispatch::new(Messages(Arc::clone(&messages)));
+        // With one dispatcher registered, tracing computes a callsite's interest from the
+        // default dispatcher of the thread that hits it first: a tunnel test's relay thread
+        // with no recorder would cache it as never, and this test would pass without seeing
+        // a debug line that went to tracing. A second live dispatcher makes tracing compute
+        // it from every registered one, this recorder included, whichever thread hits first.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let out = tracing::dispatcher::with_default(&recorder, || {
+            relay_stderr(
+                Chunks(vec![
+                    b"debug1: kex_exchange_identification: banner line 0: tok-secret-1\n",
+                    b"debug1: Remote protocol version 2.0, remote software version tok-secret-2\n",
+                    b"debug1: compat_banner: no match: tok-secret-3\n",
+                    b"debug1: client_input_global_request: rtype tok-secret-4 want_reply 0\n",
+                    b"debug1: Remote: token tok-secret-5\n",
+                    b"debug1: Remo",
+                    b"te: Agent forwarding disabled tok-secret-6\r\n",
+                    b"debug1: Local connections to 127.0.0.1:4000 forwarded\n",
+                    b"debug1: Entering interactive session.\n",
+                    b"Authenticated to host.\n",
+                ]),
+                &StderrMarks::default(),
+            )
+        });
+        assert_eq!(out, b"Authenticated to host.\n");
+        let messages = messages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(
+            !messages
+                .iter()
+                .any(|m| m.contains("debug1:") || m.contains("tok-secret")),
+            "{messages:?}"
+        );
+    }
+
     /// A refusal that ends exactly at the line limit is judged; one whose option name goes on
     /// past the limit is not, since the cut would hide the rest of the name.
     #[test]
@@ -744,7 +1319,7 @@ mod tests {
         assert_eq!(full_line.len(), MAX_LINE);
         let judge = |stderr: String| {
             let seen = StderrMarks::default();
-            relay_stderr(io::Cursor::new(stderr.into_bytes()), io::sink(), &seen);
+            relay_stderr(io::Cursor::new(stderr.into_bytes()), &seen);
             seen.fork_option_refused.load(Ordering::Acquire)
         };
         assert!(judge(format!("{full_line}\n")), "ends at the limit");

@@ -15,6 +15,7 @@
 
 mod support;
 
+use std::net::TcpListener;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -25,9 +26,13 @@ use support::scene::{
     DropReport, LOCAL_STEP, SSH_STEP, Scene, connect_and_check, decoded, echo, number,
     one_at_a_time,
 };
+use support::ssh_path;
+use support::sshd::SshServer;
 use support::table::{FORWARD, check_reconnected, check_tunnel_entries, dialer_instance};
 use tasty_net_demo::field;
 use tasty_net_identity::{ConnectionRecord, ConnectionToken};
+use tasty_net_ssh::settings::Value;
+use tasty_net_ssh::{SpawnHook, SshLauncher, SshSettings, SshTarget, SshTunnel, TunnelError};
 
 #[test]
 fn connect_and_echo() {
@@ -466,6 +471,202 @@ fn channel_lines_encode_their_values() {
     scene.quit_dialer(dialer);
     Scene::stop_server(server);
     scene.finish();
+}
+
+/// The local port of the `-L` forward in an ssh command line.
+fn forward_local_port(args: &[String]) -> u16 {
+    let spec = args
+        .iter()
+        .position(|a| a == "-L")
+        .and_then(|i| args.get(i + 1))
+        .expect("-L spec");
+    spec.split(':')
+        .nth(1)
+        .and_then(|p| p.parse().ok())
+        .expect("local port")
+}
+
+/// The `tunnel.ready_timeout` of the taken port tests: 20 s instead of 5 s, the bound
+/// `ssh_exec.rs` gives every wait on a real SSH server (none should come near it). Through
+/// `ProxyJump` two ssh processes start and authenticate one after the other; on a host whose
+/// CPUs other builds kept busy, the hop's ssh had not written its first line after 5 s. Both
+/// verdicts end as soon as ssh exits or the tunnel accepts, so the bound only adds time to a
+/// run that fails.
+const TUNNEL_READY_BOUND: Duration = Duration::from_secs(20);
+
+/// A system backend launcher with `hook` and [`TUNNEL_READY_BOUND`].
+fn bounded_launcher(hook: SpawnHook) -> SshLauncher {
+    let mut settings = SshSettings::new();
+    settings
+        .set("tunnel.ready_timeout", Value::Duration(TUNNEL_READY_BOUND))
+        .expect("tunnel.ready_timeout");
+    SshLauncher::system()
+        .with_settings(settings)
+        .with_spawn_hook(hook)
+}
+
+/// The arguments of an ssh command.
+fn args_of(cmd: &std::process::Command) -> Vec<String> {
+    cmd.get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// A spawn hook that, when `take` is set, binds the `-L` local port of each ssh command before
+/// it starts that ssh, as another process could after the SSH crate released its reservation.
+/// With `config`, the ssh gets `-F <config>` in front of its arguments (a `ProxyJump` hop gets
+/// no `-o` options, only the `-F` file).
+fn tunnel_hook(
+    take: bool,
+    config: Option<std::path::PathBuf>,
+) -> (SpawnHook, Arc<Mutex<Option<TcpListener>>>) {
+    let taken: Arc<Mutex<Option<TcpListener>>> = Arc::default();
+    let slot = Arc::clone(&taken);
+    let hook = SpawnHook::new(move |cmd| {
+        if take {
+            let other = TcpListener::bind(("127.0.0.1", forward_local_port(&args_of(&cmd))))
+                .expect("take the port first");
+            *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(other);
+        }
+        let Some(config) = &config else {
+            let mut cmd = cmd;
+            return cmd.spawn();
+        };
+        let mut with_config = std::process::Command::new(cmd.get_program());
+        with_config
+            .arg("-F")
+            .arg(ssh_path(config))
+            .args(cmd.get_args());
+        for (key, value) in cmd.get_envs() {
+            match value {
+                Some(value) => with_config.env(key, value),
+                None => with_config.env_remove(key),
+            };
+        }
+        if let Some(dir) = cmd.get_current_dir() {
+            with_config.current_dir(dir);
+        }
+        // What the tunnel sets on its command.
+        with_config
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+        with_config.spawn()
+    });
+    (hook, taken)
+}
+
+/// The test server as an ssh target, with `extra` options after the server's client options.
+fn sshd_target(sshd: &SshServer, extra: &[String]) -> SshTarget {
+    let mut extra_options = sshd.client_options();
+    extra_options.extend_from_slice(extra);
+    SshTarget {
+        destination: sshd.destination(),
+        ssh_port: Some(sshd.port),
+        identity_file: Some(ssh_path(&sshd.identity)),
+        extra_options,
+    }
+}
+
+/// Starts a tunnel to `target` whose local port another process took first, and checks that
+/// it is not ready and that the other listener got no connection. Logs `what` with the error.
+fn assert_taken_port_not_ready(
+    sshd: &SshServer,
+    target: &SshTarget,
+    config: Option<std::path::PathBuf>,
+    what: &str,
+) {
+    let (hook, taken) = tunnel_hook(true, config);
+    let launcher = bounded_launcher(hook);
+    let remote = TcpListener::bind(("127.0.0.1", 0)).expect("remote listener");
+    let remote_port = remote.local_addr().expect("remote address").port();
+    let started = Instant::now();
+    let error = SshTunnel::establish(&launcher, target, remote_port)
+        .expect_err("a tunnel whose ssh could not bind its local port is not ready");
+    log(&format!(
+        "sshd={} {what}: {error} after {:?}",
+        sshd.kind(),
+        started.elapsed()
+    ));
+    assert!(
+        matches!(error, TunnelError::ExitedBeforeReady { .. }),
+        "{error:?}"
+    );
+    let other = taken
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+        .expect("the hook took the port");
+    other.set_nonblocking(true).expect("nonblocking");
+    match other.accept() {
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+        Ok((_, peer)) => panic!("the other listener got a connection from {peer}"),
+        Err(e) => panic!("accept: {e}"),
+    }
+}
+
+/// Another process takes the tunnel's local port after the SSH crate released its reservation
+/// and before ssh binds it (the spawn hook binds it just before it starts the real `ssh`). ssh
+/// authenticates, cannot bind, and exits (`ExitOnForwardFailure`), so the tunnel is not ready
+/// and the other listener got no connection. The bind failure text differs by OS (Windows:
+/// `Permission denied`), so the test judges by the exit only.
+#[test]
+fn a_taken_local_port_is_not_a_ready_tunnel() {
+    let _one = one_at_a_time();
+    let sshd = SshServer::start();
+    assert_taken_port_not_ready(&sshd, &sshd_target(&sshd, &[]), None, "taken local port");
+    let left = wait_all_gone(&sshd.stop(), Duration::from_secs(15))
+        .unwrap_or_else(|e| panic!("checking the processes: {e}"));
+    assert!(left.is_empty(), "left running: {left:?}");
+}
+
+/// The same with `ProxyJump` through the same server (the hop is the host alias `tasty-jump`
+/// for the server, so ssh sees no jump loop). The hop's ssh gets the tunnel's `-v` and its
+/// stderr, and writes the ready line once it is in, before the tunnel's ssh authenticated to the
+/// target and tried its bind; that line does not make the tunnel ready. The same target with a
+/// free port gets a ready tunnel, so the hop works and the exit above is the bind's.
+///
+/// The hop gets no `-o` options, only `-F`, so its options are in a config file in the server's
+/// folder, and every ssh gets `-F` with it. ssh writes that path unquoted into the hop's command.
+#[test]
+fn a_taken_local_port_behind_a_proxy_jump_is_not_a_ready_tunnel() {
+    let _one = one_at_a_time();
+    let sshd = SshServer::start();
+    let config = sshd.dir().join("jump_config");
+    let mut text = format!(
+        "Host tasty-jump\n  HostName 127.0.0.1\n  Port {}\n  User {}\n  IdentityFile {}\n  \
+         BatchMode yes\n",
+        sshd.port,
+        sshd.user,
+        support::ssh_option_path(&sshd.identity)
+    );
+    for option in sshd.client_options() {
+        text.push_str(&format!("  {option}\n"));
+    }
+    std::fs::write(&config, text).expect("the jump config file");
+    let target = sshd_target(&sshd, &["ProxyJump=tasty-jump".to_string()]);
+    assert_taken_port_not_ready(
+        &sshd,
+        &target,
+        Some(config.clone()),
+        "taken local port, jump",
+    );
+
+    let (hook, _) = tunnel_hook(false, Some(config));
+    let launcher = bounded_launcher(hook);
+    let remote = TcpListener::bind(("127.0.0.1", 0)).expect("remote listener");
+    let remote_port = remote.local_addr().expect("remote address").port();
+    let tunnel = SshTunnel::establish(&launcher, &target, remote_port)
+        .unwrap_or_else(|e| panic!("a tunnel through the hop with a free port: {e}"));
+    assert!(tunnel.is_alive());
+    log(&format!(
+        "sshd={} free local port, jump: ready on {}",
+        sshd.kind(),
+        tunnel.local_port()
+    ));
+    drop(tunnel);
+    let left = wait_all_gone(&sshd.stop(), Duration::from_secs(15))
+        .unwrap_or_else(|e| panic!("checking the processes: {e}"));
+    assert!(left.is_empty(), "left running: {left:?}");
 }
 
 /// The dialer for the embedded backend (docs/design/ssh-backends.md "시험 목록" 내장 백엔드

@@ -189,6 +189,7 @@ const READY_POLL: &str = "tunnel.ready_poll";
 const STDERR_DRAIN_LIMIT: &str = "tunnel.stderr_drain_limit";
 const STDERR_DRAIN_POLL: &str = "tunnel.stderr_drain_poll";
 const STDERR_MAX_LINE: &str = "tunnel.stderr_max_line";
+const STDERR_RELAY_BUFFER: &str = "tunnel.stderr_relay_buffer";
 const VERDICT_GRACE: &str = "tunnel.verdict_grace";
 const VERDICT_POLL: &str = "tunnel.verdict_poll";
 const BACKOFF_INITIAL: &str = "backoff.initial";
@@ -326,6 +327,13 @@ pub static DEFAULTS: &[Setting] = &[
         "tunnel.stderr_max_line",
         Kind::Bytes,
         Value::Bytes(KIB),
+        Value::Bytes(256),
+        Value::Bytes(64 * KIB),
+    ),
+    entry(
+        "tunnel.stderr_relay_buffer",
+        Kind::Bytes,
+        Value::Bytes(64 * KIB),
         Value::Bytes(256),
         Value::Bytes(64 * KIB),
     ),
@@ -1273,6 +1281,12 @@ impl SshSettings {
     /// is judged.
     pub fn stderr_max_line(&self) -> usize {
         self.bytes(STDERR_MAX_LINE)
+    }
+
+    /// `tunnel.stderr_relay_buffer`: how many bytes of tunnel stderr may wait for the stderr
+    /// they pass on to; the bytes past it are dropped.
+    pub fn stderr_relay_buffer(&self) -> usize {
+        self.bytes(STDERR_RELAY_BUFFER)
     }
 
     /// `tunnel.verdict_grace`: how long a listener verdict waits after a failure for the ssh
