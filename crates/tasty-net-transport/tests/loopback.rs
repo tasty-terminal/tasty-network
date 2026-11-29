@@ -293,6 +293,7 @@ fn accept_n_reporting(
         Some(token('a')),
         Arc::new(BulkPolicy { take_bulk }),
     )
+    .expect("instance ID")
     .with_timeouts(LinkTimeouts {
         drain_cap,
         ..timeouts()
@@ -519,6 +520,7 @@ fn p2p_config(max_handshakes: usize) -> AcceptConfig {
         None,
         Arc::new(BulkPolicy { take_bulk: true }),
     )
+    .expect("instance ID")
     .with_timeouts(timeouts())
     .with_max_handshakes(max_handshakes)
 }
@@ -781,6 +783,7 @@ fn a_cancel_during_the_approval_wait_is_cancelled_over_tcp() {
     let (asked_tx, asked_rx) = std::sync::mpsc::channel();
     let asked = std::sync::Mutex::new(asked_tx);
     let config = AcceptConfig::new(key(2), "acceptor-1", Some(token('a')), policy.clone())
+        .expect("instance ID")
         .with_timeouts(timeouts())
         .with_role_proposals(move |proposal| {
             asked.lock().expect("lock").send(proposal).expect("asked");
@@ -860,6 +863,7 @@ fn an_ack_written_past_the_deadline_times_out_and_revokes_its_credential() {
     let addr = listener.local_addr().expect("addr");
     let policy = Arc::new(common::EchoPolicy::default());
     let config = AcceptConfig::new(key(2), "acceptor-1", Some(token('a')), policy.clone())
+        .expect("instance ID")
         .with_timeouts(LinkTimeouts {
             handshake_timeout: Duration::from_millis(800),
             ..timeouts()
@@ -979,6 +983,7 @@ fn a_parent_that_ends_right_after_the_bulk_ack_drops_its_guard() {
             dropped: Arc::clone(&dropped),
         }),
     )
+    .expect("instance ID")
     .with_timeouts(timeouts());
     let (parent_tx, parent_rx) = std::sync::mpsc::channel();
     let acceptor = std::thread::spawn(move || {
@@ -1056,6 +1061,7 @@ fn a_late_attach_ack_ends_the_bulk_channels_opened_meanwhile() {
             dropped: Arc::clone(&dropped),
         }),
     )
+    .expect("instance ID")
     .with_timeouts(LinkTimeouts {
         handshake_timeout: Duration::from_millis(800),
         ..timeouts()
@@ -1192,6 +1198,7 @@ fn a_refusal_written_past_the_deadline_times_out() {
         Some(token('a')),
         Arc::new(common::EchoPolicy::default()),
     )
+    .expect("instance ID")
     .with_timeouts(LinkTimeouts {
         handshake_timeout: Duration::from_millis(800),
         ..timeouts()
@@ -1314,6 +1321,7 @@ fn cancel_while_the_link_is_handed_over(refuses: bool) {
     let addr = listener.local_addr().expect("addr");
     let policy = Arc::new(common::EchoPolicy::default());
     let config = AcceptConfig::new(key(2), "acceptor-1", Some(token('a')), policy.clone())
+        .expect("instance ID")
         .with_timeouts(link_timeouts);
     let cancel = AttemptCancel::new();
     let attempt = cancel.clone();

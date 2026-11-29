@@ -397,7 +397,7 @@ fn listen(
     instance_id: String,
     timeouts: LinkTimeouts,
 ) -> Result<ExitCode, Failure> {
-    let accept = AcceptConfig::new(key, instance_id.clone(), None, Arc::new(Policy::default()))
+    let accept = AcceptConfig::new(key, instance_id.clone(), None, Arc::new(Policy::default()))?
         .with_timeouts(timeouts)
         .with_connections(end.table.clone());
     let listener = P2pListener::new(end.endpoint.clone(), accept)?;

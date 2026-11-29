@@ -135,6 +135,7 @@ impl Acceptor {
         config.settings = settings;
         let endpoint = P2pEndpoint::bind(config).expect("bind");
         let accept = AcceptConfig::new(key(seed), "acceptor-p2p", None, Arc::new(Open))
+            .expect("instance ID")
             .with_caps(vec!["net.request".into()])
             .expect("caps")
             .with_connections(ConnectionTable::default());

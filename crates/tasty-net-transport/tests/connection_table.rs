@@ -96,6 +96,7 @@ fn attach_line() -> Vec<u8> {
 /// direction, so each `ssh_inbound` entry ends `peer_closed` in the handshake. No SSH runs.
 fn inbound(table: ConnectionTable) -> Ending {
     let config = AcceptConfig::new(key(2), "acceptor-1", Some(token()), Arc::new(NoDomain))
+        .expect("instance ID")
         .with_connections(table.clone());
     let reported = table.clone();
     let end_one = move |_after: Option<ConnectionId>| {

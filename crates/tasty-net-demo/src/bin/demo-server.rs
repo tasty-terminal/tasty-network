@@ -218,6 +218,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let policy = Arc::new(LivePolicy::default());
     let connections = ConnectionTable::default();
     let config = AcceptConfig::new(key, instance_id.clone(), Some(token.clone()), policy)
+        .map_err(|e| tasty_net_demo::UsageError(format!("--instance-id: {e}")))?
         .with_timeouts(timeouts)
         .with_connections(connections.clone())
         .with_role_proposals(move |proposal| answer(proposal, accept_proposals));

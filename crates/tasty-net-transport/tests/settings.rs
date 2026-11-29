@@ -49,7 +49,7 @@ fn listener(seed: u8, settings: P2pListenerConfig) -> std::io::Result<P2pListene
         Arc::new(tasty_net_p2p::PairingList::new()),
     ))
     .expect("an endpoint that is off");
-    let accept = AcceptConfig::new(key, "settings", None, Arc::new(NoPolicy));
+    let accept = AcceptConfig::new(key, "settings", None, Arc::new(NoPolicy)).expect("instance ID");
     P2pListener::with_config(off, accept, settings)
 }
 

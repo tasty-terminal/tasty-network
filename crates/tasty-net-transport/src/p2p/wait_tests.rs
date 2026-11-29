@@ -97,7 +97,7 @@ fn dropping_the_listener_does_not_wait_for_the_poll_interval() {
     let b = endpoint_polling(info, 203, &ka, poll);
     let listener = P2pListener::new(
         b.clone(),
-        AcceptConfig::new(kb, "acceptor-203", None, Arc::new(Refuse)),
+        AcceptConfig::new(kb, "acceptor-203", None, Arc::new(Refuse)).expect("instance ID"),
     )
     .expect("listener");
     assert!(

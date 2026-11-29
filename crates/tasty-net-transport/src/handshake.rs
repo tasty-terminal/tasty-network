@@ -260,16 +260,21 @@ impl AcceptConfig {
     /// token) and the consumer's domain check. The defaults: no capability,
     /// [`LinkTimeouts::default`], [`HeartbeatPolicy::WhenIdle`] (the tasty server's policy),
     /// forward attach accepted, role reversal refused, no TOFU check,
-    /// [`DEFAULT_MAX_HANDSHAKES`].
+    /// [`DEFAULT_MAX_HANDSHAKES`]. `instance_id` follows the rule of [`DialConfig::new`]: the
+    /// dialer would refuse every handshake of another one.
     pub fn new(
         key: DeviceKey,
         instance_id: impl Into<String>,
         token: Option<ConnectionToken>,
         domain: Arc<dyn DomainPolicy>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, InvalidInstanceId> {
+        let instance_id = instance_id.into();
+        if !valid_instance_id(&instance_id) {
+            return Err(InvalidInstanceId);
+        }
+        Ok(Self {
             key,
-            instance_id: instance_id.into(),
+            instance_id,
             token,
             caps: Vec::new(),
             timeouts: LinkTimeouts::default(),
@@ -284,7 +289,7 @@ impl AcceptConfig {
                 max: DEFAULT_MAX_HANDSHAKES,
             },
             connections: None,
-        }
+        })
     }
 
     /// The capability names this end offers.

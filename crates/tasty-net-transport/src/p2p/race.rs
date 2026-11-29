@@ -46,7 +46,9 @@ fn a_round_of_the_connection_thread_before_the_cause_is_noted_keeps_the_refusal(
     };
     let listener = P2pListener::new(
         b.clone(),
-        AcceptConfig::new(kb, "acceptor-201", None, Arc::new(Refuse)).with_timeouts(timeouts),
+        AcceptConfig::new(kb, "acceptor-201", None, Arc::new(Refuse))
+            .expect("instance ID")
+            .with_timeouts(timeouts),
     )
     .expect("listener");
     let stop = Arc::new(AtomicBool::new(false));

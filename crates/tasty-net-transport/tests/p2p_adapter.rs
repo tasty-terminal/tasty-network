@@ -324,6 +324,7 @@ impl Pair {
         let policy = Arc::new(Policy::default());
         let (table_a, table_b) = (ConnectionTable::default(), ConnectionTable::default());
         let accept = AcceptConfig::new(kb, format!("acceptor-{seed}"), None, policy.clone())
+            .expect("instance ID")
             .with_timeouts(accept_timeouts)
             .with_connections(table_b.clone());
         let listener = P2pListener::new(b.clone(), accept).expect("listener");
@@ -1076,6 +1077,7 @@ fn a_waiting_channel_stays_when_an_async_task_asks_for_it() {
     let other = P2pListener::new(
         a.clone(),
         AcceptConfig::new(key(88), "acceptor-88", None, Arc::new(Policy::default()))
+            .expect("instance ID")
             .with_timeouts(timeouts()),
     )
     .expect("a listener with nothing waiting");
@@ -1107,6 +1109,7 @@ fn the_listener_hands_out_no_channel_of_an_ended_connection() {
     let a = endpoint(&server, 74, kb.id());
     let b = endpoint(&server, 75, ka.id());
     let accept = AcceptConfig::new(kb, "acceptor-75", None, Arc::new(Policy::default()))
+        .expect("instance ID")
         .with_timeouts(timeouts());
     let listener = P2pListener::new(b.clone(), accept).expect("listener");
     let started = Instant::now();
@@ -1279,6 +1282,7 @@ fn draining_ends(
         None,
         Arc::new(Policy::default()),
     )
+    .expect("instance ID")
     .with_timeouts(LinkTimeouts {
         drain_cap,
         ..timeouts()
@@ -1814,6 +1818,7 @@ fn a_bulk_credential_does_not_cross_to_another_endpoints_connection() {
         endpoint(&server, 70, ka.id()),
     );
     let accept = AcceptConfig::new(k1, "acceptor-69", None, Arc::new(Policy::default()))
+        .expect("instance ID")
         .with_timeouts(timeouts());
     let kept: Arc<Mutex<Vec<Accepted>>> = Arc::default();
     let stop = Arc::new(AtomicBool::new(false));
@@ -2393,6 +2398,7 @@ fn the_listener_refuses_a_stream_past_its_queue_limit() {
     let a = endpoint(&server, 102, kb.id());
     let b = endpoint(&server, 103, ka.id());
     let accept = AcceptConfig::new(kb, "acceptor-103", None, Arc::new(Policy::default()))
+        .expect("instance ID")
         .with_timeouts(timeouts());
     let listener = P2pListener::with_config(
         b.clone(),

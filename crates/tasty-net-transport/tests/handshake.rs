@@ -109,6 +109,7 @@ struct Server {
 fn server(token: Option<ConnectionToken>) -> Server {
     let policy = Arc::new(TestPolicy::default());
     let config = AcceptConfig::new(key(2), "acceptor-1", token, policy.clone())
+        .expect("instance ID")
         .with_timeouts(timeouts())
         .with_caps(vec!["net.request".into()])
         .expect("caps");
@@ -194,6 +195,18 @@ fn a_dialer_needs_a_non_empty_instance_id() {
     assert_eq!(InvalidInstanceId.to_string(), "the instance ID is empty");
     for id in [" ", "x", "인스턴스", "a b\tc"] {
         assert!(DialConfig::new(key(1), id).is_ok(), "{id:?}");
+    }
+}
+
+/// The accepting end takes the dialer's rule (`valid_instance_id`): an empty instance ID is
+/// refused when the config is made, not by every dialer at the handshake.
+#[test]
+fn an_acceptor_needs_a_non_empty_instance_id() {
+    let accept =
+        |id: &str| AcceptConfig::new(key(2), id, None, Arc::new(TestPolicy::default())).map(|_| ());
+    assert_eq!(accept(""), Err(InvalidInstanceId));
+    for id in [" ", "x", "인스턴스", "a b\tc"] {
+        assert!(accept(id).is_ok(), "{id:?}");
     }
 }
 
@@ -1359,6 +1372,7 @@ fn a_read_timeout_too_large_for_a_deadline_is_a_configuration_error() {
 fn a_frame_that_completes_after_the_deadline_is_not_taken() {
     let policy = Arc::new(TestPolicy::default());
     let config = AcceptConfig::new(key(2), "acceptor-1", Some(token('a')), policy.clone())
+        .expect("instance ID")
         .with_timeouts(LinkTimeouts {
             handshake_timeout: Duration::from_millis(300),
             ..timeouts()

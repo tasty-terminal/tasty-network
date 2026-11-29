@@ -248,6 +248,7 @@ impl RequestHandler for EchoesToken {
 /// serves requests with [`EchoesToken`].
 fn echoing_peer(listener: Arc<MemoryListener>, instance_id: &str, n: usize) -> JoinHandle<()> {
     let config = AcceptConfig::new(key(2), instance_id, Some(token()), Arc::new(EchoesToken))
+        .expect("instance ID")
         .with_timeouts(timeouts())
         .with_caps(vec![hex(), "net.request".into()])
         .expect("the token's hex is a valid capability name");
@@ -365,6 +366,7 @@ fn bulk_credential_of(link: &Link) -> String {
 fn the_secrets_of_a_bulk_channel_sent_back_are_masked() {
     let (transport, listener) = token_pair();
     let config = AcceptConfig::new(key(2), "acceptor-1", Some(token()), Arc::new(EchoesToken))
+        .expect("instance ID")
         .with_timeouts(timeouts());
     let peer = std::thread::spawn(move || {
         let mut channel = listener.accept().expect("accept");
@@ -775,6 +777,7 @@ fn a_framing_failure_after_the_ack_is_masked() {
         Some(token()),
         Arc::new(AcceptsAll),
     )
+    .expect("instance ID")
     .with_timeouts(timeouts());
     let acceptor = std::thread::spawn(move || {
         let mut served = Vec::new();
@@ -1079,6 +1082,7 @@ fn accepting_end_masks(instance_id: &str) {
     let table = ConnectionTable::new(ConnectionTableConfig::new());
     let records = Arc::new(Records::default());
     let config = AcceptConfig::new(key(2), "acceptor-1", Some(token()), records.clone())
+        .expect("instance ID")
         .with_timeouts(timeouts())
         .with_connections(table.clone());
     let (tx, rx) = std::sync::mpsc::channel::<Vec<(String, String)>>();
@@ -1305,6 +1309,7 @@ fn the_close_words_of_a_dialer_are_masked_on_the_accepting_end() {
         Some(token()),
         Arc::new(Records::default()),
     )
+    .expect("instance ID")
     .with_timeouts(timeouts())
     .with_connections(table.clone());
     let (transport, listener) = memory_transport();
@@ -1523,6 +1528,7 @@ impl std::io::Write for RefusedHalf {
 #[test]
 fn the_words_after_a_refusal_are_not_logged() {
     let config = AcceptConfig::new(key(2), "acceptor-1", Some(token()), Arc::new(AcceptsAll))
+        .expect("instance ID")
         .with_timeouts(timeouts());
     let words = format!("revoked {} {}", hex().to_uppercase(), token_bytes());
     for (step, marker) in [
@@ -1676,6 +1682,7 @@ fn the_words_of_a_close_before_the_handover_are_not_logged() {
             failing: Arc::clone(&failing),
         };
         let config = AcceptConfig::new(key(2), "acceptor-1", Some(token()), Arc::new(policy))
+            .expect("instance ID")
             .with_timeouts(timeouts());
         let (transport, listener) = token_pair();
         let dialing = std::thread::spawn(move || {
@@ -1728,6 +1735,7 @@ fn the_words_of_a_close_before_the_handover_are_not_logged() {
 fn a_first_line_that_fails_with_the_peers_words_is_masked() {
     let table = ConnectionTable::new(ConnectionTableConfig::new());
     let config = AcceptConfig::new(key(2), "acceptor-1", Some(token()), Arc::new(AcceptsAll))
+        .expect("instance ID")
         .with_timeouts(timeouts())
         .with_connections(table.clone());
     let words = format!("revoked {} {}", hex().to_uppercase(), token_bytes());
@@ -1865,6 +1873,7 @@ fn the_credential_the_success_ack_sent_is_masked_in_a_later_failure() {
     for step in [AfterAck::Flush, AfterAck::Framing] {
         let table = ConnectionTable::new(ConnectionTableConfig::new());
         let config = AcceptConfig::new(key(2), "acceptor-1", Some(token()), Arc::new(AcceptsAll))
+            .expect("instance ID")
             .with_timeouts(timeouts())
             .with_connections(table.clone());
         let (transport, listener) = memory_transport();
@@ -1979,6 +1988,7 @@ fn the_accepting_end_tells_peers_apart_by_the_ids_they_sent() {
     let table = ConnectionTable::new(ConnectionTableConfig::new());
     let policy = Arc::new(OnePerInstance::default());
     let config = AcceptConfig::new(key(2), "acceptor-1", Some(token()), policy.clone())
+        .expect("instance ID")
         .with_timeouts(timeouts())
         .with_connections(table.clone());
     let acceptor = std::thread::spawn(move || {
@@ -2078,6 +2088,7 @@ fn the_domain_check_judges_the_ext_as_sent() {
     let (transport, listener) = memory_transport();
     let transport = transport.with_auth(DialAuth::Token(secret.clone()));
     let config = AcceptConfig::new(key(2), "acceptor-1", Some(secret), Arc::new(OneTarget))
+        .expect("instance ID")
         .with_timeouts(timeouts());
     let acceptor = std::thread::spawn(move || {
         let mut channel = listener.accept().expect("accept");

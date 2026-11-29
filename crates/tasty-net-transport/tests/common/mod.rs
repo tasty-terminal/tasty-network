@@ -99,6 +99,7 @@ pub fn echo_server_reporting(token: ConnectionToken, table: Option<ConnectionTab
     let addr = listener.local_addr().expect("addr");
     let policy = Arc::new(EchoPolicy::default());
     let config = AcceptConfig::new(key(2), "acceptor-1", Some(token), policy.clone())
+        .expect("instance ID")
         .with_timeouts(timeouts());
     let config = match table {
         Some(table) => config.with_connections(table),

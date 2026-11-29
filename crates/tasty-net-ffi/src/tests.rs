@@ -227,6 +227,7 @@ fn peer_offering(
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");
     let config = AcceptConfig::new(key(2), instance_id, Some(token), policy)
+        .expect("instance ID")
         .with_caps(caps)
         .expect("caps")
         .with_connections(table.clone());
