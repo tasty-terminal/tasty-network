@@ -14,6 +14,8 @@
 //!   backends before they run, and leaves a tunnel that carries bytes.
 //! - The session key test runs on the embedded backend only: the system backend has no
 //!   session to share.
+//! - The Windows port discovery test tells the remote shell by `echo %OS%` and compares the
+//!   port records both backends discover; it runs no `exec-probe`.
 //! - One test checks the helper path rule ([`runs_unquoted`]) on this machine only, with no
 //!   sshd.
 #![cfg(feature = "embedded-ssh")]
@@ -571,6 +573,103 @@ fn a_remote_command_refuses_exec_and_discovery_and_leaves_the_tunnel_on_both_bac
         assert_eq!(&byte, b"x", "{backend:?}");
         drop(local);
         tunnel.terminate_and_reap().expect("the tunnel's end");
+    }
+}
+
+/// A folder this test made (it did not exist before), removed on drop.
+#[cfg(windows)]
+struct OwnDir(std::path::PathBuf);
+
+#[cfg(windows)]
+impl OwnDir {
+    fn new(path: std::path::PathBuf) -> Self {
+        std::fs::create_dir(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        Self(path)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for OwnDir {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_dir_all(&self.0) {
+            support::process::log(&format!("removing {} failed: {e}", self.0.display()));
+        }
+    }
+}
+
+/// The remote default shell of Windows OpenSSH (`DefaultShell` in the registry, `cmd` when
+/// unset) as `cmd` or `powershell`: cmd expands `%OS%`, PowerShell prints it as is.
+#[cfg(windows)]
+fn remote_shell(remote: &Remote, backend: SshBackendKind) -> &'static str {
+    let options = ExecOptions {
+        close_stdin: true,
+        ..ExecOptions::default()
+    };
+    let out = remote
+        .exec(backend, "echo %OS%", options)
+        .expect("exec")
+        .wait_with_output(Some(BOUND))
+        .expect("the end");
+    match String::from_utf8_lossy(&out.stdout).trim() {
+        "Windows_NT" => "cmd",
+        "%OS%" => "powershell",
+        other => panic!("{backend:?}: an unknown remote shell printed {other:?}"),
+    }
+}
+
+/// Request #11 of docs/design/ssh-backends.md "android 요구의 자리": on Windows OpenSSH with
+/// cmd or PowerShell as the remote default shell, the port discovery of the embedded backend
+/// reads the same record as the system one, from an explicit file and by the Auto chain from
+/// the home folder. `TASTY_NET_TEST_REMOTE_SHELL` names the shell the server should have
+/// (`cmd` when unset); CI runs this test once more with PowerShell set in the registry.
+#[cfg(windows)]
+#[test]
+fn port_discovery_reads_the_same_record_on_both_backends_under_the_windows_shell() {
+    let remote = Remote::start("", &[], &[]);
+    let expected = std::env::var("TASTY_NET_TEST_REMOTE_SHELL").unwrap_or_else(|_| "cmd".into());
+    for backend in BACKENDS {
+        assert_eq!(remote_shell(&remote, backend), expected, "{backend:?}");
+    }
+    support::process::log(&format!("remote shell={expected}"));
+    const PORT: u16 = 54321;
+    let record = remote._dir.path().join("record");
+    std::fs::write(&record, format!("{PORT}\n")).expect("the record");
+    // The Auto chain reads `<home>/<data_dir>/<port_file>`; the folder is this test's own.
+    let home = std::env::var_os("USERPROFILE").expect("USERPROFILE");
+    let data_dir = format!(".tasty-net-test-{}", std::process::id());
+    let home_dir = OwnDir::new(std::path::Path::new(&home).join(&data_dir));
+    std::fs::write(home_dir.0.join("port"), format!("{PORT}\n")).expect("the home record");
+    let configs = [
+        PortDiscoveryConfig {
+            remote_program: "tasty-net-no-such-program".into(),
+            remote_args: Vec::new(),
+            data_dir: String::new(),
+            port_file: String::new(),
+            explicit_port_file: Some(record.display().to_string()),
+        },
+        PortDiscoveryConfig {
+            remote_program: "tasty-net-no-such-program".into(),
+            remote_args: vec!["port".into()],
+            data_dir: data_dir.clone(),
+            port_file: "port".into(),
+            explicit_port_file: None,
+        },
+    ];
+    for config in &configs {
+        for backend in BACKENDS {
+            let connector = remote.connector(backend);
+            let selected = connector.select(&remote.target).expect("the backend");
+            let found = connector
+                .discover_remote_port(
+                    &selected,
+                    &remote.target,
+                    PortMode::Auto,
+                    config,
+                    tasty_net_ssh::decode_port,
+                )
+                .unwrap_or_else(|e| panic!("{backend:?} {config:?}: {e} ({e:?})"));
+            assert_eq!(found.value, PORT, "{backend:?} {config:?}");
+        }
     }
 }
 

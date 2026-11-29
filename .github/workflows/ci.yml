@@ -126,6 +126,21 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked --features tasty-net-ssh/embedded-ssh,tasty-net-transport/embedded-ssh,tasty-net-demo/embedded-ssh -- -D warnings
       - name: test, both SSH backends (E1)
         run: cargo test --locked -p tasty-net-ssh -p tasty-net-transport -p tasty-net-demo --features tasty-net-ssh/embedded-ssh,tasty-net-transport/embedded-ssh,tasty-net-demo/embedded-ssh --no-fail-fast
+      # Request #11 of docs/design/ssh-backends.md: with PowerShell as the remote
+      # default shell, the port discovery of both backends reads the same record (the
+      # step above ran it with cmd). Windows OpenSSH takes the default shell from the
+      # registry; the runner is thrown away after the job.
+      - name: port discovery with PowerShell as the remote shell (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TASTY_NET_TEST_REMOTE_SHELL: powershell
+        run: |
+          $key = 'HKLM:\SOFTWARE\OpenSSH'
+          if (-not (Test-Path $key)) { New-Item -Path $key | Out-Null }
+          $shell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          New-ItemProperty -Path $key -Name DefaultShell -Value $shell -PropertyType String -Force | Out-Null
+          cargo test --locked -p tasty-net-demo --features embedded-ssh --test ssh_exec_sshd -- --exact port_discovery_reads_the_same_record_on_both_backends_under_the_windows_shell
       # The mobile combination: the embedded backend without the system one.
       - name: embedded SSH backend alone
         run: |
