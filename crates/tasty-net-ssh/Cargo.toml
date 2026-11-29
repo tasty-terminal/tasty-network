@@ -11,11 +11,12 @@ publish = false
 [features]
 # The SSH backend feature contract (docs/design/ssh-backends.md "feature 계약"). system-ssh is
 # the system ssh backend in src/system/; a build without any backend stops with compile_error!.
-# embedded-ssh is the in-process backend in src/embedded/. It is not in the defaults until the
-# embedded fallback criterion is met (docs/design/done-criteria.md "내장 폴백 활성 기준").
+# embedded-ssh is the in-process backend in src/embedded/, and SFTP over either backend. It is
+# not in the defaults until the embedded fallback criterion is met (docs/design/done-criteria.md
+# "내장 폴백 활성 기준").
 default = ["system-ssh"]
 system-ssh = ["dep:mio", "dep:windows-sys"]
-embedded-ssh = ["dep:russh", "dep:tokio", "dep:ring", "dep:base64"]
+embedded-ssh = ["dep:russh", "dep:russh-sftp", "dep:tokio", "dep:ring", "dep:base64"]
 
 [dependencies]
 tracing = "0.1"
@@ -23,6 +24,10 @@ tracing = "0.1"
 # does the connection, the cryptography and the channels with ring; the OpenSSH port below reads
 # the configuration and known_hosts.
 russh = { version = "=0.65.4", default-features = false, features = ["ring", "rsa"], optional = true }
+# The SFTP client of both backends over the embedded-ssh build (docs/design/ssh-backends.md
+# "의존 사실"): it takes any AsyncRead + AsyncWrite stream (the embedded backend's subsystem
+# channel, the system backend's `ssh -s` child) and does not depend on russh.
+russh-sftp = { version = "=4.0.0", optional = true }
 # Not optional: a build of either backend refuses an ssh.overrides keyword OpenSSH does not know
 # from the port's keyword table (docs/design/ssh-backends.md "옵션 적용 순서"). The system backend
 # uses that table only.

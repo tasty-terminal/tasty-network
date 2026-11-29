@@ -58,7 +58,7 @@
 - `tasty-net-ssh-config`는 feature가 없다. `std::process`를 쓰지 않는다.
 - `tasty-net-ssh`는 `tasty-net-ssh-config`를 feature와 상관없이 일반 의존으로 둔다(conductor M4 Gate 4 판단 답). 시스템 전용 빌드도 `ssh.overrides`의 모르는 지시어를 그 크레이트의 지시어 목록(`keywords::known_keywords`)으로 설정 단계에서 거절하기 위해서다([옵션 적용 순서](#옵션-적용-순서)). 시스템 백엔드는 지시어 목록만 쓰고, 설정·known_hosts 해석은 `embedded-ssh` 빌드만 쓴다. 그래서 시스템 전용 빌드의 의존 그래프에 `tasty-net-ssh-config`와 그 의존 `sha1`·`hmac`·`base64`와 그 아래 `digest`·`block-buffer`·`crypto-common`·`hybrid-array`·`typenum`·`ctutils`·`cmov`·`cpufeatures`·`cfg-if`가 더해진다. 모두 내장 조합의 그래프에 이미 있던 판이다.
 - 이 단계가 내장 백엔드 작업과 같은 커밋 묶음에서 들어간다. 그 전에 `embedded-ssh`라는 이름의 빈 feature를 만들지 않는다. 빈 feature를 두면 `--no-default-features --features embedded-ssh`가 백엔드 없는 ssh 크레이트가 되어 `compile_error!` 계약과 어긋난다.
-- 내장 백엔드 첫 커밋 묶음(터널·포트 발견·호스트 키·인증, exec·SFTP 전)의 실제 의존: `embedded-ssh = ["dep:russh", "dep:tokio", "dep:ring", "dep:base64"]`(`tasty-net-ssh-config`는 위처럼 일반 의존). `russh-sftp`는 SFTP가 들어가는 커밋에서 더한다. 직접 의존 `ring`(`=0.17.14`)은 `accept-new`가 기록하는 해시 이름의 HMAC-SHA1(`hostfile.c`의 `host_hash`)에, `base64`(`=0.23.1`)는 기록하는 줄의 키 blob에 쓴다. 두 판 모두 그래프에 이미 있던 판이다. demo도 같은 이름의 feature(`["tasty-net-ssh/embedded-ssh", "tasty-net-transport/embedded-ssh"]`)를 둔다.
+- 내장 백엔드 첫 커밋 묶음(터널·포트 발견·호스트 키·인증, exec·SFTP 전)의 실제 의존: `embedded-ssh = ["dep:russh", "dep:tokio", "dep:ring", "dep:base64"]`(`tasty-net-ssh-config`는 위처럼 일반 의존). SFTP 읽기(conductor M4 2단계 step S4)에서 `russh-sftp` `=4.0.0`을 더해 `embedded-ssh = ["dep:russh", "dep:russh-sftp", "dep:tokio", "dep:ring", "dep:base64"]`가 됐다. 직접 의존 `ring`(`=0.17.14`)은 `accept-new`가 기록하는 해시 이름의 HMAC-SHA1(`hostfile.c`의 `host_hash`)에, `base64`(`=0.23.1`)는 기록하는 줄의 키 blob에 쓴다. 두 판 모두 그래프에 이미 있던 판이다. demo도 같은 이름의 feature(`["tasty-net-ssh/embedded-ssh", "tasty-net-transport/embedded-ssh"]`)를 둔다.
 
 ### `ssh`가 꺼진 transport에서 사라지는 것
 
@@ -675,22 +675,23 @@ OpenSSH 10.6p2의 `keywords[]`(`readconf.c:178`–`:325`)에는 132개 항목이
 
 ## 의존 사실
 
-2026-11-27에 crates.io와 배포 소스로 확인했다.
+2026-11-27에 crates.io와 배포 소스로 확인했다. `russh-sftp`와 그 간접 의존은 2026-11-29에 Cargo 레지스트리의 고정판 소스와 색인(`pubtime`)으로 다시 확인했다.
 
 | 의존 | 판·게시일 | 라이선스 | 확인한 사실 |
 |---|---|---|---|
 | `russh` | 0.65.4(2026-11-21) | Apache-2.0 | `rust-version = "1.89"`(workspace와 같다). 이미 `tasty-net-demo`의 dev 의존이다(`Cargo.lock`). 기본 feature는 `flate2`·`aws-lc-rs`·`rsa`이고 `ring`도 `aws-lc-rs`도 없으면 `compile_error!`. `rsa`를 끄면 RSA 키 읽기·인증이 cfg로 빠진다(`keys/format/mod.rs:34`·`:74`·`:100`). 일반 의존 tokio의 feature에 `process`가 없다(`process`는 dev 의존에만). host-bound 인증이 없다 |
-| `russh-sftp` | 4.0.0(2026-11-21). 앞 판 3.0.1(2026-09-28), 3.0.0, 2.4.0 | Apache-2.0 | russh에 의존하지 않는다(russh는 dev 의존 0.65.1). `SftpSession::new(stream)`이 아무 `AsyncRead + AsyncWrite`를 받는다. SFTP 프로토콜 판 3(`protocol/mod.rs:78`, OpenSSH `sftp-server`가 쓰는 판). tokio feature는 `io-util`·`rt`·`sync`·`time`·`macros`(`process` 없음). `rust-version`을 적지 않았다(edition 2021) |
+| `russh-sftp` | `=4.0.0`(2026-11-21). 앞 판 3.0.1(2026-09-28), 3.0.0, 2.4.0 | Apache-2.0 | russh에 의존하지 않는다(russh는 dev 의존 0.65.1). `SftpSession::new_with_config(stream, Config)`(`client/session.rs:47`)가 아무 `AsyncRead + AsyncWrite + Unpin + Send` 스트림을 받는다. SFTP 프로토콜 판 3(`protocol/mod.rs:78`, OpenSSH `sftp-server`가 쓰는 판). tokio feature는 `io-util`·`rt`·`sync`·`time`·`macros`(`default-features = false`, `process` 없음), tokio-util은 `rt`만. `rust-version`을 적지 않았다(edition 2021). 서버 확장은 판 협상의 확장 목록으로 켠다: `posix_rename`(`posix-rename@openssh.com` 판 1이 없으면 보내지 않고 `Ok(false)`, `:279`), `fs_info`(`statvfs@openssh.com` 판 2, 없으면 `Ok(None)`), `hardlink`·`fsync`·`expand_path`도 같다. 원시 요청 `RawSftpSession::extended(request, data)`(`client/rawsession.rs:817`)도 공개다. 받는 쪽 작업은 `tokio::spawn`으로 띄우므로 런타임 안에서 만든다(`client/runtime.rs`) |
 | `ssh-key` | `=0.7.0-rc.12`(russh가 정확한 판으로 고정) | Apache-2.0 OR MIT | 위험: 정식판 전의 후보 판이 정확한 판으로 고정돼 있다. 정식판이 나오면 russh 판과 함께 올린다. `Certificate::validate_at`은 CA 지문·서명·시각만 본다(1단계는 호스트 인증서를 쓰지 않으므로 이 함수를 쓰지 않는다) |
 | `rsa` | 0.10.0(2026-11-08) | MIT OR Apache-2.0 | russh `rsa` feature가 들인다. 이 레포 그래프에 새로 든 것은 이것과 아래 둘이다(`Cargo.lock` 대조). `cargo audit`(2026-11-28)에서 이 판에 걸린 공지는 없다 |
 | `pkcs1` | 0.8.0(2026-11-02) | Apache-2.0 OR MIT | `rsa`의 의존 |
 | `crypto-primes` | 0.7.2(2026-06-10) | Apache-2.0 OR MIT | `rsa`의 의존 |
+| russh-sftp의 새 간접 의존 | `dashmap` 6.2.1(2026-05-17)·`crossbeam-utils` 0.8.23(2026-09-05)·`hashbrown` 0.14.5(2024-04-28, 그래프의 0.17.2와 두 판)·`lock_api` 0.4.14·`parking_lot_core` 0.9.12(2025-10-03)·`scopeguard` 1.2.0·`smallvec` 1.16.5(2026-11-06)·`serde_bytes` 0.11.19(2025-09-15)·`tokio-util` 0.7.20(2026-10-09)·`jiff`·`jiff-core`·`jiff-static` 1.0.0(2026-11-15). 빌드에 들지 않는 target 전용: `gloo-timers` 0.4.1(wasm32)·`portable-atomic` 1.15.0·`portable-atomic-util` 0.2.8(포인터 atomic이 없는 target)·`redox_syscall` 0.5.18(redox) | MIT, MIT OR Apache-2.0, Unlicense OR MIT | 게시일은 crates.io 색인의 `pubtime`이다. 판마다 그 요구를 채우는 판 가운데 2주 규칙을 넘긴 판을 잠갔다(`smallvec`은 1.16.6 대신 1.16.5). `jiff` 계열은 russh-sftp의 `^1.0.0`을 채우는 가장 앞 판이 1.0.0이고 2026-11-29에 2주가 된다 |
 | `russh-config` | 0.65.3 | Apache-2.0 | 쓰지 않는다. `Match`·`Include`가 없고, 줄을 첫 공백으로만 나누고, 모르는 지시어를 로그만 남기고 넘기고, `ProxyCommand`를 `tokio::process`로 실행한다 |
 | `curve25519-dalek` | 5.1.0(2026-11-29). 앞 판 5.0.0(2026-07-06) | BSD-3-Clause | `russh`와 `ed25519-dalek` 3.0.0이 들인다. 5.0.0의 AVX-512 IFMA 백엔드 공지 RUSTSEC-2026-0620(해결 5.1.0 이상) 때문에 `Cargo.lock`만 올렸다. 일반 의존 목록(이 레포 `Cargo.lock`의 그 항목 dependencies)과 `rust-version = "1.85.0"`은 5.0.0과 같고, 5.1.0은 개발 의존 `hex-literal` 1을 더했다. 아래 게시 2주 규칙의 예외다: 보안 공지를 고친 판은 2주를 기다리지 않는다(게시 하루 뒤에 올렸다). 판·게시일·라이선스는 2026-11-30에 레지스트리 색인과 배포 소스(`Cargo.toml`·`LICENSE`·`CHANGELOG.md`)로 확인했다. 올린 뒤 `cargo audit`(2026-11-30): 취약점 공지 0건(대조: 259개 의존을 1589개 공지와 대조), 허용된 경고 2건(`basic-toml` 0.1.10 RUSTSEC-2026-0374, `chrono` 0.4.45 RUSTSEC-2026-0543, 둘 다 유지보수 중단) |
 
 - 암호 백엔드는 `ring`이다. quinn·rustls가 이미 쓰므로 C 빌드 조건이 하나다([P2P](p2p.md#외부-의존과-고정)).
 - 보안 패치: CI의 `audit` 잡이 `cargo-audit` 0.23.0(2026-11-10)으로 `cargo audit`를 돌린다([CI](../dev-guide/ci.md)). russh·russh-sftp·ssh-key의 보안 공지가 나오면 판을 올린다. 2026-11-28 결과: 취약점 공지 0건(대조: 218개 의존을 1571개 공지와 대조), 허용된 경고 1건(`chrono` 0.4.45 유지보수 중단 RUSTSEC-2026-0543, `russh-util`이 들이고 이 작업 전 `Cargo.lock`에도 있었다).
-- 게시 2주 규칙: `russh` 0.65.4는 2026-11-21 게시로, 내장 백엔드 첫 커밋 묶음(2026-11-28) 때 2주가 되지 않았다. 이 판을 그대로 둔다(결정됨). 태그가 2026-12-05 전이면 판 커밋에서 다시 정한다(아래 [후속 작업](#후속-작업과-미정)).
+- 게시 2주 규칙: `russh` 0.65.4는 2026-11-21 게시로, 내장 백엔드 첫 커밋 묶음(2026-11-28) 때 2주가 되지 않았다. 이 판을 그대로 둔다(결정됨). 태그가 2026-12-05 전이면 판 커밋에서 다시 정한다(아래 [후속 작업](#후속-작업과-미정)). `russh-sftp` 4.0.0(2026-11-21)도 russh 0.65.4와 함께 게시된 짝이라 같은 규칙으로 둔다(결정됨, conductor M4 2단계 D13 (가)).
 
 ## 시험의 자리
 
