@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::exec::{ExecError, ExecOptions, ExecStream, ExitStatus};
+use crate::exec::{ExecError, ExecEvent, ExecOptions, ExecStream, ExitStatus};
 use crate::settings::{SshSettings, Value};
 use crate::{SshCancel, SshConnector, SshLauncher, SshTarget};
 
@@ -376,6 +376,114 @@ fn the_deadline_and_a_cancel_hold_while_a_descendant_keeps_the_pipes() {
 }
 
 #[test]
+fn a_zero_grace_still_ends_while_a_quiet_descendant_keeps_the_pipes() {
+    // The `sleep` keeps both pipes open and writes nothing: once all `ssh` wrote was read,
+    // the exec ends without their end.
+    const HELD: &str = "printf x; sleep 8 & exit 0";
+    let fake = FakeSsh::new("quiet", Probe::Knows);
+    let c = fake.connector(&[("discovery.stderr_grace", Value::Duration(Duration::ZERO))]);
+    let started = Instant::now();
+    let out = run(&c, HELD);
+    assert_eq!(out.status, ExitStatus::Code(0));
+    assert_eq!(out.stdout, b"x");
+    // Against the `sleep`: the exec did not wait for the pipes' end.
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn output_that_goes_on_after_ssh_exited_is_waited_for_within_the_deadline() {
+    // A descendant writes on stderr after `ssh` exited and leaves stdout to end with `ssh`.
+    // The two runs differ only in how often it writes: faster than a read gives up
+    // (`discovery.poll_max`), nothing tells its output from what `ssh` left before a read
+    // after the exit finds stderr empty, so the exec takes the output on to its deadline;
+    // slower, a read finds it empty and the exec ends.
+    // `poll_max` at its largest, so writes 10 ms apart stay well inside a read's timeout
+    // under load.
+    let poll_max = Duration::from_secs(1);
+    let window = Duration::from_secs(3);
+    let fake = FakeSsh::new("on", Probe::Knows);
+    let c = fake.connector(&[
+        ("discovery.stderr_grace", Value::Duration(Duration::ZERO)),
+        ("discovery.poll_max", Value::Duration(poll_max)),
+    ]);
+    // The options check runs once per connector and is kept: neither measured run has it.
+    assert_eq!(run(&c, "exit 0").status, ExitStatus::Code(0));
+    assert_eq!(fake.probes().len(), 1);
+    // The descendant marks `Z` once `ssh` (the fake's shell) is gone, waiting for that at
+    // most 500 times 10 ms and writing nothing if it is still there, then writes `times`
+    // times, each `nap` apart: long enough to pass the window and no longer.
+    let writer = |nap: &str, times: u32| {
+        format!(
+            "printf x; p=$$; (j=0; while kill -0 $p 2>/dev/null && [ $j -lt 500 ]; do \
+             sleep 0.01; j=$((j+1)); done; kill -0 $p 2>/dev/null && exit 0; printf Z >&2; \
+             i=0; while [ $i -lt {times} ]; do printf y >&2; sleep {nap}; i=$((i+1)); done) \
+             >/dev/null & exit 0"
+        )
+    };
+    let options = |started: Instant| ExecOptions {
+        close_stdin: true,
+        deadline: Some(started + window),
+        ..ExecOptions::default()
+    };
+
+    let started = Instant::now();
+    let mut exec = c
+        .exec(&target(), &writer("0.01", 400), options(started))
+        .expect("exec");
+    // Read the output here with a bound on each wait; a failure drops the exec, which
+    // cancels it.
+    let (mut stderr, mut late) = (Vec::new(), 0);
+    let ended = loop {
+        let left = BOUND.saturating_sub(started.elapsed());
+        match exec.next_event(Some(left)) {
+            Ok(Some(ExecEvent::Stderr(data))) => {
+                if started.elapsed() > window / 2 {
+                    late += data.len();
+                }
+                stderr.extend_from_slice(&data);
+            }
+            Ok(Some(ExecEvent::Stdout(_))) => {}
+            Ok(Some(ExecEvent::Exit(status))) => panic!("the exec ended as {status:?}"),
+            Ok(None) => panic!("no end within {BOUND:?}"),
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(ended, ExecError::TimedOut);
+    // The output came after `ssh` was gone and still came well past the exit (where a
+    // reader that gave up after two timeouts would have ended it), up to the deadline.
+    assert!(
+        stderr.starts_with(b"Z"),
+        "{:?}",
+        String::from_utf8_lossy(&stderr)
+    );
+    assert!(
+        late >= 20,
+        "{late} bytes of stderr in the second half of the window"
+    );
+    assert!(started.elapsed() >= window);
+
+    // Against: the same descendant, writing every 2 s, past `poll_max`.
+    let started = Instant::now();
+    let out = c
+        .exec(&target(), &writer("2", 2), options(started))
+        .expect("exec")
+        .wait_with_output(Some(BOUND))
+        .expect("the end");
+    assert_eq!(out.status, ExitStatus::Code(0));
+    assert_eq!(out.stdout, b"x");
+    assert!(started.elapsed() < window, "{:?}", started.elapsed());
+    assert_eq!(
+        fake.probes().len(),
+        1,
+        "no measured run checked the options"
+    );
+}
+
+#[test]
 fn an_ssh_before_8_7_runs_without_the_session_type_once() {
     let old = FakeSsh::new("old", Probe::Refuses);
     let c = old.connector(&[]);
@@ -422,4 +530,254 @@ fn an_ssh_before_8_7_runs_without_the_session_type_once() {
         && r.contains("ForkAfterAuthentication=no")
         && r.contains("StdinNull=no")
         && r.contains("RequestTTY=no")));
+}
+
+#[test]
+fn what_ssh_wrote_before_it_exited_comes_back_whatever_the_grace() {
+    // A pipe still holds up to its size of what `ssh` wrote when it exits; a quick look at
+    // the exit (`discovery.poll_min`/`poll_max` of 1 ms) and execs side by side, more threads
+    // than the machine runs at once, make it likely that a reader has not read it yet.
+    const BYTES: usize = 256 * 1024;
+    const THREADS: usize = 32;
+    const RUNS: usize = 10;
+    let fake = FakeSsh::new("drain", Probe::Knows);
+    let fast = [
+        (
+            "discovery.poll_min",
+            Value::Duration(Duration::from_millis(1)),
+        ),
+        (
+            "discovery.poll_max",
+            Value::Duration(Duration::from_millis(1)),
+        ),
+    ];
+    let zero = [
+        fast[0],
+        fast[1],
+        ("discovery.stderr_grace", Value::Duration(Duration::ZERO)),
+    ];
+    let mut short = Vec::new();
+    let mut total = 0;
+    for (grace, settings) in [("0 ms", &zero[..]), ("default", &fast[..])] {
+        let c = fake.connector(settings);
+        for (name, redirect) in [("stdout", ""), ("stderr", " >&2")] {
+            let command = format!("head -c {BYTES} /dev/zero{redirect}");
+            std::thread::scope(|s| {
+                let runs: Vec<_> = (0..THREADS)
+                    .map(|t| {
+                        let (c, command) = (&c, &command);
+                        s.spawn(move || {
+                            let mut short = Vec::new();
+                            for i in 0..RUNS {
+                                let out = run(c, command);
+                                assert_eq!(out.status, ExitStatus::Code(0), "{grace} {name}");
+                                let got = if redirect.is_empty() {
+                                    out.stdout.len()
+                                } else {
+                                    out.stderr.len()
+                                };
+                                if got != BYTES {
+                                    short.push(format!("{grace} {name} {t}/{i}: {got}"));
+                                }
+                            }
+                            short
+                        })
+                    })
+                    .collect();
+                for r in runs {
+                    short.extend(r.join().expect("a thread"));
+                }
+            });
+            total += THREADS * RUNS;
+        }
+    }
+    assert!(
+        short.is_empty(),
+        "{} of {total} runs short of {BYTES} bytes: {short:?}",
+        short.len(),
+    );
+}
+
+/// A child that already ended, for the parts that need one.
+fn ended_child() -> std::sync::Arc<super::Running> {
+    let mut child = std::process::Command::new("true").spawn().expect("true");
+    child.wait().expect("wait");
+    std::sync::Arc::new(super::Running {
+        child: std::sync::Mutex::new(child),
+        killed: std::sync::atomic::AtomicBool::new(false),
+    })
+}
+
+/// The app side of an exec over `state` alone.
+struct NoControl;
+
+impl crate::exec::ExecControl for NoControl {
+    fn write(&self, _data: &[u8]) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn close_stdin(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn close(&self) {}
+}
+
+/// The waiting thread's part after the exit, over `flow`.
+fn wait_pipes(flow: super::Flow, deadline: Option<Instant>) -> (bool, crate::exec::SshExec) {
+    let state = crate::exec::ExecState::new(1024);
+    let (_done, readers_done) = std::sync::mpsc::channel();
+    let watch = super::Watch {
+        running: ended_child(),
+        state: std::sync::Arc::clone(&state),
+        tail: std::sync::Arc::new(std::sync::Mutex::new(super::Tail {
+            bytes: std::collections::VecDeque::new(),
+            limit: 64,
+        })),
+        flow: std::sync::Arc::new(flow),
+        readers_done,
+        deadline,
+        cancel: None,
+        poll_min: Duration::from_millis(1),
+        poll_max: Duration::from_millis(1),
+        grace: Duration::ZERO,
+    };
+    let goes_on = watch.wait_pipes();
+    let exec = crate::exec::SshExec::new(
+        state,
+        std::sync::Arc::new(NoControl),
+        crate::SshBackendKind::System,
+    );
+    (goes_on, exec)
+}
+
+#[test]
+fn pipes_seen_closed_after_the_deadline_end_the_exec_as_timed_out() {
+    let closed = || {
+        let flow = super::Flow::default();
+        flow.stdout.closed.store(true, Ordering::Release);
+        flow.stderr.closed.store(true, Ordering::Release);
+        flow
+    };
+    // The waiting thread looks only after the deadline (it slept past it).
+    let (goes_on, mut exec) = wait_pipes(closed(), Some(Instant::now()));
+    assert!(!goes_on);
+    assert_eq!(exec.wait(Some(BOUND)), Err(ExecError::TimedOut));
+    // Against: before the deadline the same pipes end the wait.
+    let (goes_on, _exec) = wait_pipes(closed(), Some(Instant::now() + BOUND));
+    assert!(goes_on);
+}
+
+/// A pipe end that counts its reads.
+struct Counted {
+    inner: std::os::unix::net::UnixStream,
+    reads: std::sync::Arc<AtomicUsize>,
+}
+
+impl std::io::Read for Counted {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.inner.read(buf)
+    }
+}
+
+impl super::OutputRead for Counted {
+    fn settle(&self) -> std::io::Result<()> {
+        super::OutputRead::settle(&self.inner)
+    }
+}
+
+/// How many reads a reader makes in `span` on a pipe a descendant holds and writes nothing
+/// on, with a read timeout of 1 ms, after the exit and with the exec `ended` or not.
+fn reads_on_a_quiet_pipe(ended: bool, span: Duration) -> usize {
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().expect("pair");
+    ours.set_read_timeout(Some(Duration::from_millis(1)))
+        .expect("timeout");
+    let state = crate::exec::ExecState::new(1024);
+    if ended {
+        state.fail(ExecError::Cancelled);
+    }
+    let flow = std::sync::Arc::new(super::Flow::default());
+    flow.exited.store(true, Ordering::Release);
+    let (done, _readers_done) = std::sync::mpsc::channel();
+    let reader = super::Reader {
+        stream: ExecStream::Stdout,
+        state,
+        running: ended_child(),
+        tail: None,
+        flow,
+        done,
+    };
+    let reads = std::sync::Arc::new(AtomicUsize::new(0));
+    let pipe = Counted {
+        inner: ours,
+        reads: std::sync::Arc::clone(&reads),
+    };
+    let thread = std::thread::spawn(move || reader.run(Box::new(pipe)));
+    std::thread::sleep(span);
+    let seen = reads.load(Ordering::Relaxed);
+    drop(theirs);
+    thread.join().expect("the reader");
+    seen
+}
+
+#[test]
+fn a_reader_past_the_exec_end_sleeps_in_its_read() {
+    let span = Duration::from_millis(300);
+    let past = reads_on_a_quiet_pipe(true, span);
+    // Against: while the exec goes on, each timeout is a new read.
+    let running = reads_on_a_quiet_pipe(false, span);
+    assert!(running > 20, "{running} reads while the exec goes on");
+    assert!(past <= 3, "{past} reads past the end (against {running})");
+}
+
+#[test]
+fn an_end_the_waiting_thread_sees_came_before_the_time_it_judges_by() {
+    // A reader closes its pipe at a known time while the waiting thread looks on and on: a
+    // look that sees the end must hold a time no earlier than it, or a deadline between the
+    // two would let an end after the deadline pass as one before it.
+    const TRIES: usize = 2000;
+    let mut early = 0;
+    for _ in 0..TRIES {
+        let flow = std::sync::Arc::new(super::Flow::default());
+        flow.stdout.closed.store(true, Ordering::Release);
+        let closer = {
+            let flow = std::sync::Arc::clone(&flow);
+            std::thread::spawn(move || {
+                let at = Instant::now();
+                flow.stderr.closed.store(true, Ordering::Release);
+                at
+            })
+        };
+        let look = loop {
+            let look = flow.look();
+            if look.closed {
+                break look;
+            }
+        };
+        if look.now < closer.join().expect("the closer") {
+            early += 1;
+        }
+    }
+    assert_eq!(
+        early, 0,
+        "{early} of {TRIES} looks saw the end with an earlier time"
+    );
+}
+
+#[test]
+fn a_quiet_time_stands_only_up_to_its_byte_sample() {
+    let ms = Duration::from_millis;
+    let start = Instant::now();
+    let mut quiet = super::Quiet::new((0, 0), start);
+    // The counts read 49 ms in, the time after them 51 ms in (the waiting thread was put aside
+    // between, while a reader may have counted a byte): quiet for 49 ms, not 51.
+    assert_eq!(quiet.sample((0, 0), start + ms(49), start + ms(51)), ms(49));
+    // A change starts it again at the time after the sample.
+    assert_eq!(
+        quiet.sample((0, 1), start + ms(60), start + ms(62)),
+        Duration::ZERO
+    );
+    assert_eq!(
+        quiet.sample((0, 1), start + ms(100), start + ms(101)),
+        ms(38)
+    );
 }
