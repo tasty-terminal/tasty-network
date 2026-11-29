@@ -74,6 +74,7 @@ write_config() {
         echo "PubkeyAuthentication yes"
         echo "PasswordAuthentication no"
         echo "KbdInteractiveAuthentication no"
+        echo "AcceptEnv TASTY_EXEC_*"
         case "$os" in
             MINGW* | MSYS* | CYGWIN*) ;;
             *)

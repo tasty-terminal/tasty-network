@@ -480,6 +480,8 @@ fn sshd_config(dir: &Path, port: u16, penalties: bool) -> String {
         "PubkeyAuthentication yes".into(),
         "PasswordAuthentication no".into(),
         "KbdInteractiveAuthentication no".into(),
+        // The `env` names of the exec tests, as the test-only Rust server takes them.
+        format!("AcceptEnv {}*", super::russh_server::ACCEPT_ENV),
     ];
     if cfg!(unix) {
         lines.push(format!("PidFile {}", q("sshd.pid")));
