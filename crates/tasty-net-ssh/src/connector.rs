@@ -524,6 +524,38 @@ impl SshConnector {
         }
     }
 
+    /// Opens an SFTP session to `target` on the backend [`Self::select`] chooses, resolved for
+    /// the SFTP purpose (docs/design/ssh-backends.md "공개 API"): the embedded backend opens a
+    /// `subsystem sftp` channel on a shared session, the system one runs `ssh -s … sftp`. Both
+    /// run russh-sftp under the `sftp.*` settings. The open stops at the calling thread's
+    /// cancel ([`crate::SshCancelScope`]).
+    ///
+    /// The embedded backend's version exchange ends within `sftp.request_timeout`. The system
+    /// backend's has no bound of its own, since `ssh` connects and authenticates in it: when
+    /// the server took the subsystem but never answers `SSH_FXP_INIT`, or a question of `ssh`
+    /// (host key, passphrase) is never answered, the open ends only when the child ends or
+    /// the open is cancelled. A caller that needs a bound holds an `SshCancelScope` and
+    /// cancels it.
+    #[cfg(feature = "embedded-ssh")]
+    pub fn sftp(&self, target: &SshTarget) -> Result<crate::SftpClient, crate::SftpError> {
+        let selected = self.select(target)?;
+        match (selected.backend, selected.program()) {
+            #[cfg(feature = "system-ssh")]
+            (Some(SshBackendKind::System), Some(program)) => crate::system::sftp::sftp(
+                &self.launcher.with_program(program),
+                &self.embedded,
+                target,
+                selected.clone(),
+            ),
+            (Some(SshBackendKind::Embedded), _) => {
+                crate::embedded::sftp::sftp(self.embedded_ctx(), target, selected.clone())
+            }
+            _ => Err(crate::SftpError::Backend(SshBackendError::NotFound {
+                searched: Vec::new(),
+            })),
+        }
+    }
+
     /// The settings query: every setting with its value and source, the backend choice for
     /// `target` (or for the launcher's program), and the resolver's diagnostics for `purpose`.
     /// It does not connect and runs no other program.

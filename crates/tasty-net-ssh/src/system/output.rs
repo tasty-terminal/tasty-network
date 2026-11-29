@@ -1,8 +1,8 @@
 //! The output ends of a system `ssh` child and their reading (docs/design/ssh-backends.md, the
 //! system exec paragraph): this side's end of the child's stdout and of its stderr, read with
 //! a timeout, and the reading that tells when all `ssh` wrote before it exited was read
-//! although a descendant still holds the other end. The system exec (`system/exec.rs`) reads
-//! its child's outputs with these.
+//! although a descendant still holds the other end. The system exec (`system/exec.rs`) and
+//! the system SFTP (`system/sftp.rs`) read their child's outputs with these.
 
 use std::io::{self, Read};
 use std::process::Stdio;
@@ -235,7 +235,7 @@ pub(crate) trait OutputSink {
     fn ended(&self) -> bool;
     /// A read failed with what is not the pipe's end: what is left in it is lost.
     fn failed(&self, e: io::Error);
-    /// The feature, for the log (`exec`).
+    /// The feature, for the log (`exec`, `sftp`).
     fn feature(&self) -> &'static str;
 }
 

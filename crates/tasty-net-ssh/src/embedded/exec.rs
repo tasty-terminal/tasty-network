@@ -31,7 +31,7 @@ use super::session::{
 use super::{Bounded, Ctx, Paused, Runtime, blocking, run_blocking, within};
 
 /// The data type code of stderr in `SSH_MSG_CHANNEL_EXTENDED_DATA` (RFC 4254 5.2).
-const SSH_EXTENDED_DATA_STDERR: u32 = 1;
+pub(super) const SSH_EXTENDED_DATA_STDERR: u32 = 1;
 
 /// Starts `command` on a `session` channel of the session for `target` (an open one with the
 /// same key, or a new one). The resolution, the connection and the channel open stop at the
@@ -438,7 +438,7 @@ async fn next(read: &mut ChannelReadHalf, stop: &Notify, timer: &ChannelTimer) -
 
 /// The name of an `exit-signal` without `SIG`, as RFC 4254 6.10 sends it (russh's own
 /// `Sig::name` is not public in 0.65.4).
-fn signal_text(sig: Sig) -> String {
+pub(super) fn signal_text(sig: Sig) -> String {
     match sig {
         Sig::ABRT => "ABRT".into(),
         Sig::ALRM => "ALRM".into(),

@@ -50,7 +50,7 @@ impl Purpose<'_> {
 }
 
 /// The subsystem name of SFTP (`sftp.c` runs `ssh -s <target> sftp`).
-const SFTP_SUBSYSTEM: &str = "sftp";
+pub(crate) const SFTP_SUBSYSTEM: &str = "sftp";
 
 /// The resolutions of one purpose: the jump hosts (first hop first) and the destination.
 #[derive(Debug)]

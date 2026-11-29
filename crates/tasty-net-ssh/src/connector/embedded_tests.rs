@@ -280,6 +280,32 @@ fn an_exec_channel_takes_a_session_command_limit_over_the_session_one() {
 }
 
 #[test]
+fn an_sftp_channel_takes_a_session_subsystem_sftp_limit_over_the_session_one() {
+    use crate::embedded::session::subsystem_timeouts;
+    let list = |text: &str| -> Vec<String> { text.split(' ').map(str::to_string).collect() };
+    let secs = std::time::Duration::from_secs;
+    for (text, own) in [
+        ("session=8 session:subsystem:sftp=1", Some(secs(1))),
+        ("session:subsystem:*=3 session=8", Some(secs(3))),
+        // The exec type is not the SFTP one.
+        ("session:command=1 session=8", Some(secs(8))),
+        ("session:subsystem:other=1", None),
+        // A `0` for the relabelled type keeps the `session` limit.
+        ("session=8 session:subsystem:sftp=0", Some(secs(8))),
+    ] {
+        assert_eq!(
+            subsystem_timeouts(&list(text), "sftp"),
+            (own, None),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        subsystem_timeouts(&list("global=5 session=8"), "sftp"),
+        (Some(secs(8)), Some(secs(5)))
+    );
+}
+
+#[test]
 fn only_messages_that_move_bytes_count_as_a_channel_use() {
     use crate::embedded::session::moves_bytes;
     use russh::ChannelMsg;

@@ -63,6 +63,8 @@ mod inspect;
 mod listener;
 mod prompt;
 pub mod settings;
+#[cfg(feature = "embedded-ssh")]
+mod sftp;
 #[cfg(feature = "system-ssh")]
 mod system;
 mod tunnel;
@@ -95,6 +97,8 @@ pub use settings::{
     BackendChoice, PORT_DISCOVERY_STEP_TIMEOUT, PORT_DISCOVERY_TOTAL_TIMEOUT, SSH_CONNECT_TIMEOUT,
     SshSettings,
 };
+#[cfg(feature = "embedded-ssh")]
+pub use sftp::{SftpClient, SftpEntry, SftpError, SftpFile, SftpFileKind, SftpMetadata};
 #[cfg(feature = "system-ssh")]
 pub use system::discovery::{detect_port_mode, discover_remote_port};
 #[cfg(feature = "system-ssh")]
@@ -171,57 +175,68 @@ pub(crate) fn push_common_opts(
 /// already set, and the first `-o SessionType` wins (docs/design/ssh-backends.md "옵션 적용
 /// 순서" 4).
 #[cfg(feature = "system-ssh")]
-pub(crate) fn push_opts(
-    args: &mut Vec<String>,
+pub(crate) fn push_opts<A>(
+    args: &mut Vec<A>,
     target: &SshTarget,
     verify: bool,
     forced: &[&str],
-    session: &[String],
+    session: &[A],
     settings: &SshSettings,
-) {
+) where
+    A: Clone + From<String> + for<'a> From<&'a str>,
+{
     args.push("-o".into());
     args.push("BatchMode=no".into());
     args.push("-o".into());
-    args.push(format!(
-        "{SERVER_ALIVE_INTERVAL_OPTION}={}",
-        settings.server_alive_interval().as_secs()
-    ));
+    args.push(
+        format!(
+            "{SERVER_ALIVE_INTERVAL_OPTION}={}",
+            settings.server_alive_interval().as_secs()
+        )
+        .into(),
+    );
     args.push("-o".into());
-    args.push(format!(
-        "{SERVER_ALIVE_COUNT_MAX_OPTION}={}",
-        settings.server_alive_count_max()
-    ));
+    args.push(
+        format!(
+            "{SERVER_ALIVE_COUNT_MAX_OPTION}={}",
+            settings.server_alive_count_max()
+        )
+        .into(),
+    );
     if verify {
         args.push("-o".into());
         args.push("StrictHostKeyChecking=accept-new".into());
     }
     for opt in forced {
         args.push("-o".into());
-        args.push((*opt).to_string());
+        args.push((*opt).into());
     }
     args.extend(session.iter().cloned());
     if let Some(p) = target.ssh_port {
         args.push("-p".into());
-        args.push(p.to_string());
+        args.push(p.to_string().into());
     }
     if let Some(identity) = &target.identity_file {
         args.push("-i".into());
-        args.push(expand_tilde(identity));
+        args.push(expand_tilde(identity).into());
     }
     for opt in &target.extra_options {
         args.push("-o".into());
-        args.push(opt.clone());
+        args.push(opt.as_str().into());
     }
     for opt in settings.overrides() {
         args.push("-o".into());
-        args.push(opt.clone());
+        args.push(opt.as_str().into());
     }
     // Last, so that the user's value wins (see above).
     args.push("-o".into());
-    args.push(format!(
-        "{CONNECT_TIMEOUT_OPTION}={}",
-        settings.connect_timeout().as_secs()
-    ));
+    args.push(
+        format!(
+            "{CONNECT_TIMEOUT_OPTION}={}",
+            settings.connect_timeout().as_secs()
+        )
+        .into(),
+    );
 }
 
 const CONNECT_TIMEOUT_OPTION: &str = "ConnectTimeout";
@@ -569,8 +584,10 @@ pub(crate) mod test_helper {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    const ENV: &str = "TASTY_NET_SSH_TEST_HELPER";
-    const ENTRY: &str = "test_helper::helper_entry";
+    /// The variable that holds the helper's mode, for a fake that runs the helper itself.
+    pub(crate) const ENV: &str = "TASTY_NET_SSH_TEST_HELPER";
+    /// The test that is the helper, for a fake that runs the helper itself.
+    pub(crate) const ENTRY: &str = "test_helper::helper_entry";
 
     /// The helper in `mode`:
     /// - `sleep` or `sleep:<secs>`: runs for 60 s (or `<secs>`).

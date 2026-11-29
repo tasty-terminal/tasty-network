@@ -40,9 +40,9 @@ ring = { version = "=0.17.14", optional = true }
 base64 = { version = "=0.23.1", default-features = false, features = ["alloc"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
-# The system backend's exec on Windows reads the child's stdout and stderr from overlapped named
-# pipes with a read timeout (src/system/output.rs), with no unsafe code here. The same version
-# tokio brings in.
+# The system backend's exec and SFTP on Windows read the child's stdout and stderr from
+# overlapped named pipes with a read timeout (src/system/output.rs), with no unsafe code here.
+# The same version tokio brings in.
 mio = { version = "1", default-features = false, features = ["os-ext"], optional = true }
 # The flags the child's end of each of those pipes is opened with (identification only to the
 # pipe's server), the version the other crates use.

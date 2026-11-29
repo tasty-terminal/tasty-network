@@ -2,6 +2,7 @@
 //! Every `ssh` child of this crate is created through a [`SpawnHook`].
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -229,6 +230,19 @@ impl SshLauncher {
         before: &[String],
         after: &[&str],
     ) -> Command {
+        self.command_with(&[], target, forced, &os_args(before), after)
+    }
+
+    /// [`Self::command`] with flags that are paths as the system has them (a path that is not
+    /// UTF-8 goes as it is).
+    #[cfg(feature = "embedded-ssh")]
+    pub(crate) fn command_os(
+        &self,
+        target: &SshTarget,
+        forced: &[&str],
+        before: &[OsString],
+        after: &[&str],
+    ) -> Command {
         self.command_with(&[], target, forced, before, after)
     }
 
@@ -241,7 +255,7 @@ impl SshLauncher {
         before: &[String],
         after: &[&str],
     ) -> Command {
-        self.command_with(&["-G"], target, forced, before, after)
+        self.command_with(&["-G"], target, forced, &os_args(before), after)
     }
 
     /// The same launcher running `program` (the file the backend choice found). Clones share
@@ -258,10 +272,10 @@ impl SshLauncher {
         first: &[&str],
         target: &SshTarget,
         forced: &[&str],
-        before: &[String],
+        before: &[OsString],
         after: &[&str],
     ) -> Command {
-        let mut args: Vec<String> = first.iter().map(|a| (*a).to_string()).collect();
+        let mut args: Vec<OsString> = first.iter().map(OsString::from).collect();
         push_opts(
             &mut args,
             target,
@@ -270,8 +284,8 @@ impl SshLauncher {
             before,
             &self.settings,
         );
-        args.push(target.destination.clone());
-        args.extend(after.iter().map(|a| (*a).to_string()));
+        args.push(target.destination.as_str().into());
+        args.extend(after.iter().map(OsString::from));
         let mut cmd = Command::new(&self.program);
         cmd.args(&args);
         // A GUI host (Windows subsystem, no console) runs this in process. Without
@@ -296,6 +310,11 @@ pub(crate) const NO_STDIN_NULL: &str = "StdinNull=no";
 
 /// The exit code `ssh` gives for its own errors (and for a remote command's 255).
 pub(crate) const SSH_OWN_EXIT_CODE: i32 = 255;
+
+/// Flags given as text, as the arguments of a child.
+fn os_args(flags: &[String]) -> Vec<OsString> {
+    flags.iter().map(OsString::from).collect()
+}
 
 /// Whether `stderr` is OpenSSH refusing one of the 8.7 option names of the check
 /// (`command-line: line 0: Bad configuration option: sessiontype`, OpenSSH before 8.7).

@@ -16,6 +16,7 @@ pub(crate) mod exec;
 pub(crate) mod hostkey;
 pub(crate) mod resolve;
 pub(crate) mod session;
+pub(crate) mod sftp;
 #[cfg(test)]
 pub(crate) mod test_server;
 pub(crate) mod tunnel;

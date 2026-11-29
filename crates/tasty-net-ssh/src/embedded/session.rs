@@ -1826,6 +1826,13 @@ impl ChannelTimer {
         Self::with_limits(own, global, Arc::clone(&session.used))
     }
 
+    /// The timer of a new `subsystem` channel named `name` (SFTP) of `session`, as
+    /// [`Self::command`] with the type OpenSSH relabels it to: [`subsystem_timeouts`].
+    pub(crate) fn subsystem(res: &Resolution, session: &Session, name: &str) -> Self {
+        let (own, global) = subsystem_timeouts(&res.options.channel_timeouts, name);
+        Self::with_limits(own, global, Arc::clone(&session.used))
+    }
+
     /// The timer of a new channel of type `kind` under the `ChannelTimeout` list `list`,
     /// whose session last carried something at `session`.
     pub(crate) fn new(list: &[String], kind: &str, session: Arc<LastUsed>) -> Self {
@@ -2026,6 +2033,9 @@ pub(crate) const SESSION_CHANNEL: &str = "session";
 /// The type OpenSSH relabels a `session` channel to once it sent the `exec` request
 /// (`clientloop.c` `client_session2_setup`).
 pub(crate) const SESSION_COMMAND_CHANNEL: &str = "session:command";
+/// The start of the type OpenSSH relabels a `session` channel to once it sent a `subsystem`
+/// request, followed by the subsystem's name (`session:subsystem:sftp`).
+pub(crate) const SESSION_SUBSYSTEM_CHANNEL: &str = "session:subsystem:";
 /// The `ChannelTimeout` type of the whole connection's timer (`channel_add_timeout`).
 const GLOBAL_TIMEOUT: &str = "global";
 /// The channel type of a tunnel's forwarded connection (`ssh -L`).
@@ -2054,8 +2064,24 @@ pub(crate) fn channel_timeouts(
 /// `channel_set_xtype`), the limit of the first entry matching that type when it is not `0`
 /// takes the place of the `session` one.
 pub(crate) fn command_timeouts(list: &[String]) -> (Option<Duration>, Option<Duration>) {
+    relabelled_timeouts(list, SESSION_COMMAND_CHANNEL)
+}
+
+/// The limits of a `subsystem` channel named `name`: as [`command_timeouts`] with the type
+/// `session:subsystem:<name>` OpenSSH relabels the channel to once it sent the `subsystem`
+/// request (`clientloop.c` `client_session2_setup`).
+pub(crate) fn subsystem_timeouts(
+    list: &[String],
+    name: &str,
+) -> (Option<Duration>, Option<Duration>) {
+    relabelled_timeouts(list, &format!("{SESSION_SUBSYSTEM_CHANNEL}{name}"))
+}
+
+/// The limits of a `session` channel OpenSSH relabels to `relabel`: the `session` ones, with
+/// the first entry matching `relabel` in the place of the own one when it is not `0`.
+fn relabelled_timeouts(list: &[String], relabel: &str) -> (Option<Duration>, Option<Duration>) {
     let (own, global) = channel_timeouts(list, SESSION_CHANNEL);
-    match first_match(list, SESSION_COMMAND_CHANNEL) {
+    match first_match(list, relabel) {
         Some(Some(relabelled)) => (Some(relabelled), global),
         _ => (own, global),
     }

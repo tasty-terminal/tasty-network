@@ -424,6 +424,42 @@ allow	crates/tasty-net-ssh/src/exec.rs	Code(0)	원격 명령 종료 코드 0은 
 allow	crates/tasty-net-ssh/src/exec.rs	Ok(0)	Read 계약: 읽은 바이트 0은 스트림 끝
 allow	crates/tasty-net-ssh/src/embedded/discovery.rs	Some(0)	원격 명령 종료 코드 0은 성공
 allow	crates/tasty-net-ssh/src/system/spawn.rs	const SSH_OWN_EXIT_CODE: i32 = 255	ssh 종료 코드 255는 ssh 자신의 오류(원격 명령의 255와 가를 수 없다)
+allow	crates/tasty-net-ssh/src/sftp.rs	const PERMISSION_BITS: u32 = 0o7777	형식: SFTP 모드의 권한 비트(set-user-ID·set-group-ID·sticky와 rwx 아홉), 그 위는 파일 종류
+allow	crates/tasty-net-ssh/src/sftp.rs	usize::MIN	0바이트 읽기는 파일 끝과 가를 수 없어 거절한다
+allow	crates/tasty-net-ssh/src/sftp.rs	unwrap_or(usize::MAX)	sftp.max_packet(최대 256 KiB)은 모든 플랫폼의 usize에 든다(변환 실패는 없다). 목록 스레드의 스택은 항목 수가 usize를 넘으면 타입 최대로 포화한다(목록 상한 안이라 생기지 않는다)
+allow	crates/tasty-net-ssh/src/sftp.rs	u64::MAX	판 협상 동안 russh-sftp 자체 요청 제한을 끈다(협상의 상한은 start가 sftp.request_timeout이나 스트림의 끝으로 따로 둔다)
+allow	crates/tasty-net-ssh/src/sftp.rs	u64::MIN	read는 파일 처음(자리 0)부터 읽고, 목록의 항목·바이트 수는 0에서 센다(목록이 돌지 않을 때 센 항목은 0)
+allow	crates/tasty-net-ssh/src/sftp.rs	const LISTING_STACK_PER_ENTRY: usize = 2048	점 항목을 빼는 스레드의 항목 하나 몫 스택: russh-sftp 반복자가 점 항목마다 자신을 다시 부르는 호출 하나(최적화하지 않은 빌드에서도 이보다 훨씬 작다)
+allow	crates/tasty-net-ssh/src/sftp.rs	const LISTING_STACK_BASE: usize = 256 * 1024	그 스레드의 항목 몫 밖 스택: 스레드의 시작과 모으기
+allow	crates/tasty-net-ssh/src/sftp.rs	max(1)	항목 없는 목록 답도 하나로 센다(빈 답이 끝없이 이어지지 않게)
+allow	crates/tasty-net-ssh/src/sftp.rs	u8::MIN	읽기 버퍼를 0으로 채운다(값이 아니라 초기화)
+allow	crates/tasty-net-ssh/src/sftp.rs	const SETTLE_LOOKS: u32 = 4	실패가 끝 기록을 기다리는 상한의 discovery.poll_max 걸음 수: 시스템 자식의 끝 감지, 감지 앞에 시작한 읽기, 감지 뒤 제한시간이 다 된 읽기, 기다리는 스레드의 차례와 로그 읽기(discovery.stderr_grace는 감지부터 두 읽기와 함께 흐른다)
+allow	crates/tasty-net-ssh/src/sftp/link.rs	const SSH_FXP_INIT: u8 = 1	와이어 형식: SFTP 패킷 종류 SSH_FXP_INIT 1(SFTP 판 3 초안)
+allow	crates/tasty-net-ssh/src/sftp/link.rs	const SSH_FXP_VERSION: u8 = 2	와이어 형식: SFTP 패킷 종류 SSH_FXP_VERSION 2
+allow	crates/tasty-net-ssh/src/sftp/link.rs	const SSH_FXP_READ: u8 = 5	와이어 형식: SFTP 패킷 종류 SSH_FXP_READ 5
+allow	crates/tasty-net-ssh/src/sftp/link.rs	const SSH_FXP_READDIR: u8 = 12	와이어 형식: SFTP 패킷 종류 SSH_FXP_READDIR 12
+allow	crates/tasty-net-ssh/src/sftp/link.rs	const SSH_FXP_STATUS: u8 = 101	와이어 형식: SFTP 패킷 종류 SSH_FXP_STATUS 101
+allow	crates/tasty-net-ssh/src/sftp/link.rs	const SSH_FXP_DATA: u8 = 103	와이어 형식: SFTP 패킷 종류 SSH_FXP_DATA 103
+allow	crates/tasty-net-ssh/src/sftp/link.rs	const SSH_FXP_NAME: u8 = 104	와이어 형식: SFTP 패킷 종류 SSH_FXP_NAME 104
+allow	crates/tasty-net-ssh/src/sftp/link.rs	const SSH_FX_OP_UNSUPPORTED: u32 = 8	와이어 형식: russh-sftp 4.0.0이 아는 마지막 상태 코드 SSH_FX_OP_UNSUPPORTED 8(그 뒤 코드는 SSH_FX_FAILURE로 읽는다)
+allow	crates/tasty-net-ssh/src/sftp/link.rs	const ASKED_PER_CONCURRENT_READ: usize = 64	답을 기다리는 요청 수의 상한, sftp.max_concurrent_reads 하나에 대한 배수: 그 수만큼의 파일이 미리 읽기를 모두 쥔 채 쉬는 경우와 곁의 다른 호출. 넘으면 스트림을 끝낸다
+allow	crates/tasty-net-ssh/src/sftp/link.rs	const KEEP_CODE_TIMEOUTS: u32 = 2	russh-sftp가 모르는 상태 코드를 그 호출을 위해 잡아 두는 sftp.request_timeout의 배수: 호출은 곧바로 꺼내고, 포기한 호출(쓰기가 끝난 뒤 그 시간 초과)은 꺼내지 않는다
+allow	crates/tasty-net-ssh/src/sftp/link.rs	const MAX_PACKET_PER_LISTED: u32 = 4	목록 하나의 항목 수 상한, 항목 하나에 대한 sftp.max_packet의 바이트(기본 65,536개, 가장 작은 값에서 8,192개). 점 항목을 빼는 재귀의 깊이도 이 수 안이다
+allow	crates/tasty-net-ssh/src/sftp/link.rs	const LISTED_PACKETS: u64 = 256	목록 하나가 받는 SSH_FXP_NAME 바이트의 상한, sftp.max_packet의 배수(기본 64 MiB): russh-sftp가 목록 끝까지 모아 둔다
+allow	crates/tasty-net-ssh/src/sftp/link.rs	usize::MIN	받은 조각을 넘긴 자리와 남은 바이트 수, 요청을 센 쓰기 바이트 수는 0에서 시작하고, 0은 남은 것이 없다는 뜻이다
+allow	crates/tasty-net-ssh/src/sftp/link.rs	u64::MIN	russh-sftp가 읽기를 기다리는 바이트 수는 0에서 시작한다
+allow	crates/tasty-net-ssh/src/sftp/link.rs	usize::MAX	패킷 길이(u32)는 모든 플랫폼의 usize에 들고(변환 실패는 없다), 길이를 아직 모르는 패킷의 끝은 타입 최대로 둔다
+allow	crates/tasty-net-ssh/src/system/sftp.rs	usize::MIN	AsyncWrite 계약: 빈 쓰기는 0바이트를 썼다
+allow	crates/tasty-net-ssh/src/system/sftp.rs	u64::MIN	로그 파일 이름의 일련번호와 로그를 읽은 자리(줄의 시작, 서버 문자열의 범위)는 0에서 시작한다
+allow	crates/tasty-net-ssh/src/system/sftp.rs	const LOG_RECORD_MAX: u64 = 1023	형식: OpenSSH 로그 레코드의 최대 길이(log.c do_log의 MSGBUFSIZ 1024에서 셋을 뺀 글과 \r\n). 서버 문자열을 담은 레코드가 닿을 수 있는 범위
+allow	crates/tasty-net-ssh/src/system/sftp.rs	const LINE_FEED_LEN: u64 = 1	형식: 로그의 줄을 끝내는 줄바꿈 한 바이트
+allow	crates/tasty-net-ssh/src/system/sftp.rs	fetch_add(1,	로그 파일 이름의 일련번호를 하나씩 늘린다
+allow	crates/tasty-net-ssh/src/system/sftp.rs	u128::MIN	시계가 1970년 앞이면 로그 파일 이름의 시각 칸은 0
+allow	crates/tasty-net-ssh/src/system/sftp.rs	u8::MIN	이름 시도 회차는 0부터, 로그를 읽는 버퍼는 0으로 채운다(값이 아니라 초기화)
+allow	crates/tasty-net-ssh/src/system/sftp.rs	const LOG_FILE_TRIES: u8 = 8	로그 파일 이름이 이미 있을 때 다른 이름을 시도하는 횟수(pid·일련번호·시각이 이름을 가르므로 겹침은 남이 만든 파일뿐이다)
+allow	crates/tasty-net-ssh/src/system/sftp.rs	const LOG_FILE_MODE: u32 = 0o600	OS: 로그 파일은 소유자만 읽고 쓴다(사용자·호스트·키 파일 이름이 들 수 있다)
+allow	crates/tasty-net-ssh/src/system/sftp.rs	const READ_BUFFER: usize = 8192	로그 파일을 한 번에 읽는 조각(읽는 단위이지 상한이 아니다). 거절 줄을 가리려고 담아 두는 한 줄도 이보다 길면 버린다(거절 줄은 50바이트 안이다)
+allow	crates/tasty-net-ssh/src/system/sftp.rs	nap * 2	자식의 끝을 보는 간격을 두 배씩 늘린다(discovery.poll_min에서 poll_max까지)
 # tasty-net-p2p
 target	crates/tasty-net-p2p/src/
 settings	crates/tasty-net-p2p/src/settings.rs
