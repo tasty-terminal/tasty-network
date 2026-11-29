@@ -368,7 +368,7 @@ impl Pair {
         (pair, gate)
     }
 
-    /// Dials an attach link with `ext`, retrying while the peer is not yet registered.
+    /// Dials an attach link with `ext` once both endpoints are registered, in one connect.
     fn link(&self, ext: Option<&str>) -> Result<Link, HandshakeError> {
         self.link_with(ext, &ConnectOptions::new())
     }
@@ -386,30 +386,14 @@ impl Pair {
         dial_handshake(conn, &self.dial, Holder::Dialer, ext, &cancel)
     }
 
-    /// A channel to `b` without the handshake, once `b` is registered.
+    /// A channel to `b` without the handshake, once both endpoints are registered.
     fn connect(
         &self,
         cancel: &AttemptCancel,
         options: &ConnectOptions,
     ) -> Result<Connection, ConnectError> {
-        let started = Instant::now();
-        loop {
-            match self.transport.connect_with(&self.b.id(), cancel, options) {
-                Err(ConnectError::P2p(e))
-                    if started.elapsed() < PATIENCE
-                        && matches!(
-                            e.connect_error(),
-                            Some(
-                                P2pConnectError::PeerNotFound
-                                    | P2pConnectError::RendezvousUnavailable { .. }
-                            )
-                        ) =>
-                {
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                other => return other,
-            }
-        }
+        registered(&self.a, &self.b);
+        self.transport.connect_with(&self.b.id(), cancel, options)
     }
 
     /// How many connections the endpoints track (with attempts in progress).
@@ -418,8 +402,7 @@ impl Pair {
     }
 }
 
-/// The entries of `table` that are not `disconnected` (a dial retried while the peer was not
-/// registered leaves ended ones).
+/// The entries of `table` that are not `disconnected`.
 fn live(table: &ConnectionTable) -> Vec<ConnectionInfo> {
     table
         .connections()
@@ -560,6 +543,16 @@ fn tag(i: u32) -> StreamTag {
         StreamTag::Data,
         StreamTag::Detach,
     ][i as usize % 5]
+}
+
+/// Waits until both endpoints are registered with the server. A connect before that ends
+/// `RendezvousUnavailable` or `PeerNotFound`, and connecting again until it does not uses up the
+/// server's `punch_requests_per_minute`, after which the connect ends `Busy`.
+fn registered(a: &P2pEndpoint, b: &P2pEndpoint) {
+    wait_until("the registration of both endpoints", || {
+        a.status().state == EndpointPhase::Registered
+            && b.status().state == EndpointPhase::Registered
+    });
 }
 
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
@@ -1019,8 +1012,6 @@ fn a_channel_asked_for_in_an_async_task_is_refused() {
 fn a_failed_channel_on_a_live_shared_connection_is_the_connects_error() {
     let pair = Pair::start(92, Mode::Echo);
     let link = pair.link(None).expect("link");
-    // The dial retried while the peer was not registered may have left ended entries.
-    let entries = pair.table_a.connections().len();
     assert_eq!(live(&pair.table_a).len(), 1);
     let runtime = tokio::runtime::Runtime::new().expect("runtime");
     let refused = runtime.block_on(async {
@@ -1036,14 +1027,14 @@ fn a_failed_channel_on_a_live_shared_connection_is_the_connects_error() {
     );
     assert_eq!(
         pair.table_a.connections().len(),
-        entries,
+        1,
         "a new entry was started: {:?}",
         pair.table_a.connections()
     );
     assert_eq!(pair.connections().0, 1);
     pair.connect(&AttemptCancel::new(), &ConnectOptions::new())
         .expect("a channel on the shared connection outside the async task");
-    assert_eq!(pair.table_a.connections().len(), entries);
+    assert_eq!(pair.table_a.connections().len(), 1);
     drop(link);
 }
 
@@ -1108,16 +1099,7 @@ fn the_listener_hands_out_no_channel_of_an_ended_connection() {
         .expect("instance ID")
         .with_timeouts(timeouts());
     let listener = P2pListener::new(b.clone(), accept).expect("listener");
-    let started = Instant::now();
-    let conn = loop {
-        match a.connect(b.id()) {
-            Ok(conn) => break conn,
-            Err(_) if started.elapsed() < PATIENCE => {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(error) => panic!("connect: {error:?}"),
-        }
-    };
+    let conn = dial_raw(&a, &b);
     let mut stream = conn.open_bi().expect("a stream");
     stream
         .write_all(b"waits")
@@ -1170,16 +1152,7 @@ fn refused_raw(
     tasty_net_p2p::P2pStream,
     Instant,
 ) {
-    let started = Instant::now();
-    let conn = loop {
-        match pair.a.connect(pair.b.id()) {
-            Ok(conn) => break conn,
-            Err(_) if started.elapsed() < PATIENCE => {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(error) => panic!("connect: {error:?}"),
-        }
-    };
+    let conn = dial_raw(&pair.a, &pair.b);
     let mut stream = conn.open_bi().expect("a stream");
     stream.set_read_timeout(Some(PATIENCE));
     stream.write_all(b"{}\n").expect("a first line");
@@ -1284,18 +1257,10 @@ fn draining_ends(
     (a, b, listener)
 }
 
-/// `a`'s connection to `b`, once `b` is registered.
+/// `a`'s connection to `b`, once both are registered.
 fn dial_raw(a: &P2pEndpoint, b: &P2pEndpoint) -> tasty_net_p2p::P2pConnection {
-    let started = Instant::now();
-    loop {
-        match a.connect(b.id()) {
-            Ok(conn) => return conn,
-            Err(_) if started.elapsed() < PATIENCE => {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(error) => panic!("connect: {error:?}"),
-        }
-    }
+    registered(a, b);
+    a.connect(b.id()).expect("connect")
 }
 
 /// The dialer closes an accepted connection while the accepting side waits the drain cap for
@@ -1630,21 +1595,13 @@ fn a_not_paired_close_ends_the_handshake_with_its_code() {
     let dial = DialConfig::new(ka, "dialer-24")
         .expect("instance ID")
         .with_timeouts(timeouts());
-    let started = Instant::now();
-    let error = loop {
-        let cancel = AttemptCancel::new();
-        let result = transport
-            .connect(&b.id(), &cancel)
-            .map_err(HandshakeError::Connect)
-            .and_then(|conn| dial_handshake(conn, &dial, Holder::Dialer, None, &cancel));
-        match result {
-            Err(HandshakeError::Connect(ConnectError::P2p(_))) if started.elapsed() < PATIENCE => {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(error) => break error,
-            Ok(_) => panic!("a link on a closed connection"),
-        }
-    };
+    registered(&a, &b);
+    let cancel = AttemptCancel::new();
+    let error = transport
+        .connect(&b.id(), &cancel)
+        .map_err(HandshakeError::Connect)
+        .and_then(|conn| dial_handshake(conn, &dial, Holder::Dialer, None, &cancel))
+        .expect_err("a link on a closed connection");
     assert!(
         matches!(error, HandshakeError::Closed(P2pCloseReason::NotPaired)),
         "{error:?}"
@@ -1679,21 +1636,13 @@ fn a_plain_close_during_the_first_handshake_keeps_its_code_in_the_entry() {
     let dial = DialConfig::new(ka, "dialer-78")
         .expect("instance ID")
         .with_timeouts(timeouts());
-    let started = Instant::now();
-    let error = loop {
-        let cancel = AttemptCancel::new();
-        let result = transport
-            .connect(&b.id(), &cancel)
-            .map_err(HandshakeError::Connect)
-            .and_then(|conn| dial_handshake(conn, &dial, Holder::Dialer, None, &cancel));
-        match result {
-            Err(HandshakeError::Connect(ConnectError::P2p(_))) if started.elapsed() < PATIENCE => {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(error) => break error,
-            Ok(_) => panic!("a link on a closed connection"),
-        }
-    };
+    registered(&a, &b);
+    let cancel = AttemptCancel::new();
+    let error = transport
+        .connect(&b.id(), &cancel)
+        .map_err(HandshakeError::Connect)
+        .and_then(|conn| dial_handshake(conn, &dial, Holder::Dialer, None, &cancel))
+        .expect_err("a link on a closed connection");
     assert!(
         matches!(error, HandshakeError::Closed(P2pCloseReason::Closed)),
         "{error:?}"
@@ -1744,23 +1693,13 @@ fn a_not_paired_close_before_the_first_stream_keeps_its_code() {
                 conn.close(P2pCloseReason::NotPaired);
             })
         };
-        let started = Instant::now();
-        let error = loop {
-            let cancel = AttemptCancel::new();
-            let result = transport
-                .connect(&b.id(), &cancel)
-                .map_err(HandshakeError::Connect)
-                .and_then(|conn| dial_handshake(conn, &dial, Holder::Dialer, None, &cancel));
-            match result {
-                Err(HandshakeError::Connect(ConnectError::P2p(e)))
-                    if started.elapsed() < PATIENCE && e.connect_error().is_some() =>
-                {
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                Err(error) => break error,
-                Ok(_) => panic!("a link on a closed connection"),
-            }
-        };
+        registered(&a, &b);
+        let cancel = AttemptCancel::new();
+        let error = transport
+            .connect(&b.id(), &cancel)
+            .map_err(HandshakeError::Connect)
+            .and_then(|conn| dial_handshake(conn, &dial, Holder::Dialer, None, &cancel))
+            .expect_err("a link on a closed connection");
         assert!(
             matches!(error, HandshakeError::Closed(P2pCloseReason::NotPaired)),
             "{error:?}"
@@ -1834,18 +1773,7 @@ fn a_bulk_credential_does_not_cross_to_another_endpoints_connection() {
             })
         })
         .collect();
-    let dial = |b: &P2pEndpoint| {
-        let started = Instant::now();
-        loop {
-            match a.connect(b.id()) {
-                Ok(conn) => break conn,
-                Err(_) if started.elapsed() < PATIENCE => {
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                Err(error) => panic!("connect: {error:?}"),
-            }
-        }
-    };
+    let dial = |b: &P2pEndpoint| dial_raw(&a, b);
     // An attach link on `b1`, by hand: the success ACK carries the bulk credential.
     let to_b1 = dial(&b1);
     let mut attach = to_b1.open_bi().expect("a stream");
@@ -1949,16 +1877,10 @@ fn a_stream_the_acceptor_opens_is_refused() {
     let a = endpoint(&server, 28, kb.id());
     let b = endpoint(&server, 29, ka.id());
     let transport = P2pTransport::new(a.clone());
-    let started = Instant::now();
-    let conn = loop {
-        match transport.connect(&b.id(), &AttemptCancel::new()) {
-            Ok(conn) => break conn,
-            Err(ConnectError::P2p(_)) if started.elapsed() < PATIENCE => {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(error) => panic!("connect: {error:?}"),
-        }
-    };
+    registered(&a, &b);
+    let conn = transport
+        .connect(&b.id(), &AttemptCancel::new())
+        .expect("connect");
     let accepted = b.accept_timeout(Some(PATIENCE)).expect("accepted");
     let mut stream = accepted.open_bi().expect("open");
     stream.set_read_timeout(Some(Duration::from_secs(10)));
@@ -2278,6 +2200,25 @@ fn a_shared_connection_that_idles_out_under_an_open_is_passed_over() {
     let (mut reader, writer) = link.take_ordered().expect("halves");
     writer.write_frame(StreamTag::Data, b"one").expect("write");
     assert_eq!(reader.read_frame().expect("echo").payload, b"one");
+    // The connect opens a stream on the shared connection, which waits: the link holds its one
+    // stream. Its open is registered with the attempt's cancel while it waits. A new punch would
+    // also register there, but only after it started an entry of its own, so the table still
+    // holding the one entry tells the open on the shared connection apart.
+    let cancel = AttemptCancel::new();
+    let (done_tx, done) = mpsc::channel();
+    {
+        let transport = Arc::clone(&pair.transport);
+        let cancel = cancel.clone();
+        let peer = pair.b.id();
+        // Not joined: a connect that never returns fails the test below instead.
+        std::thread::spawn(move || {
+            let _sent =
+                done_tx.send(transport.connect_with(&peer, &cancel, &ConnectOptions::new()));
+        });
+    }
+    wait_until("the open on the shared connection", || {
+        format!("{cancel:?}").contains("registered: 1") && pair.table_a.connections().len() == 1
+    });
     gate.shut.store(true, Ordering::SeqCst);
     // The peer comes back once the old connection ended, for the new punch.
     let reopen = std::thread::spawn({
@@ -2288,18 +2229,28 @@ fn a_shared_connection_that_idles_out_under_an_open_is_passed_over() {
             failed.failure()
         }
     });
-    let conn = pair.connect(&AttemptCancel::new(), &ConnectOptions::new());
     assert_eq!(
         reopen.join().expect("the reader"),
         ReadFailure::HeartbeatTimeout
     );
-    let conn = conn.expect("a channel on a new connection");
-    drop(conn);
+    let conn = match done.recv_timeout(PATIENCE) {
+        Ok(result) => result.expect("a channel on a new connection"),
+        Err(_) => {
+            cancel.cancel();
+            panic!("the connect did not end within {PATIENCE:?}");
+        }
+    };
+    // While the new channel lives: the old entry ends (its end is recorded by the connection's
+    // watch, which may come after the new channel) and the new connection is a live entry.
+    wait_until("the old entry's end", || {
+        live(&pair.table_a).iter().all(|entry| entry.id != old)
+    });
     assert!(
-        live(&pair.table_a).iter().all(|entry| entry.id != old),
-        "{:?}",
+        !live(&pair.table_a).is_empty(),
+        "no entry of the new connection: {:?}",
         pair.table_a.connections()
     );
+    drop(conn);
     drop((writer, link));
 }
 
