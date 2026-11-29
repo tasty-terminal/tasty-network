@@ -315,9 +315,11 @@ pub fn check_reconnected(server: &mut Proc, dialer: &mut Proc, tunnel: &Tunnel, 
         "the old entry {old} ended with {cause} ({})",
         ended.get("cause_text").unwrap_or("-")
     ));
-    assert!(
-        matches!(cause, "tunnel_exited" | "lost"),
-        "a killed tunnel ends its entry as exited or lost: {ended:?}"
+    // The dialer reads the loss before the dying ssh exits; letting the tunnel go waits for
+    // the exit (ssh_transport.tunnel_exit_grace), so the end names the tunnel.
+    assert_eq!(
+        cause, "tunnel_exited",
+        "a killed tunnel ends its entry as exited: {ended:?}"
     );
     assert!(ended.links.is_empty(), "{ended:?}");
     // The redial may first have joined the old tunnel while it still ran: that entry names
