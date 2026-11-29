@@ -2054,11 +2054,13 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "futures",
+ "mio",
  "ring",
  "russh",
  "tasty-net-ssh-config",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

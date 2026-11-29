@@ -356,6 +356,8 @@ allow	crates/tasty-net-ssh/src/system/discovery.rs	const KILLED_EXIT_CODE: Optio
 allow	crates/tasty-net-ssh/src/system/exec.rs	[0u8; 8192]	파이프를 한 번에 읽는 버퍼(읽는 단위이지 상한이 아니다)
 allow	crates/tasty-net-ssh/src/system/exec.rs	Ok(0) => break	read가 0을 주면 파이프가 닫혔다
 allow	crates/tasty-net-ssh/src/system/exec.rs	nap * 2	자식의 끝을 보는 간격을 두 배씩 늘린다(discovery.poll_min에서 poll_max까지)
+allow	crates/tasty-net-ssh/src/system/exec.rs	mio::Token(0)	Windows 출력 파이프의 poll에 등록한 것은 그 파이프 하나라 토큰 값은 쓰지 않는다
+allow	crates/tasty-net-ssh/src/system/exec.rs	Events::with_capacity(1)	Windows 출력 파이프의 poll이 한 번에 받는 이벤트 수(받는 단위이지 상한이 아니다. 더 있으면 다음 poll이 받는다)
 allow	crates/tasty-net-ssh/src/discovery.rs	const SECRET_RUN: usize = 32	stderr 가리기 규칙: 토큰(hex 64자)의 절반 (transport.md SSH 크레이트 설정값)
 allow	crates/tasty-net-ssh/src/discovery.rs	cmds[0]	명시 경로 명령의 첫째(cat)
 allow	crates/tasty-net-ssh/src/discovery.rs	cmds[1]	명시 경로 명령의 둘째(type)

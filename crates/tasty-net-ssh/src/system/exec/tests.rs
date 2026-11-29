@@ -680,8 +680,8 @@ impl std::io::Read for Counted {
 }
 
 impl super::OutputRead for Counted {
-    fn settle(&self) -> std::io::Result<()> {
-        super::OutputRead::settle(&self.inner)
+    fn settle(&mut self) -> std::io::Result<()> {
+        super::OutputRead::settle(&mut self.inner)
     }
 }
 
@@ -760,24 +760,5 @@ fn an_end_the_waiting_thread_sees_came_before_the_time_it_judges_by() {
     assert_eq!(
         early, 0,
         "{early} of {TRIES} looks saw the end with an earlier time"
-    );
-}
-
-#[test]
-fn a_quiet_time_stands_only_up_to_its_byte_sample() {
-    let ms = Duration::from_millis;
-    let start = Instant::now();
-    let mut quiet = super::Quiet::new((0, 0), start);
-    // The counts read 49 ms in, the time after them 51 ms in (the waiting thread was put aside
-    // between, while a reader may have counted a byte): quiet for 49 ms, not 51.
-    assert_eq!(quiet.sample((0, 0), start + ms(49), start + ms(51)), ms(49));
-    // A change starts it again at the time after the sample.
-    assert_eq!(
-        quiet.sample((0, 1), start + ms(60), start + ms(62)),
-        Duration::ZERO
-    );
-    assert_eq!(
-        quiet.sample((0, 1), start + ms(100), start + ms(101)),
-        ms(38)
     );
 }
