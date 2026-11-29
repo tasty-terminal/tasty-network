@@ -2117,3 +2117,180 @@ fn the_domain_check_judges_the_ext_as_sent() {
     }
     assert!(acceptor.join().expect("acceptor").is_err());
 }
+
+/// The peer's close words, once set: from then on every read and write of the channels
+/// [`breakable`] made fails with them.
+type CloseWordsSlot = Arc<std::sync::Mutex<Option<String>>>;
+
+/// The halves of one raw channel that pass to it until the peer's close words are set, as a
+/// transport that puts the peer's words in its errors as text reads (a P2P stream does not:
+/// `tasty-net-p2p` gives a lost QUIC connection's class and code only).
+#[derive(Clone)]
+struct Breakable {
+    inner: Arc<std::sync::Mutex<RawChannel>>,
+    words: CloseWordsSlot,
+}
+
+impl Breakable {
+    fn closed(&self) -> Option<std::io::Error> {
+        let words = self.words.lock().expect("words");
+        words
+            .as_ref()
+            .map(|w| std::io::Error::other(format!("closed by peer: {w}")))
+    }
+}
+
+impl std::io::Read for Breakable {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(closed) = self.closed() {
+            return Err(closed);
+        }
+        self.inner.lock().expect("channel").read(buf)
+    }
+}
+
+impl std::io::Write for Breakable {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(closed) = self.closed() {
+            return Err(closed);
+        }
+        self.inner.lock().expect("channel").write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(closed) = self.closed() {
+            return Err(closed);
+        }
+        self.inner.lock().expect("channel").flush()
+    }
+}
+
+/// `channel` with its reads and writes failing once `words` is set.
+fn breakable(channel: RawChannel, words: &CloseWordsSlot) -> RawChannel {
+    let control = channel.control();
+    let kind = channel.kind();
+    let halves = Breakable {
+        inner: Arc::new(std::sync::Mutex::new(channel)),
+        words: Arc::clone(words),
+    };
+    RawChannel::new(Box::new(halves.clone()), Box::new(halves), control, kind)
+}
+
+/// An endpoint whose further channels are [`breakable`] with `words`.
+struct BreakableEndpoint {
+    inner: crate::transport::Endpoint,
+    words: CloseWordsSlot,
+}
+
+impl crate::transport::EndpointHandle for BreakableEndpoint {
+    fn connect_more(
+        &self,
+        cancel: &AttemptCancel,
+    ) -> Result<RawChannel, crate::transport::ConnectError> {
+        self.inner
+            .connect_more(cancel)
+            .map(|channel| breakable(channel, &self.words))
+    }
+
+    fn auth(&self) -> Option<DialAuth> {
+        self.inner.auth()
+    }
+}
+
+/// Timeouts whose heartbeat sends no Ping while a test runs (a Ping that failed first would
+/// fail the frame write with its own fixed text).
+fn quiet_timeouts() -> LinkTimeouts {
+    LinkTimeouts {
+        read_timeout: Duration::from_secs(60),
+        ..timeouts()
+    }
+}
+
+/// A transport that puts the peer's close words in its errors as text, under an established
+/// link with P2P authentication: the peer that closes with this end's secrets in its words
+/// (the bulk credential of the link, and on the accepting end the token it expects) does not
+/// get them into the read and write errors of the link's ordered channel or of its bulk
+/// channel, their `Debug`, text or sources, on either end.
+#[test]
+fn the_close_words_of_a_peer_are_masked_in_the_errors_of_an_established_channel() {
+    let acceptor = key(2);
+    let dialer_id = key(1).id();
+    let config = AcceptConfig::new(key(2), "acceptor-1", Some(token()), Arc::new(AcceptsAll))
+        .expect("instance ID")
+        .with_timeouts(quiet_timeouts());
+    let (transport, listener) = memory_transport();
+    let transport = transport.with_auth(DialAuth::P2p {
+        remote_id: acceptor.id(),
+    });
+    let dialer_words = CloseWordsSlot::default();
+    let acceptor_words = CloseWordsSlot::default();
+    let accepting = {
+        let words = Arc::clone(&acceptor_words);
+        std::thread::spawn(move || {
+            let cancel = AttemptCancel::new();
+            let accept = || {
+                let channel = breakable(listener.accept().expect("accept"), &words);
+                accept_p2p_handshake(channel, dialer_id, 7, &config, &cancel)
+            };
+            (accept().expect("the link"), accept().expect("the bulk"))
+        })
+    };
+    let cancel = AttemptCancel::new();
+    let conn = transport.connect(&(), &cancel).expect("connect");
+    let conn = Connection {
+        channel: breakable(conn.channel, &dialer_words),
+        endpoint: crate::transport::Endpoint::new(Arc::new(BreakableEndpoint {
+            inner: conn.endpoint,
+            words: Arc::clone(&dialer_words),
+        })),
+    };
+    let dial = dialer().with_timeouts(quiet_timeouts());
+    let mut link = dial_handshake(conn, &dial, Holder::Dialer, None, &cancel).expect("attach");
+    let mut bulk = link.open_bulk(None).expect("bulk");
+    let (Accepted::Link(mut accepted), Accepted::Bulk(mut accepted_bulk)) =
+        accepting.join().expect("acceptor")
+    else {
+        panic!("expected a link and a bulk channel");
+    };
+    let credential = bulk_credential_of(&link);
+    *dialer_words.lock().expect("words") = Some(format!("revoked {}", credential.to_uppercase()));
+    *acceptor_words.lock().expect("words") = Some(format!(
+        "revoked {} {}",
+        credential.to_uppercase(),
+        hex().to_uppercase()
+    ));
+    let on_dialer = format!("closed by peer: revoked {CREDENTIAL_MASK}");
+    let on_acceptor = format!("closed by peer: revoked {CREDENTIAL_MASK} {TOKEN_MASK}");
+    let (mut reader, writer) = link.take_ordered().expect("ordered");
+    let (mut accepted_reader, accepted_writer) = accepted.take_ordered().expect("ordered");
+    for (what, reader, writer, expected) in [
+        ("dialer link", &mut reader, &writer, &on_dialer),
+        ("dialer bulk", &mut bulk.reader, &bulk.writer, &on_dialer),
+        (
+            "accepting link",
+            &mut accepted_reader,
+            &accepted_writer,
+            &on_acceptor,
+        ),
+        (
+            "accepting bulk",
+            &mut accepted_bulk.reader,
+            &accepted_bulk.writer,
+            &on_acceptor,
+        ),
+    ] {
+        let read = reader.read_frame().expect_err("the read fails");
+        assert_eq!(
+            std::error::Error::source(&read).map(ToString::to_string),
+            Some(expected.clone()),
+            "{what} read"
+        );
+        assert_chain_clean(what, &read, &credential);
+        assert_clean(what, &format!("{reader:?}"), Some(&credential));
+        let write = writer
+            .write_frame(StreamTag::Data, b"frame")
+            .expect_err("the write fails");
+        assert_eq!(&write.to_string(), expected, "{what} write");
+        assert_chain_clean(what, &write, &credential);
+    }
+}

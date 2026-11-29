@@ -950,6 +950,7 @@ fn dial_link(
     let control = channel.control();
     let closer = LinkCloser::new(Arc::clone(&control));
     let framed = channel
+        .with_secrets(secrets.clone())
         .framed_under(&config.timeouts.channel(config.heartbeat), closer.clone())
         .map_err(|e| secrets.error(HandshakeError::Io(e)))?;
     let normal = closer.clone();
@@ -1022,6 +1023,7 @@ fn dial_request_on(
     .map_err(|e| secrets.error(explain(&channel, e)))?;
     endpoint.publish().map_err(|_| HandshakeError::Cancelled)?;
     let framed = channel
+        .with_secrets(secrets.clone())
         .framed(&config.timeouts.channel(config.heartbeat))
         .map_err(|e| secrets.error(HandshakeError::Io(e)))?;
     let closer = framed.closer.clone();
@@ -1083,6 +1085,7 @@ pub(crate) fn dial_bulk(link: &Link, ext: Option<&str>) -> Result<BulkChannel, H
     let ack = ack.map_err(|e| secrets.error(explain(&ch, e)))?;
     let entry = ch.entry().cloned();
     let framed = ch
+        .with_secrets(secrets.clone())
         .framed(&config.timeouts.channel(config.heartbeat))
         .map_err(|e| secrets.error(HandshakeError::Io(e)))?;
     if let Some(entry) = entry {
@@ -1387,6 +1390,7 @@ fn accept_checked(
         let (parent, guard, ext, shown_ext) =
             accept_bulk(&mut io, open, credential, path, config, secrets)?;
         let framed = ch
+            .with_secrets(secrets.clone())
             .framed(&config.timeouts.channel(config.heartbeat))
             .map_err(|e| option_failed(cancel, &*control, e))?;
         hand_over(started.registration, &framed.closer)?;
@@ -1474,6 +1478,7 @@ fn accept_checked(
         };
         io.write_control(&ack.encode())?;
         let framed = ch
+            .with_secrets(secrets.clone())
             .framed(&config.timeouts.channel(config.heartbeat))
             .map_err(|e| option_failed(cancel, &*control, e))?;
         hand_over(started.registration, &framed.closer)?;
@@ -1578,7 +1583,10 @@ fn accept_checked(
     }
     let registry = config.bulk.clone();
     closer.on_end(Box::new(move || registry.revoke(&credential)));
-    let framed = match ch.framed_under(&config.timeouts.channel(config.heartbeat), closer.clone()) {
+    let framed = match ch
+        .with_secrets(secrets.clone())
+        .framed_under(&config.timeouts.channel(config.heartbeat), closer.clone())
+    {
         Ok(framed) => framed,
         Err(e) => {
             // The ACK is out but no link stands: end it so the credential is revoked and the

@@ -1621,6 +1621,166 @@ fn p2p_link_offering(credential_hex: &str) -> AttachLink {
     AttachLink::new(core).expect("link")
 }
 
+/// The peer's close words, once set: from then on every read and write of the channels
+/// [`breakable`] made fails with them.
+type CloseWords = Arc<Mutex<Option<String>>>;
+
+/// The halves of one raw channel that pass to it until the peer's close words are set, as a
+/// transport that puts the peer's words in its errors as text reads (a P2P stream does not:
+/// `tasty-net-p2p` gives a lost QUIC connection's class and code only).
+#[derive(Clone)]
+struct Breakable {
+    inner: Arc<Mutex<RawChannel>>,
+    words: CloseWords,
+}
+
+impl Breakable {
+    fn closed(&self) -> Option<io::Error> {
+        let words = self.words.lock().expect("words");
+        words
+            .as_ref()
+            .map(|w| io::Error::other(format!("closed by peer: {w}")))
+    }
+}
+
+impl io::Read for Breakable {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(closed) = self.closed() {
+            return Err(closed);
+        }
+        io::Read::read(&mut *self.inner.lock().expect("channel"), buf)
+    }
+}
+
+impl io::Write for Breakable {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(closed) = self.closed() {
+            return Err(closed);
+        }
+        io::Write::write(&mut *self.inner.lock().expect("channel"), buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Some(closed) = self.closed() {
+            return Err(closed);
+        }
+        io::Write::flush(&mut *self.inner.lock().expect("channel"))
+    }
+}
+
+/// `channel` with its reads and writes failing once `words` is set.
+fn breakable(channel: RawChannel, words: &CloseWords) -> RawChannel {
+    let control = channel.control();
+    let kind = channel.kind();
+    let halves = Breakable {
+        inner: Arc::new(Mutex::new(channel)),
+        words: Arc::clone(words),
+    };
+    RawChannel::new(Box::new(halves.clone()), Box::new(halves), control, kind)
+}
+
+/// An endpoint whose further channels are [`breakable`] with `words`.
+struct BreakableEndpoint {
+    inner: Endpoint,
+    words: CloseWords,
+}
+
+impl EndpointHandle for BreakableEndpoint {
+    fn connect_more(&self, cancel: &AttemptCancel) -> Result<RawChannel, ConnectError> {
+        self.inner
+            .connect_more(cancel)
+            .map(|channel| breakable(channel, &self.words))
+    }
+
+    fn auth(&self) -> Option<DialAuth> {
+        self.inner.auth()
+    }
+}
+
+/// A transport that puts the peer's close words in its errors as text, under an established
+/// link with P2P authentication: the peer that closes with the link's bulk credential in its
+/// words does not get it into the `ChannelFailure` of a read or a write on the link's ordered
+/// channel or its bulk channel, their `detail` or `Debug`.
+#[test]
+fn the_close_words_of_a_peer_are_masked_in_a_channel_failure() {
+    let acceptor = key(2);
+    let credential_hex = "ab".repeat(32);
+    let (transport, listener) = tasty_net_transport::memory_transport();
+    let transport = transport.with_auth(DialAuth::P2p {
+        remote_id: acceptor.id(),
+    });
+    let hello = json!({ "hello": {
+        "device_id": acceptor.id().to_string(),
+        "instance_id": "acceptor-1",
+        "caps": [],
+    }});
+    let ack = json!({ "ok": true, "proto": 2, "bulk_credential": credential_hex });
+    let bulk_ack = json!({ "ok": true, "proto": 2 });
+    // Answers the link and its bulk channel, then keeps both open until the test ends.
+    let accepting = std::thread::spawn(move || {
+        let mut channels = Vec::new();
+        for answer in [vec![hello, ack], vec![bulk_ack]] {
+            let mut channel = tasty_net_transport::Listener::accept(&listener).expect("accept");
+            read_first_line(&mut channel, MAX_HANDSHAKE_LINE, Instant::now() + PATIENCE)
+                .expect("first line");
+            for message in answer {
+                tasty_net_frame::write_frame(
+                    &mut channel,
+                    tasty_net_frame::StreamTag::Control,
+                    message.to_string().as_bytes(),
+                )
+                .expect("write");
+            }
+            channels.push(channel);
+        }
+        channels
+    });
+    let words = CloseWords::default();
+    let cancel = AttemptCancel::new();
+    let conn = transport.connect(&(), &cancel).expect("connect");
+    let conn = Connection {
+        channel: breakable(conn.channel, &words),
+        endpoint: Endpoint::new(Arc::new(BreakableEndpoint {
+            inner: conn.endpoint,
+            words: Arc::clone(&words),
+        })),
+    };
+    let core = tasty_net_transport::dial_handshake(
+        conn,
+        &dialer(None).config,
+        tasty_net_transport::Holder::Dialer,
+        None,
+        &cancel,
+    )
+    .expect("attach");
+    let link = AttachLink::new(core).expect("link");
+    let bulk = link.open_bulk(None).expect("bulk");
+    let _accepted = accepting.join().expect("acceptor");
+    *words.lock().expect("words") = Some(format!("revoked {}", credential_hex.to_uppercase()));
+    for (what, channel) in [("ordered", link.ordered()), ("bulk", bulk.channel())] {
+        let read = channel.read_frame().expect_err("the read fails");
+        let write = channel
+            .write_frame(FrameTag::Data, b"frame".to_vec())
+            .expect_err("the write fails");
+        match (&read, &write) {
+            (
+                crate::error::ChannelFailure::Read { detail: read, .. },
+                crate::error::ChannelFailure::Write { detail: write },
+            ) => {
+                assert_eq!(read, "channel read failed: other receive error", "{what}");
+                assert_eq!(write, "closed by peer: revoked [bulk_credential]", "{what}");
+            }
+            other => panic!("{what}: expected a read and a write failure: {other:?}"),
+        }
+        for text in [format!("{read:?}"), format!("{write:?}")] {
+            assert!(
+                !text.to_lowercase().contains(&credential_hex),
+                "{what} shows the bulk credential: {text}"
+            );
+        }
+    }
+}
+
 static DIRS: AtomicU64 = AtomicU64::new(0);
 
 /// A new directory under the system temporary directory, removed on drop.

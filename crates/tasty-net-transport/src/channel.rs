@@ -23,6 +23,7 @@ use crate::end::{CloserWatch, EndReason, LinkCloser};
 use crate::heartbeat::{Heartbeat, HeartbeatPolicy};
 use crate::lock::lock;
 use crate::reject::P2pCloseReason;
+use crate::secrets::Secrets;
 use crate::transport::TransportKind;
 
 /// Control of one channel, shared by its reader, its writer and whoever closes it.
@@ -76,6 +77,9 @@ pub struct RawChannel {
     /// Gives the channel the drain cap of the link it is framed for (a P2P stream, whose last
     /// read after its halves were dropped waits at most that long).
     set_drain_cap: Option<SetDrainCap>,
+    /// The secrets of the link the channel is framed for, masked in the texts of its read and
+    /// write errors (docs/design/transport.md "상대 글의 비밀 가림").
+    secrets: Secrets,
 }
 
 /// Ends a channel's sending direction at once.
@@ -113,6 +117,7 @@ impl RawChannel {
             joined: None,
             finish_now: None,
             set_drain_cap: None,
+            secrets: Secrets::default(),
         }
     }
 
@@ -146,6 +151,14 @@ impl RawChannel {
     /// Sets how the channel takes the drain cap it is framed with ([`RawChannel::framed`]).
     pub(crate) fn with_drain_cap_setter(mut self, set: SetDrainCap) -> Self {
         self.set_drain_cap = Some(set);
+        self
+    }
+
+    /// Sets the secrets of the link the channel is framed for: the framed halves mask them in
+    /// the texts of their read and write errors (a transport can put the peer's words in its
+    /// error texts).
+    pub(crate) fn with_secrets(mut self, secrets: Secrets) -> Self {
+        self.secrets = secrets;
         self
     }
 
@@ -304,6 +317,7 @@ impl RawChannel {
             heartbeat: Mutex::new(HeartbeatSlot::Stopped),
             heartbeat_stopped: Condvar::new(),
             closer: closer.watch(),
+            secrets: self.secrets,
         });
         let out = Arc::new(Outbox {
             state: Mutex::new(OutState {
@@ -439,6 +453,8 @@ pub(crate) struct ChannelShared {
     heartbeat_stopped: Condvar,
     /// The link's closer, told when a read fails.
     closer: CloserWatch,
+    /// The link's secrets, masked in the read and write errors of the halves.
+    secrets: Secrets,
 }
 
 /// Where the heartbeat thread of a channel is: running, being joined by one caller (taken
@@ -641,7 +657,7 @@ impl ChannelReader {
                 Ok(frame) if frame.tag == StreamTag::Ping => continue,
                 Ok(frame) => return Ok(frame),
                 Err(error) => {
-                    let failed = ReadError::from_io(error);
+                    let failed = ReadError::from_io(self.shared.secrets.channel_io(error));
                     self.failed = Some(failed.clone());
                     self.shared.closer.note_read_failure();
                     return Err(failed);
@@ -786,7 +802,9 @@ impl fmt::Debug for ChannelWriter {
 impl ChannelWriter {
     /// Writes one frame and flushes.
     pub fn write_frame(&self, tag: StreamTag, payload: &[u8]) -> io::Result<()> {
-        self.out.write(tag, payload)
+        self.out
+            .write(tag, payload)
+            .map_err(|e| self.shared.secrets.channel_io(e))
     }
 
     /// Closes the sending direction after the frames written so far: the heartbeat stops and
@@ -800,7 +818,7 @@ impl ChannelWriter {
         self.shared.stop_heartbeat();
         let shut = self.shared.control.shutdown_write();
         self.shared.mark_writer_closed();
-        shut
+        shut.map_err(|e| self.shared.secrets.channel_io(e))
     }
 
     /// The writer's end of a connection (docs/design/transport.md "종료 순서"): closes the

@@ -10,9 +10,11 @@
 //! credential shown: a dialer that knows them could put them into its instance ID, capability
 //! names or `ext`, which the accepting end shows in its links, its connection list and its
 //! `Debug` texts. Its domain check gets them as sent.
-//! Every such text goes through [`Secrets`] before it leaves the handshake or the request
-//! reader: each secret's hex form in any letter case, and its bytes themselves when they are
-//! valid UTF-8 (a peer can decode the hex and send the bytes as text), becomes a fixed mark.
+//! Every such text goes through [`Secrets`] before it leaves the handshake, the request
+//! reader or the read and write errors of a framed channel (a transport can put the peer's
+//! words in its error texts): each secret's hex form in any letter case, and its bytes
+//! themselves when they are valid UTF-8 (a peer can decode the hex and send the bytes as
+//! text), becomes a fixed mark.
 //! A peer that encodes a secret some other way is not caught; the masking keeps a returned
 //! secret out of logs and screens, it does not make a peer trustworthy.
 //!
@@ -216,6 +218,16 @@ impl Secrets {
     /// the peer's words that its text does not show.
     fn io(&self, error: io::Error) -> io::Error {
         io::Error::new(error.kind(), self.text(&error.to_string()))
+    }
+
+    /// A read or write error of a framed channel, masked as [`Secrets::io`] does, except an
+    /// error of the OS: it holds only its code and the OS's text, no peer words, and it keeps
+    /// the code.
+    pub(crate) fn channel_io(&self, error: io::Error) -> io::Error {
+        if error.raw_os_error().is_some() {
+            return error;
+        }
+        self.io(error)
     }
 
     /// The peer with the shown forms of its instance ID and capability names masked; its own
