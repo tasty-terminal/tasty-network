@@ -103,9 +103,9 @@ ffi-link-test ─> ffi           (시험 전용 cdylib. 일반 의존이지만 �
 | 크레이트 | 적용 |
 |---|---|
 | `tasty-net-p2p`, `tasty-net-rendezvous` | 처음부터 따른다. 항목 표는 [P2P](p2p.md#설정값), [rendezvous](rendezvous.md#서버-설정값) |
-| `tasty-net-transport` | develop에 이미 있는 상수(heartbeat 간격·시간 제한 등)를 이 규칙에 맞추는 후속 작업으로 둔다. 그때 문서에 항목 표를 더한다 |
+| `tasty-net-transport` | 따른다(링크 시간 값과 heartbeat, 받는 쪽 handshake 상한, SSH 전송 값, 연결 목록·`Redialer`·P2P 리스너 값). 항목 표는 [전송 추상화](transport.md#전송-설정값), "보관 상한과 재연결 도우미", "P2P 받는 쪽 대기 상한" |
 | `tasty-net-ssh` | 따른다(연결·keepalive 옵션, 포트 발견 기한·출력 상한, 터널 준비 기한, backoff). 항목 표는 [전송 추상화](transport.md#ssh-크레이트-설정값) |
-| `tasty-net-frame` | `tasty-net-transport` 행과 같다. develop에 이미 있는 상수를 규칙에 맞추는 후속 작업으로 두고, 그때 문서에 항목 표를 더한다(프레임 상한은 와이어 형식이므로 제외) |
+| `tasty-net-frame` | 따른다. heartbeat 간격과 기본 읽기 시간 제한은 그 값을 쓰는 transport의 설정(`link.heartbeat_interval`·`link.read_timeout`)으로 옮겼고, 남은 값은 와이어 형식(프레임 머리·tag·상한, mux·bulk·mesh 청크 배치)이라 설정이 아니다 |
 | `tasty-net-identity` | 따른다. 항목 표는 [기기 키·토큰](identity.md#설정값) |
 | `tasty-net-topology` | 따른다(탐색 기한·상한). 메시지 크기 상한은 프레임 상한에서 나온 와이어 형식이라 제외. 항목 표는 [토폴로지](topology.md#설정값) |
 

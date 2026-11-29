@@ -36,7 +36,7 @@
 | P2P 격리 | p2p·rendezvous는 identity만 쓴다(p2p → rendezvous). transport가 p2p를 어댑터로 쓰고 `P2pCloseReason`은 p2p가 정의한다 | [크레이트 구성](crates.md#p2p-크레이트-격리) |
 | P2P 정책 | 기본 꺼짐, 켰을 때만 서버 연결, 거는 쪽도 켜야 함, 같은 서버의 기기끼리만(비교 로직 없음), 전역 discovery 없음, 펀칭 실패 = 연결 실패(중계 없음). Q3 보류는 중계 경로가 없어 저절로 충족 | [P2P](p2p.md#정책) |
 | 연결 상태 | P2P는 상태 기계와 원인 포함 이벤트. 세 경로를 모은 연결 목록은 transport | [P2P](p2p.md#상태-기계), [전송 추상화](transport.md#연결-목록) |
-| 설정값 | 모든 타이머·횟수·상한은 설정 가능하고 적용값·출처를 조회할 수 있다. 새 P2P 크레이트부터 적용, 기존 크레이트 가운데 identity·topology·ssh는 맞춤, 나머지는 후속 | [크레이트 구성](crates.md#설정값-규칙) |
+| 설정값 | 모든 타이머·횟수·상한은 설정 가능하고 적용값·출처를 조회할 수 있다. 새 P2P 크레이트부터 적용, 기존 크레이트 identity·topology·ssh·transport·frame도 맞춤(크레이트마다의 범위는 표) | [크레이트 구성](crates.md#설정값-규칙) |
 | 동기·비동기 | 소비자 API는 동기. P2P 크레이트가 tokio 런타임을 소유 | [전송 추상화](transport.md#동기비동기-경계) |
 | 채널 | 순서 채널 하나(키 입력·PTY 출력·Control·mesh) + bulk 채널. mesh 분리는 하지 않음 | [전송 추상화](transport.md#순서-계약과-채널) |
 | 역방향 attach | (b) `-L` 위 역할 반전. `-R`은 쓰지 않음 | [전송 추상화](transport.md#역할) |

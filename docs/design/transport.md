@@ -398,7 +398,7 @@ ACK 뒤 순서 채널의 첫 Control(descriptor, O2)은 언제나 workspace 제�
 | `redial.max_attempts` | 0(횟수 상한 없음, 위 시간으로만 끝냄) | 상한을 주면 그 횟수 뒤 같은 원인으로 끝낸다 |
 
 - backoff는 새 항목이 `connected`가 되면 처음 간격으로 돌아간다(`Backoff::reset`과 같다). 다시 거는 대상이 아닌 끊김(사용자가 끊음, 상대가 강제로 끊음, `is_retryable()`이 false)에는 `Redialer`가 움직이지 않는다.
-- 조회: 위 값은 `ConnectionTable::settings()`와 `Redialer::settings()`가 `{key, value, source}`로 돌려준다. 바꾸기는 `ConnectionTableConfig`·`RedialerConfig`로 준다. 이 값들은 [크레이트 구성](crates.md#설정값-규칙)의 규칙을 처음부터 따른다. transport의 나머지 기존 상수는 그 규칙의 후속 작업 대상이다.
+- 조회: 위 값은 `ConnectionTable::settings()`와 `Redialer::settings()`가 `{key, value, source}`로 돌려준다. 바꾸기는 `ConnectionTableConfig`·`RedialerConfig`로 준다. 이 값들은 [크레이트 구성](crates.md#설정값-규칙)의 규칙을 처음부터 따른다. transport의 다른 시간·횟수·상한은 위 "전송 설정값"이다.
 - 항목의 `applied`에서 `LinkTimeouts` 값의 키는 `link.*`이고, 출처와 유효 Ping 간격은 위 "전송 설정값"을 따른다.
 
 ### 토폴로지와의 관계
