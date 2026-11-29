@@ -372,12 +372,10 @@ impl SshConnector {
         {
             let launcher = self.launcher.with_program(program);
             let argv: Vec<&str> = discovered.remote_argv.iter().map(String::as_str).collect();
-            let cmd = launcher.resolve_command(
-                target,
-                &crate::system::discovery::DISCOVERY_FORCED_OPTIONS,
-                &[],
-                &argv,
-            );
+            // The discovery child's own options, its session type included.
+            let forced =
+                crate::system::discovery::command_forced(&launcher, self.settings.step_timeout());
+            let cmd = launcher.resolve_command(target, &forced, &[], &argv);
             return crate::system::resolve::effective_target(&launcher, target, cmd, "discovery")
                 .map(Some);
         }
@@ -668,7 +666,8 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     /// A fake `ssh`: `-G` prints a target whose user depends on the session flag (`-N` for a
-    /// tunnel), anything else appends its arguments to a log and prints a port.
+    /// tunnel), anything else appends its arguments to a log and prints a port. An `old` one
+    /// refuses `SessionType` as OpenSSH 8.6 does (its check runs `-G -F none`).
     struct FakeSsh {
         dir: PathBuf,
         script: PathBuf,
@@ -677,6 +676,10 @@ mod tests {
 
     impl FakeSsh {
         fn new(name: &str, tunnel_user: &str) -> Self {
+            Self::with_check(name, tunnel_user, false)
+        }
+
+        fn with_check(name: &str, tunnel_user: &str, old: bool) -> Self {
             use std::sync::atomic::{AtomicUsize, Ordering};
             static SEQ: AtomicUsize = AtomicUsize::new(0);
             let dir = std::env::temp_dir().join(format!(
@@ -687,8 +690,14 @@ mod tests {
             std::fs::create_dir_all(&dir).expect("dir");
             let script = dir.join("ssh");
             let log = dir.join("args.log");
+            let check = if old {
+                "*\" -F none \"*) echo 'command-line: line 0: Bad configuration option: \
+                 sessiontype' >&2; exit 255;;\n"
+            } else {
+                ""
+            };
             let body = format!(
-                "#!/bin/sh\ncase \" $* \" in\n*\" -G \"*)\n  case \" $* \" in\n  *\" -N \"*) u='{tunnel_user}';;\n  *) u=disc;;\n  esac\n  printf 'hostname h.example\\nport 22\\nuser %s\\n' \"$u\";;\n*) echo \"$*\" >> '{log}'; echo 4242;;\nesac\n",
+                "#!/bin/sh\ncase \" $* \" in\n{check}*\" -G \"*)\n  case \" $* \" in\n  *\" -N \"*) u='{tunnel_user}';;\n  *) u=disc;;\n  esac\n  printf 'hostname h.example\\nport 22\\nuser %s\\n' \"$u\";;\n*) echo \"$*\" >> '{log}'; echo 4242;;\nesac\n",
                 log = log.display()
             );
             write_executable(&script, &body);
@@ -800,7 +809,11 @@ mod tests {
         let fake = FakeSsh::new("discovery", "disc");
         let connector = SshConnector::new(SshSettings::new()).with_launcher(fake.launcher());
         let mut target = SshTarget::parse("h");
-        target.extra_options = vec!["ControlMaster=auto".into()];
+        target.extra_options = vec![
+            "ControlMaster=auto".into(),
+            "ForkAfterAuthentication=yes".into(),
+            "RequestTTY=force".into(),
+        ];
         let selected = connector.select(&target).expect("found");
         let found = connector
             .discover_remote_port(
@@ -820,9 +833,19 @@ mod tests {
         assert_eq!(found.value, 4242);
         let args = fake.logged();
         let at = |want: &str| args.find(want).unwrap_or_else(|| panic!("{want}: {args}"));
-        // The forced options come first, so the target's ControlMaster loses.
+        // The forced options come first, so the target's ControlMaster and its fork after
+        // authentication lose; the session type and the foreground are fixed before them
+        // (ssh-backends.md "옵션 적용 순서" place 4).
+        assert!(at("SessionType=default") < at("ControlMaster=no"), "{args}");
+        assert!(
+            at("ForkAfterAuthentication=no") < at("ForkAfterAuthentication=yes"),
+            "{args}"
+        );
+        assert!(at("RequestTTY=no") < at("RequestTTY=force"), "{args}");
         assert!(at("ControlMaster=no") < at("ControlMaster=auto"), "{args}");
         assert!(at("ControlPath=none") < at("ControlMaster=auto"), "{args}");
+        // Its stdin is null, so StdinNull is not forced.
+        assert!(!args.contains("StdinNull"), "{args}");
         let discovery = connector
             .discovery_target(&selected, &target, &found)
             .expect("ssh -G")
@@ -831,6 +854,38 @@ mod tests {
         assert_eq!(
             (discovery.hostname.as_str(), discovery.port),
             ("h.example", 22)
+        );
+    }
+
+    #[test]
+    fn an_ssh_before_8_7_discovers_without_the_session_type() {
+        let fake = FakeSsh::with_check("old", "disc", true);
+        let connector = SshConnector::new(SshSettings::new()).with_launcher(fake.launcher());
+        let target = SshTarget::parse("h");
+        let selected = connector.select(&target).expect("found");
+        let config = PortDiscoveryConfig {
+            remote_program: "tasty".into(),
+            remote_args: Vec::new(),
+            data_dir: ".tasty".into(),
+            port_file: "port".into(),
+            explicit_port_file: None,
+        };
+        for _ in 0..2 {
+            let found = connector
+                .discover_remote_port(&selected, &target, PortMode::FileUnix, &config, decode)
+                .expect("discovered");
+            assert_eq!(found.value, 4242);
+        }
+        let args = fake.logged();
+        // Each discovery ran once, without the option and with the connection sharing off.
+        assert_eq!(args.lines().count(), 2, "{args}");
+        assert!(!args.contains("SessionType"), "{args}");
+        assert!(!args.contains("ForkAfterAuthentication"), "{args}");
+        assert!(!args.contains("StdinNull"), "{args}");
+        assert!(
+            args.lines()
+                .all(|l| l.contains("ControlMaster=no") && l.contains("RequestTTY=no")),
+            "{args}"
         );
     }
 

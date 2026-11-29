@@ -301,6 +301,7 @@ allow	crates/tasty-net-ssh/src/embedded/exec.rs	usize::try_from(u32::MAX).unwrap
 allow	crates/tasty-net-ssh/src/exec.rs	Code(0)	원격 명령 종료 코드 0은 성공
 allow	crates/tasty-net-ssh/src/exec.rs	Ok(0)	Read 계약: 읽은 바이트 0은 스트림 끝
 allow	crates/tasty-net-ssh/src/embedded/discovery.rs	Some(0)	원격 명령 종료 코드 0은 성공
+allow	crates/tasty-net-ssh/src/system/spawn.rs	const SSH_OWN_EXIT_CODE: i32 = 255	ssh 종료 코드 255는 ssh 자신의 오류(원격 명령의 255와 가를 수 없다)
 # tasty-net-p2p
 target	crates/tasty-net-p2p/src/
 settings	crates/tasty-net-p2p/src/settings.rs

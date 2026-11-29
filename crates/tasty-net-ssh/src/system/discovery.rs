@@ -13,6 +13,7 @@ use crate::discovery::{
     sanitize_stderr,
 };
 use crate::system::cancel::kill_and_reap;
+use crate::system::spawn::{NO_FORK_AFTER_AUTHENTICATION, SESSION_TYPE_DEFAULT};
 use crate::{SpawnHook, SshLauncher, SshTarget};
 
 /// Who holds the child of [`run_capture_with_budget`]: the cancel scope when one is installed
@@ -417,11 +418,75 @@ fn settled(captured: Captured, what: &str) -> Result<Captured, PortDiscoveryErro
 /// detail, so a descendant holding it open does not keep the lookup. If it does not arrive, or
 /// cancellation comes, the detail goes without it.
 pub(crate) fn run_capture_with_budget(
+    cmd: Command,
+    budget: Duration,
+    what: &str,
+    spawn: &SpawnHook,
+    limits: Limits,
+) -> Result<String, PortDiscoveryError> {
+    run_with_budget(
+        cmd,
+        budget,
+        what,
+        spawn,
+        limits,
+        StdoutUse::Capture,
+        &mut None,
+    )
+}
+
+/// [`run_capture_with_budget`] for a command whose exit is all that counts: its stdout goes
+/// to nothing, so `discovery.output_limit` (the bound of a port record) does not apply to it.
+/// stderr is read as there, within `discovery.stderr_limit`. A failed exit also gives that
+/// stderr as read ([`StatusFailure::stderr`]), before the detail cuts it to
+/// `discovery.stderr_detail_limit`, so the caller can judge it whole.
+pub(crate) fn run_status_with_budget(
+    cmd: Command,
+    budget: Duration,
+    what: &str,
+    spawn: &SpawnHook,
+    limits: Limits,
+) -> Result<(), StatusFailure> {
+    let mut stderr = None;
+    run_with_budget(
+        cmd,
+        budget,
+        what,
+        spawn,
+        limits,
+        StdoutUse::Discard,
+        &mut stderr,
+    )
+    .map(drop)
+    .map_err(|error| StatusFailure { error, stderr })
+}
+
+/// How a [`run_status_with_budget`] command failed.
+pub(crate) struct StatusFailure {
+    pub(crate) error: PortDiscoveryError,
+    /// The command's stderr within `discovery.stderr_limit`, not cut to the detail's limit nor
+    /// redacted, when it exited on its own with a failure and its stderr came within
+    /// `discovery.stderr_grace`. It is for a judgement only and goes in no message.
+    pub(crate) stderr: Option<String>,
+}
+
+/// What happens to a command's stdout.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StdoutUse {
+    /// Read within `discovery.output_limit` and returned.
+    Capture,
+    /// Sent to nothing.
+    Discard,
+}
+
+fn run_with_budget(
     mut cmd: Command,
     budget: Duration,
     what: &str,
     spawn: &SpawnHook,
     limits: Limits,
+    out: StdoutUse,
+    raw_stderr: &mut Option<String>,
 ) -> Result<String, PortDiscoveryError> {
     // Cancellation before the budget: when both hold, "the user stopped it" is the more exact
     // fact. Neither starts a new ssh.
@@ -437,7 +502,11 @@ pub(crate) fn run_capture_with_budget(
     let started = Instant::now();
     let deadline = started + budget;
     cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(if out == StdoutUse::Capture {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::piped());
     let mut child = spawn.spawn(cmd).map_err(|e| {
         PortDiscoveryError::new(
@@ -501,11 +570,14 @@ pub(crate) fn run_capture_with_budget(
             stderr_rx,
             deadline.min(Instant::now() + limits.stderr_grace),
         ) {
-            Ok(stderr) => sanitize_stderr(
-                &String::from_utf8_lossy(&stderr.bytes),
-                stderr.overflowed,
-                limits.stderr_detail_limit,
-            ),
+            Ok(stderr) => {
+                let text = String::from_utf8_lossy(&stderr.bytes);
+                let detail = sanitize_stderr(&text, stderr.overflowed, limits.stderr_detail_limit);
+                if out == StdoutUse::Discard {
+                    *raw_stderr = Some(text.into_owned());
+                }
+                detail
+            }
             Err(e) => format!("(stderr not collected: {})", e.kind()),
         };
         let mut error = PortDiscoveryError::new(
@@ -527,6 +599,27 @@ pub(crate) fn run_capture_with_budget(
 /// (docs/design/ssh-backends.md "시스템 ssh 백엔드: 기능마다 자식 하나").
 pub(crate) const DISCOVERY_FORCED_OPTIONS: [&str; 2] = ["ControlMaster=no", "ControlPath=none"];
 
+/// The options a port discovery or exec child forces before the target's options
+/// (docs/design/ssh-backends.md "옵션 적용 순서" place 4). When the program knows them
+/// ([`SshLauncher::knows_session_type`], asked within `budget`; OpenSSH before 8.7 runs
+/// without them, once): the session type `SessionType=default` and
+/// `ForkAfterAuthentication=no`, which keeps `ssh` in the child this crate waits for as the
+/// tunnel does. Always: `RequestTTY=no`, so a `RequestTTY force` of the configuration opens no
+/// remote terminal that would join stderr to stdout, and no connection sharing.
+pub(crate) fn command_forced(launcher: &SshLauncher, budget: Duration) -> Vec<&'static str> {
+    let mut forced = Vec::new();
+    if launcher.knows_session_type(budget) {
+        forced.extend([SESSION_TYPE_DEFAULT, NO_FORK_AFTER_AUTHENTICATION]);
+    }
+    forced.push(NO_REQUEST_TTY);
+    forced.extend(DISCOVERY_FORCED_OPTIONS);
+    forced
+}
+
+/// No remote terminal for a port discovery or exec child. OpenSSH has had `RequestTTY` since
+/// 5.9, so it goes without a check.
+pub(crate) const NO_REQUEST_TTY: &str = "RequestTTY=no";
+
 /// The system backend's [`RemoteRun`]: one `ssh` child per command, through the launcher's
 /// [`SpawnHook`].
 pub(crate) struct SystemRun<'a> {
@@ -546,9 +639,13 @@ impl RemoteRun for SystemRun<'_> {
         what: &str,
         limits: Limits,
     ) -> Result<String, PortDiscoveryError> {
+        // The session type check comes out of the step's budget.
+        let started = Instant::now();
+        let forced = command_forced(self.launcher, budget);
+        let budget = budget.saturating_sub(started.elapsed());
         let cmd = self
             .launcher
-            .command(self.target, &DISCOVERY_FORCED_OPTIONS, &[], remote_argv);
+            .command(self.target, &forced, &[], remote_argv);
         run_capture_with_budget(cmd, budget, what, self.launcher.spawn_hook(), limits)
     }
 }
@@ -1998,7 +2095,8 @@ mod tests {
         impl FakeSsh {
             /// `on_port` runs for the subcommand `netprog port` (the configured program and
             /// arguments) and the script exits after it; `on_file` runs for any other remote
-            /// command. Both can read the remote command as `$tail`.
+            /// command. Both can read the remote command as `$tail`. The `SessionType` check
+            /// (`-G`) succeeds and is not logged.
             fn new(name: &str, on_port: &str, on_file: &str) -> Self {
                 static SEQ: AtomicUsize = AtomicUsize::new(0);
                 let seq = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -2008,7 +2106,8 @@ mod tests {
                 ));
                 let log = base.with_extension("log");
                 let script = format!(
-                    "#!/bin/sh\nwhile [ $# -gt 0 ]; do a=\"$1\"; shift; [ \"$a\" = fake-host ] && break; done\n\
+                    "#!/bin/sh\ncase \" $* \" in *\" -G \"*) exit 0;; esac\n\
+                     while [ $# -gt 0 ]; do a=\"$1\"; shift; [ \"$a\" = fake-host ] && break; done\n\
                      tail=\"$*\"\n\
                      printf '%s\\n' \"$tail\" >> '{}'\n\
                      if [ \"$tail\" = 'netprog port' ]; then {on_port}\nexit; fi\n{on_file}\n",
@@ -2422,7 +2521,11 @@ mod tests {
                 discover_remote_port(&launcher, &target(), PortMode::Auto, &config(), decode_port)
                     .expect("file mode");
             assert_eq!(port, 45126);
-            assert_eq!(calls.load(Ordering::SeqCst), 2, "subcommand and file-unix");
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                3,
+                "the SessionType check, subcommand and file-unix"
+            );
         }
     }
 }
