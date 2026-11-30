@@ -249,7 +249,10 @@ fn a_target_mismatch_names_both_targets_as_the_core_does() {
         user: "me".to_string(),
         jump: "me@j:22".to_string(),
     };
-    let ffi = HandshakeFailure::TargetMismatch { discovery, tunnel };
+    let ffi = HandshakeFailure::TargetMismatch {
+        discovery: Box::new(discovery),
+        tunnel: Box::new(tunnel),
+    };
     assert_eq!(
         ffi.to_string(),
         "the tunnel would reach me@b:2222 via me@j:22, not me@a:22 where the record was read"

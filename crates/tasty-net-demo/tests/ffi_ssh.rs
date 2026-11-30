@@ -863,10 +863,8 @@ fn a_refused_login_in_the_discovery_keeps_its_ssh_failure() {
     let t = target(Some(explicit(&app.dir.path().join("no-record.json"))));
     net.set_ssh_target("h".to_string(), t).expect("h");
     match net.open_ssh_attach("h".to_string(), attach_options(), None) {
-        Err(HandshakeFailure::Discovery {
-            ssh: Some(SshFailure::AuthFailed { .. }),
-            ..
-        }) => {}
+        Err(HandshakeFailure::Discovery { ssh: Some(ssh), .. })
+            if matches!(*ssh, SshFailure::AuthFailed { .. }) => {}
         Err(other) => panic!("{other:?}"),
         Ok(_) => panic!("a refused login attached"),
     }

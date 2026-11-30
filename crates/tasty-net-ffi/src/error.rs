@@ -503,8 +503,9 @@ pub enum HandshakeFailure {
         /// The remote command's exit code, when it finished with one.
         exit_code: Option<i32>,
         /// The SSH backend error the lookup ended with, when it ended on one (the embedded
-        /// backend's connection, host key or authentication failure).
-        ssh: Option<SshFailure>,
+        /// backend's connection, host key or authentication failure). Boxed to keep the error
+        /// small; the bindings see the failure itself.
+        ssh: Option<Box<SshFailure>>,
     },
     /// The SSH tunnel did not come up.
     Tunnel {
@@ -519,10 +520,11 @@ pub enum HandshakeFailure {
     },
     /// The tunnel would reach another target than the port discovery did; no token was sent.
     TargetMismatch {
-        /// The target of the port discovery.
-        discovery: EffectiveTargetRecord,
+        /// The target of the port discovery. Boxed to keep the error small, like `tunnel`; the
+        /// bindings see the record itself.
+        discovery: Box<EffectiveTargetRecord>,
         /// The target of the tunnel.
-        tunnel: EffectiveTargetRecord,
+        tunnel: Box<EffectiveTargetRecord>,
     },
     /// Nothing listens on the remote port behind the SSH tunnel.
     RemoteListenerAbsent {
@@ -556,13 +558,13 @@ impl From<&ConnectError> for HandshakeFailure {
             ConnectError::Discovery(e) => Self::Discovery {
                 kind: e.kind().into(),
                 exit_code: e.exit_code(),
-                ssh: e.ssh_error().map(SshFailure::from),
+                ssh: e.ssh_error().map(|s| Box::new(SshFailure::from(s))),
             },
             ConnectError::Tunnel(e) => Self::Tunnel { failure: e.into() },
             ConnectError::Backend(e) => Self::Ssh { failure: e.into() },
             ConnectError::TargetMismatch { discovery, tunnel } => Self::TargetMismatch {
-                discovery: discovery.as_ref().into(),
-                tunnel: tunnel.as_ref().into(),
+                discovery: Box::new(discovery.as_ref().into()),
+                tunnel: Box::new(tunnel.as_ref().into()),
             },
             other => Self::Other {
                 detail: other.to_string(),
