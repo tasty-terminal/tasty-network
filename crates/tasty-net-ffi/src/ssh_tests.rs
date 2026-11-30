@@ -465,7 +465,10 @@ fn a_target_becomes_the_core_target_and_discovery_it_describes() {
             explicit_port_file: Some("/r/port".to_string()),
         };
         assert_eq!(entry.discovery, Some((config, mode)));
-        assert_eq!(format!("{entry:?}"), "TargetEntry { discovery: true, .. }");
+        assert_eq!(
+            format!("{entry:?}"),
+            "TargetEntry { discovery: true, memory_keys: 0, .. }"
+        );
     }
     let entry = TargetEntry::new(target("host", None)).expect("entry");
     assert_eq!(entry.discovery, None);
