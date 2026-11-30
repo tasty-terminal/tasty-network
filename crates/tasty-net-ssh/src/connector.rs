@@ -76,7 +76,6 @@ type Shown = (
     Option<SelectedBackend>,
 );
 
-/// The settings query's answer when no resolver can say more.
 /// The choice to show beside `choice`: the chosen backend, or the one its refusal carries.
 fn shown(choice: &Result<SelectedBackend, SshBackendError>) -> Option<SelectedBackend> {
     match choice {
@@ -85,6 +84,7 @@ fn shown(choice: &Result<SelectedBackend, SshBackendError>) -> Option<SelectedBa
     }
 }
 
+/// The settings query's answer when no resolver can say more.
 fn empty_inspection(
     settings: Vec<InspectedSetting>,
     (backend, shown_backend): Shown,
