@@ -20,10 +20,13 @@ Breaking changes, each with what a consumer changes:
   Before: `SshTarget { destination, ssh_port, identity_file, extra_options }` listed every field. After: a struct literal also needs `memory_keys`.
   Change: add `memory_keys: Vec::new()` to struct literals, or build the target with `SshTarget::parse` and set fields.
 - `tasty-net-ssh-config`: `CommandLine` has the new variant `MemoryIdentity`.
+  Before: an exhaustive `match` over `CommandLine` listed every variant. After: it lacks `MemoryIdentity` and does not compile.
   Change: an exhaustive `match` over `CommandLine` needs an arm for it.
 - `tasty-net-ssh`: `ResolvedTarget` has the new public field `memory_keys: Vec<KeyFingerprint>`, and `SshInspection` has `shown_backend: Option<SelectedBackend>`.
+  Before: a struct literal or pattern could list every field of `ResolvedTarget` and `SshInspection`. After: it also needs `memory_keys` and `shown_backend`.
   Change: struct literals and patterns that list every field of these types need the new fields (or `..` in patterns).
 - `tasty-net-ssh-config`: `Options` has the new public field `memory_identities: usize`.
+  Before: a struct literal or pattern could list every field of `Options`. After: it also needs `memory_identities`.
   Change: struct literals that list every field add `memory_identities: 0` (or end with `..Options::default()`); patterns that list every field add it or `..`.
 - `tasty-net-ffi`: `HandshakeFailure`, `SetupFailure` and `CauseKind` have new variants, and are now `#[non_exhaustive]`.
   New variants: `HandshakeFailure::{UnknownSshTarget, NoPortDiscovery, NoSshSetup, Discovery, Tunnel, Ssh, TargetMismatch, RemoteListenerAbsent, ChannelOpenRefused}`, `SetupFailure::{InvalidSshSetting, InvalidSshHome}`, `CauseKind::{Discovery, SshBackendUnavailable, SshConfigRefused, TargetMismatch, ChannelOpenRefused}`.
