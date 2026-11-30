@@ -2126,7 +2126,7 @@ dependencies = [
 
 [[package]]
 name = "tasty-net-demo"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "log",
  "russh",
@@ -2145,7 +2145,7 @@ dependencies = [
 
 [[package]]
 name = "tasty-net-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "tasty-net-frame",
@@ -2160,7 +2160,7 @@ dependencies = [
 
 [[package]]
 name = "tasty-net-ffi-link-test"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tasty-net-ffi",
  "uniffi",
@@ -2168,11 +2168,11 @@ dependencies = [
 
 [[package]]
 name = "tasty-net-frame"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "tasty-net-identity"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
@@ -2186,7 +2186,7 @@ dependencies = [
 
 [[package]]
 name = "tasty-net-p2p"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.4.3",
  "quinn",
@@ -2202,7 +2202,7 @@ dependencies = [
 
 [[package]]
 name = "tasty-net-rendezvous"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
@@ -2222,7 +2222,7 @@ dependencies = [
 
 [[package]]
 name = "tasty-net-ssh"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "bcrypt-pbkdf",
@@ -2243,7 +2243,7 @@ dependencies = [
 
 [[package]]
 name = "tasty-net-ssh-config"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "hmac",
@@ -2252,7 +2252,7 @@ dependencies = [
 
 [[package]]
 name = "tasty-net-topology"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.4.3",
  "serde",
@@ -2264,7 +2264,7 @@ dependencies = [
 
 [[package]]
 name = "tasty-net-transport"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.4.3",
  "russh",
