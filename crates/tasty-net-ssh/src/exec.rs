@@ -876,11 +876,13 @@ mod tests {
         assert_eq!(exec.wait(None), Ok(Some(ExitStatus::SessionLost)));
     }
 
-    /// A control that logs each call; a write waits `write_pause` between its start and its end.
+    /// A control that logs each call; a write waits `write_pause` between its start and its end,
+    /// and tells `started`, when there is one, that it started (its "write" is logged).
     #[derive(Default)]
     struct Log {
         calls: Mutex<Vec<String>>,
         write_pause: Duration,
+        started: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     }
 
     impl Log {
@@ -897,6 +899,9 @@ mod tests {
         fn write(&self, data: &[u8]) -> io::Result<()> {
             let data = String::from_utf8_lossy(data);
             self.push(format!("write {data}"));
+            if let Some(started) = &*self.started.lock().unwrap() {
+                started.send(()).expect("the test waits for the write");
+            }
             std::thread::sleep(self.write_pause);
             self.push(format!("wrote {data}"));
             Ok(())
@@ -939,14 +944,16 @@ mod tests {
     #[test]
     fn writes_and_the_eof_of_handles_and_the_exec_keep_one_order() {
         let state = ExecState::new(16);
+        let (started, write_started) = std::sync::mpsc::channel();
         let log = Arc::new(Log {
             write_pause: Duration::from_millis(50),
+            started: Mutex::new(Some(started)),
             ..Log::default()
         });
         let mut exec = exec_logged(&state, &log);
         let first = exec.stdin_handle();
         let writer = std::thread::spawn(move || first.write(b"a"));
-        std::thread::sleep(Duration::from_millis(10));
+        write_started.recv().expect("the write of a started");
         // The write of `a` is under way: the EOF waits for it.
         exec.stdin_handle().close_stdin().expect("eof");
         writer.join().expect("writer").expect("write");
@@ -954,7 +961,7 @@ mod tests {
 
         let second = exec.stdin_handle();
         let writer = std::thread::spawn(move || second.write(b"b"));
-        std::thread::sleep(Duration::from_millis(10));
+        write_started.recv().expect("the write of b started");
         exec.close_stdin().expect("eof");
         writer.join().expect("writer").expect("write");
         io::Write::write_all(exec.stdin(), b"c").expect("write");
