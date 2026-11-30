@@ -21,6 +21,7 @@ use crate::exec::{ExecChannel, ExecFailure, ExecOptionsInput, deadline_of};
 use crate::local_network::LocalNetworkCheck;
 use crate::prompt::SshPrompt;
 use crate::records::{ConnectionRecord, LinkHolder, NetEvent, SettingEntry};
+use crate::sessions::SshSessionRecord;
 use crate::settings::{FfiSettings, show};
 use crate::sftp::{SftpFailure, SftpSession};
 use crate::ssh::{
@@ -602,6 +603,20 @@ impl TastyNet {
     /// The registered SSH targets, by alias. None without SSH.
     pub fn ssh_targets(&self) -> Vec<SshTargetRecord> {
         self.ssh.as_ref().map_or_else(Vec::new, SshState::targets)
+    }
+
+    /// The SSH sessions this object opened, oldest first: every open one and the last
+    /// `sessions.keep_closed` closed ones. A connection's `ssh.session_id` is the `id` of its
+    /// session. Empty without SSH.
+    pub fn ssh_sessions(&self) -> Vec<SshSessionRecord> {
+        let Some(ssh) = &self.ssh else {
+            return Vec::new();
+        };
+        ssh.connector
+            .sessions()
+            .iter()
+            .map(SshSessionRecord::from)
+            .collect()
     }
 
     /// Removes the SSH target of `alias`; `true` when there was one. Links already open to it

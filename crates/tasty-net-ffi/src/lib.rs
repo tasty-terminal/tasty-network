@@ -44,6 +44,7 @@ mod local_network;
 mod net;
 mod prompt;
 mod records;
+mod sessions;
 mod settings;
 mod sftp;
 mod ssh;
@@ -77,6 +78,10 @@ pub use records::{
     NetEvent, PunchModeKind, RedialRecord, ResolvedTargetRecord, SettingEntry,
     SshBackendKindRecord, SshEntryRecord, Transition, ValueSourceRecord,
 };
+pub use sessions::{
+    SshSessionCauseKind, SshSessionCauseRecord, SshSessionHandlesRecord, SshSessionRecord,
+    SshSessionStateKind,
+};
 pub use sftp::{
     SftpEntryRecord, SftpFailure, SftpFileKindRecord, SftpMetadataRecord, SftpReader, SftpSession,
 };
@@ -95,6 +100,8 @@ mod exec_tests;
 mod local_network_tests;
 #[cfg(test)]
 mod p2p_tests;
+#[cfg(test)]
+mod sessions_tests;
 #[cfg(test)]
 mod sftp_tests;
 #[cfg(test)]
