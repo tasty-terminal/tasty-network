@@ -4,7 +4,7 @@ One section per release tag. Each section has two parts: "Wire" lists changes to
 
 All crates share one workspace version and are not published to crates.io. Consumers depend on them through git with `rev` pinned to the commit of a tag.
 
-## v0.2.0
+## Unreleased
 
 ### Wire
 
@@ -39,7 +39,7 @@ Additions:
 - `tasty-net-ffi`: the SSH session list: `TastyNet::ssh_sessions()` with `SshSessionRecord`, `SshSessionHandlesRecord`, `SshSessionStateKind`, `SshSessionCauseRecord` and `SshSessionCauseKind`, and its events in the `EventStream` as `NetEvent::SshSession` with `SshSessionEventRecord`. The bounds are the SSH settings `sessions.keep_closed` and `sessions.event_queue_limit`.
 - `tasty-net-ffi`: the SSH settings query `TastyNet::ssh_inspect(alias, purpose)` with `SshPurposeInput`, `SshInspectionRecord` and its records. It does not connect. For `Discovery` it reads the settings with an empty remote command, so `Match command` and `Match sessiontype` lines can differ from a real discovery.
 
-## Unreleased
+## v0.2.0
 
 - The repository moved to `https://github.com/tasty-terminal/tasty-network`. Consumers change the `git` address of the dependency and keep the same `rev`. GitHub redirects the old address, but do not rely on the redirect.
 
