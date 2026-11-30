@@ -11,7 +11,7 @@
 | 검사 | 하는 일 | 정본 |
 |---|---|---|
 | M.1 | 진행 중인 merge를 커밋하면 아래 merge 커밋 판정으로 허용 여부를 본다 | `scripts/lib/merge-policy.sh` |
-| A.2 | 커밋 대상에 `.rs`가 있으면 `scripts/check.sh fmt` | `scripts/check.sh` |
+| A.2 | 커밋 대상에 `.rs`가 있으면 `scripts/check.sh fmt`. [원격 검사](#원격-검사)를 설정했으면 원격에서 돈다 | `scripts/check.sh` |
 | A.3 | 커밋 대상 중 셸 자산(`.sh`, 셸 shebang 파일)을 shellcheck로 검사하고, macOS bash 3.2가 잘못 읽는 `$이름` 바로 뒤 ASCII 밖 글자가 없는지 본다. shellcheck가 없어 판정하지 못해도 커밋을 막는다 | `scripts/check-shell-assets.sh` |
 
 ## pre-merge-commit
@@ -24,7 +24,7 @@
 
 ## pre-push
 
-push 전에 아래 단계를 `scripts/check.sh`로 돌린다. 앞 단계가 실패해도 뒤 단계를 모두 돌린다. 단계 목록의 정본은 `.githooks/pre-push`다.
+push 전에 아래 단계를 `scripts/check.sh`로 돌린다. 앞 단계가 실패해도 뒤 단계를 모두 돌린다. 단계 목록의 정본은 `.githooks/pre-push`다. [원격 검사](#원격-검사)를 설정했으면 cargo를 쓰는 단계(B.1·B.3·B.4·B.6·B.7)는 원격에서 돌고, 나머지(B.2·B.5·B.8)는 늘 로컬에서 돈다.
 
 | 단계 | 명령 |
 |---|---|
@@ -44,11 +44,28 @@ push 전에 아래 단계를 `scripts/check.sh`로 돌린다. 앞 단계가 실�
 
 단계별 출력은 `$(git rev-parse --git-path hook-logs)/pre-push.<임의>/` 아래 `<단계>.log`에 남는다. 실패한 단계는 마지막 60줄과 로그 경로를 화면에 보여 준다. `summary.log`에 단계별 결과와 걸린 시간이 있다.
 
+## 원격 검사
+
+cargo를 쓰는 훅 단계를 다른 머신에서 돌릴 수 있다. git 설정에 원격 검사 명령의 경로를 적는다.
+
+```sh
+git config tasty-net.remoteCheck /path/to/remote-check
+```
+
+- 설정은 clone의 git 설정이라 레포에 들어가지 않는다. `core.hooksPath`처럼 그 clone의 모든 worktree가 함께 쓰고, 전역 설정(`git config --global`)에 적어도 읽힌다.
+- 키가 없으면 모든 단계가 로컬에서 돈다. 키가 있는데 값을 읽거나 경로로 풀지 못하면(빈 값 포함) 로컬로 넘어가지 않고 판정 불가로 막는다.
+- 훅은 명령을 `<명령> <sha> <단계…>`로 한 번 부른다. 단계는 `scripts/check.sh`의 단계 이름이다. 명령은 그 커밋에서 단계마다 `scripts/check.sh <단계>`를 돌리면 된다. 커밋이 아직 push되지 않았을 수 있으므로 명령이 커밋을 원격 머신으로 옮겨야 한다.
+- pre-commit A.2는 커밋 대상(인덱스)의 트리로 ref 없는 임시 커밋 객체를 만들어(부모는 HEAD, 첫 커밋이라 HEAD가 없으면 부모가 없다) 그 sha와 `fmt`를 넘긴다. 커밋마다 원격 호출이 한 번 는다(커밋 대상에 `.rs`가 있을 때만).
+- pre-push는 git이 stdin으로 주는 ref 줄의 local sha마다 한 번 부른다. 같은 sha는 한 번만, 지우는 push는 넘기지 않는다. 인자 없이 직접 실행하면 stdin을 읽지 않고 HEAD를 넘긴다.
+- 판정은 명령의 종료 코드로 한다. 0은 통과, 1은 실패다. 그 밖의 코드(연결 실패, 실행 못 함 등)는 판정 불가로 보고 커밋·push를 막는다.
+- 명령이 그 sha에서 단계를 실제로 돌리고 결과를 종료 코드로 돌려줄 책임은 설정한 사람에게 있다. 검사 없이 0을 돌려주면 그 단계는 검사되지 않는다. 보낸 커밋은 CI가 그대로 검사한다.
+- 판정과 인자 처리의 정본은 `scripts/lib/remote-check.sh`, 갈래별 동작은 `scripts/test-githooks.sh`(`scripts/check.sh shell`이 돌린다)다. 훅 시험은 CI의 Linux 잡(`repo-checks`)에서 돈다.
+
 ## 알려진 한계
 
 tasty 훅과 같은 동작이다.
 
-- pre-commit의 A.2·A.3은 커밋 대상 파일 이름을 인덱스에서 가져오지만 검사는 작업 트리의 파일 내용으로 한다. 파일 일부만 스테이징하면 커밋될 내용이 아니라 작업 트리의 내용이 검사된다. 그래서 인덱스에 남은 오류를 놓치거나, 작업 트리에만 있는 오류로 커밋이 막힐 수 있다. 부분 스테이징을 했으면 커밋한 뒤 `bash scripts/check.sh fmt`·`bash scripts/check.sh shell`로 다시 본다.
+- pre-commit의 A.2(원격 검사를 설정하지 않았을 때)·A.3은 커밋 대상 파일 이름을 인덱스에서 가져오지만 검사는 작업 트리의 파일 내용으로 한다. 파일 일부만 스테이징하면 커밋될 내용이 아니라 작업 트리의 내용이 검사된다. 그래서 인덱스에 남은 오류를 놓치거나, 작업 트리에만 있는 오류로 커밋이 막힐 수 있다. 부분 스테이징을 했으면 커밋한 뒤 `bash scripts/check.sh fmt`·`bash scripts/check.sh shell`로 다시 본다.
 - A.3은 커밋 대상 경로 목록을 공백으로 나눠 넘긴다. 공백이 든 경로의 셸 파일은 제대로 검사되지 않는다. 셸 파일 이름에 공백을 쓰지 않는다.
-- pre-push는 git이 넘기는 push 대상 ref를 읽지 않고 지금 checkout된 작업 트리를 검사한다. 체크아웃하지 않은 다른 브랜치를 push하거나, 커밋하지 않은 수정이 작업 트리에 있으면 실제로 보내는 커밋과 다른 내용이 검사된다. push할 브랜치를 checkout하고 작업 트리가 깨끗한 상태에서 push한다. 보낸 커밋 자체는 CI가 검사한다.
+- 원격 검사를 설정하지 않은 pre-push와, 설정했을 때의 로컬 단계(B.2·B.5·B.8)는 git이 넘기는 push 대상 ref가 아니라 지금 checkout된 작업 트리를 검사한다. 체크아웃하지 않은 다른 브랜치를 push하거나, 커밋하지 않은 수정이 작업 트리에 있으면 실제로 보내는 커밋과 다른 내용이 검사된다. push할 브랜치를 checkout하고 작업 트리가 깨끗한 상태에서 push한다. 보낸 커밋 자체는 CI가 검사한다.
 
