@@ -239,6 +239,20 @@ pub enum SshFailure {
         /// The notes of the session up to the failure.
         notes: Vec<ConfigNoteRecord>,
     },
+    /// The app's local network check refused a connection of the embedded backend to the local network, or did not answer within
+    /// `embedded.local_network_check_timeout`: no socket was opened. It is not retried.
+    LocalNetworkDenied {
+        /// The host of the first hop (its effective `HostName`).
+        host: String,
+    },
+    /// Android blocked the embedded backend's connection to `addr` for the local network
+    /// permission. It is not retried.
+    LocalNetworkBlocked {
+        /// The host of the first hop (its effective `HostName`).
+        host: String,
+        /// The address the socket connected to (IPv4 dotted, IPv6 compressed).
+        addr: String,
+    },
     /// The SSH session failed after it was set up.
     Session {
         /// What failed.
@@ -294,6 +308,13 @@ impl From<&SshBackendError> for SshFailure {
                 host: host.clone(),
                 tried: tried.clone(),
                 notes: notes(n),
+            },
+            SshBackendError::LocalNetworkDenied { host } => {
+                Self::LocalNetworkDenied { host: host.clone() }
+            }
+            SshBackendError::LocalNetworkBlocked { host, addr } => Self::LocalNetworkBlocked {
+                host: host.clone(),
+                addr: addr.to_string(),
             },
             SshBackendError::Session { detail } => Self::Session {
                 detail: detail.clone(),
@@ -404,6 +425,14 @@ impl fmt::Display for SshFailure {
                 }
                 Ok(())
             }
+            Self::LocalNetworkDenied { host } => write!(
+                f,
+                "The connection to {host} on the local network was not allowed."
+            ),
+            Self::LocalNetworkBlocked { host, addr } => write!(
+                f,
+                "The connection to {host} ({addr}) was blocked for the local network permission."
+            ),
             Self::Session { detail } => write!(f, "The SSH session failed: {detail}"),
             Self::Other { detail } => f.write_str(detail),
         }

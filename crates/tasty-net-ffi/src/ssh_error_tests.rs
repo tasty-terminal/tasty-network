@@ -2,18 +2,21 @@
 //! for each core variant, the core's sentence, and the core's `is_retryable`.
 
 use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use tasty_net_ssh::{
-    ChannelOpenRefused, ConfigNote, HostKeyReason, HostKeyRefusal, NoteAction, NoteClass,
-    PortDiscoveryFailureKind, RefusalNote, RemoteListenerAbsent, SshBackendError, SshBackendKind,
-    TunnelError, UnavailableReason,
+    ChannelOpenRefused, ConfigNote, ExecError, HostKeyReason, HostKeyRefusal, NoteAction,
+    NoteClass, PortDiscoveryFailureKind, RefusalNote, RemoteListenerAbsent, SftpError,
+    SshBackendError, SshBackendKind, TunnelError, UnavailableReason,
 };
 use tasty_net_transport::{Cause, ConnectError, HandshakeError};
 
 use crate::error::HandshakeFailure;
+use crate::exec::ExecFailure;
 use crate::records::{CauseKind, ConnectionCause, SshBackendKindRecord};
+use crate::sftp::SftpFailure;
 use crate::ssh_error::{
     DiscoveryFailureKind, EffectiveTargetRecord, HostKeyReasonKind, SshFailure, TunnelFailure,
     UnavailableReasonKind,
@@ -124,6 +127,17 @@ fn every_backend_error() -> Vec<SshBackendError> {
         SshBackendError::BackendUnavailable {
             backend: SshBackendKind::Embedded,
             reason: UnavailableReason::MemoryKey,
+        },
+        SshBackendError::LocalNetworkDenied {
+            host: "printer.local".to_string(),
+        },
+        SshBackendError::LocalNetworkBlocked {
+            host: "nas".to_string(),
+            addr: IpAddr::V4(Ipv4Addr::new(192, 168, 0, 10)),
+        },
+        SshBackendError::LocalNetworkBlocked {
+            host: "nas6".to_string(),
+            addr: IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0x10)),
         },
     ]
 }
@@ -313,12 +327,72 @@ fn the_ssh_causes_of_the_connection_list_have_their_own_kinds() {
             Cause::ChannelOpenRefused(4),
             CauseKind::ChannelOpenRefused { code: 4 },
         ),
+        (Cause::LocalNetworkDenied, CauseKind::LocalNetworkDenied),
+        (Cause::LocalNetworkBlocked, CauseKind::LocalNetworkBlocked),
     ];
     for (core, want) in cases {
         let ffi = ConnectionCause::from(&core);
         assert_eq!(ffi.kind, want);
+        assert_eq!(ffi.code, core.as_str());
         assert_eq!(ffi.text, core.to_string());
         assert_eq!(ffi.retryable, core.is_retryable());
+    }
+}
+
+/// The two local network errors keep the host and the address (as the core's `IpAddr` text),
+/// and arrive the same way through the handshake, exec and SFTP errors.
+#[test]
+fn the_local_network_errors_keep_the_host_and_the_address_at_every_entry() {
+    let denied = SshBackendError::LocalNetworkDenied {
+        host: "printer.local".to_string(),
+    };
+    assert_eq!(
+        SshFailure::from(&denied),
+        SshFailure::LocalNetworkDenied {
+            host: "printer.local".to_string(),
+        }
+    );
+    for (addr, text) in [
+        (IpAddr::V4(Ipv4Addr::new(192, 168, 0, 10)), "192.168.0.10"),
+        (
+            IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0x10)),
+            "fe80::10",
+        ),
+    ] {
+        let blocked = SshBackendError::LocalNetworkBlocked {
+            host: "nas".to_string(),
+            addr,
+        };
+        assert_eq!(
+            SshFailure::from(&blocked),
+            SshFailure::LocalNetworkBlocked {
+                host: "nas".to_string(),
+                addr: text.to_string(),
+            }
+        );
+    }
+    let blocked = SshBackendError::LocalNetworkBlocked {
+        host: "nas".to_string(),
+        addr: IpAddr::V4(Ipv4Addr::new(192, 168, 0, 10)),
+    };
+    for core in [denied, blocked] {
+        let connect = ConnectError::Backend(core.clone());
+        let handshake = HandshakeFailure::from(&connect);
+        match &handshake {
+            HandshakeFailure::Ssh { failure } => assert_eq!(*failure, SshFailure::from(&core)),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(handshake.to_string(), connect.to_string());
+        assert!(!handshake.is_retryable());
+        assert_eq!(handshake.is_retryable(), connect.is_retryable());
+        match ExecFailure::from(&ExecError::Backend(core.clone())) {
+            ExecFailure::Ssh { failure } => assert_eq!(failure, SshFailure::from(&core)),
+            other => panic!("{other:?}"),
+        }
+        match SftpFailure::from(&SftpError::Backend(core.clone())) {
+            SftpFailure::Ssh { failure } => assert_eq!(failure, SshFailure::from(&core)),
+            other => panic!("{other:?}"),
+        }
     }
 }
 

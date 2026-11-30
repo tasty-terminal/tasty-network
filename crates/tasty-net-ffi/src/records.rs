@@ -392,6 +392,12 @@ pub enum CauseKind {
         /// Which endpoint error it was.
         kind: P2pFailureKind,
     },
+    /// The app's local network check refused the embedded backend's connection, or did not
+    /// answer in time: no socket was opened. It stays until the app's answer changes.
+    LocalNetworkDenied,
+    /// Android blocked the embedded backend's connection for the local network permission.
+    /// It stays until the permission changes.
+    LocalNetworkBlocked,
     /// A cause this version does not know.
     Other,
 }
@@ -451,6 +457,8 @@ impl From<&Cause> for ConnectionCause {
             Cause::P2pUnavailable { kind, .. } => CauseKind::P2pUnavailable {
                 kind: (*kind).into(),
             },
+            Cause::LocalNetworkDenied => CauseKind::LocalNetworkDenied,
+            Cause::LocalNetworkBlocked => CauseKind::LocalNetworkBlocked,
             _ => CauseKind::Other,
         };
         Self {
