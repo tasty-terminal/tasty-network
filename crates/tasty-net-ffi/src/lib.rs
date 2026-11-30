@@ -40,6 +40,7 @@ uniffi::setup_scaffolding!("tasty_net");
 mod channel;
 mod error;
 mod exec;
+mod inspect;
 mod local_network;
 mod net;
 mod prompt;
@@ -63,6 +64,11 @@ pub use error::{
 pub use exec::{
     EnvVar, ExecChannel, ExecEventRecord, ExecFailure, ExecOptionsInput, ExecOutputRecord,
     ExecStreamKind, ExitRecord,
+};
+pub use inspect::{
+    ConfigFileRecord, ConfigFileStateKind, ResolverStateKind, SelectedBackendReasonKind,
+    SelectedBackendRecord, SshBackendChoiceRecord, SshInspectionRecord, SshPurposeInput,
+    TargetInspectionRecord,
 };
 pub use local_network::{LocalNetworkCheck, LocalNetworkCheckError};
 pub use net::{
@@ -96,6 +102,8 @@ pub use ssh_error::{
 pub use store::{PeerKeyStore, PeerStoreError, PinResult};
 #[cfg(test)]
 mod exec_tests;
+#[cfg(test)]
+mod inspect_tests;
 #[cfg(test)]
 mod local_network_tests;
 #[cfg(test)]

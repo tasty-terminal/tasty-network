@@ -20,9 +20,9 @@ use tasty_net_ffi::{
     AttachOptions, CancelHandle, ExecChannel, ExecEventRecord, ExecFailure, ExecOptionsInput,
     ExecStreamKind, ExitRecord, FrameTag, HandshakeFailure, HostKeyQuestionRecord,
     HostKeyReasonKind, KeyboardInteractiveRecord, LinkHolder, MemoryKeyFailure, PortDiscoveryInput,
-    PortModeKind, RequestOptions, SftpFailure, SftpFileKindRecord, SshBackendKindRecord,
-    SshFailure, SshKey, SshPrompt, SshPromptError, SshSettingInput, SshSettingValue, SshSetup,
-    SshTargetInput, TastyNet, TastyNetConfig,
+    PortModeKind, RequestOptions, SftpFailure, SftpFileKindRecord, SshBackendChoiceRecord,
+    SshBackendKindRecord, SshFailure, SshKey, SshPrompt, SshPromptError, SshPurposeInput,
+    SshSettingInput, SshSettingValue, SshSetup, SshTargetInput, TastyNet, TastyNetConfig,
 };
 
 /// How long a step that connects may take.
@@ -1135,6 +1135,25 @@ fn a_memory_key_signs_in_and_shows_only_its_fingerprint() {
         Err(other) => panic!("{other}"),
         Ok(_) => panic!("101 keys were taken"),
     }
+    // The settings query of that target says the same and shows no key, only the refusal.
+    let inspection = net
+        .ssh_inspect(Some("h".to_string()), SshPurposeInput::Tunnel)
+        .expect("inspect");
+    assert!(matches!(
+        &inspection.backend,
+        SshBackendChoiceRecord::Refused {
+            failure: SshFailure::ConfigRefused { .. }
+        }
+    ));
+    assert!(inspection.shown_backend.is_some());
+    assert!(
+        inspection
+            .target
+            .as_ref()
+            .is_some_and(|t| t.refusal.is_some()),
+        "{inspection:?}"
+    );
+    seen.push(format!("{inspection:?}"));
 
     let all = seen.join("\n");
     let logged = logs().lock().unwrap().clone();

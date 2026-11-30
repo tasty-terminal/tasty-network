@@ -393,7 +393,7 @@ pub struct SshTargetRecord {
     pub keys: Vec<KeyFingerprintRecord>,
 }
 
-/// Why an SSH target was not registered.
+/// Why an SSH target was not registered or queried.
 #[uniffi::export(Display)]
 #[derive(Debug, uniffi::Error)]
 #[non_exhaustive]
@@ -409,6 +409,11 @@ pub enum SshTargetFailure {
         /// The field's name.
         field: String,
     },
+    /// No SSH target is registered under the alias.
+    UnknownSshTarget {
+        /// The alias.
+        alias: String,
+    },
 }
 
 impl fmt::Display for SshTargetFailure {
@@ -419,6 +424,9 @@ impl fmt::Display for SshTargetFailure {
             Self::EmptyDestination => f.write_str("the SSH target destination is empty"),
             Self::EmptyDiscoveryField { field } => {
                 write!(f, "the port discovery field {field} is empty")
+            }
+            Self::UnknownSshTarget { alias } => {
+                write!(f, "no SSH target is registered as {alias}")
             }
         }
     }

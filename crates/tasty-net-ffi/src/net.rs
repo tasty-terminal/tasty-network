@@ -18,6 +18,7 @@ use tasty_net_transport::{
 use crate::channel::{AttachLink, CancelHandle, RequestChannel};
 use crate::error::{HandshakeFailure, SetupFailure};
 use crate::exec::{ExecChannel, ExecFailure, ExecOptionsInput, deadline_of};
+use crate::inspect::{SshInspectionRecord, SshPurposeInput};
 use crate::local_network::LocalNetworkCheck;
 use crate::prompt::SshPrompt;
 use crate::records::{ConnectionRecord, LinkHolder, NetEvent, SettingEntry};
@@ -683,6 +684,30 @@ impl TastyNet {
             .iter()
             .map(SshSessionRecord::from)
             .collect()
+    }
+
+    /// The SSH settings query: every SSH setting with its source, the backend choice, and the
+    /// embedded resolver's reading of the target registered as `alias` (none: no target) for
+    /// `purpose`: the files read, their notes, the resolution and why it was refused. It does
+    /// not connect and runs no other program; it reads the configuration files, so it blocks.
+    /// For `Discovery` it resolves an empty remote command, so `Match command` and
+    /// `Match sessiontype` lines can differ from a real discovery.
+    pub fn ssh_inspect(
+        &self,
+        alias: Option<String>,
+        purpose: SshPurposeInput,
+    ) -> Result<SshInspectionRecord, SshTargetFailure> {
+        let ssh = self.ssh.as_ref().ok_or(SshTargetFailure::NoSshSetup)?;
+        let entry = match alias {
+            Some(alias) => Some(
+                ssh.entry(&alias)
+                    .ok_or(SshTargetFailure::UnknownSshTarget { alias })?,
+            ),
+            None => None,
+        };
+        let target = entry.as_ref().map(|e| &e.target);
+        let inspection = ssh.connector.inspect(target, purpose.into());
+        Ok(SshInspectionRecord::from(&inspection))
     }
 
     /// Removes the SSH target of `alias`; `true` when there was one. Links already open to it
