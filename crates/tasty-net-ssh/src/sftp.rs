@@ -918,7 +918,19 @@ impl SftpClient {
     /// channel, the system one ends its `ssh` child. The files' calls fail with
     /// [`SftpError::SessionLost`] after it, also for what russh-sftp read ahead for them.
     pub fn close(self) -> Result<(), SftpError> {
-        self.shared.closed.store(true, Ordering::Release);
+        self.shutdown()
+    }
+
+    /// [`Self::close`] through a shared reference: other references to the client (a call
+    /// under way on another thread) do not keep the session open. Calls of the client and its
+    /// files that start after it fail with [`SftpError::SessionLost`]; a call already under
+    /// way can still give its result or the server's status. It blocks until the backend
+    /// records the end, `discovery.stderr_grace` and four `discovery.poll_max` at most. A
+    /// later call does nothing and gives `Ok`.
+    pub fn shutdown(&self) -> Result<(), SftpError> {
+        if self.shared.closed.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
         let session = Arc::clone(&self.session);
         // The end of the input first (the server's own way to end), then the backend side.
         let closed = self.shared.run_anyway(async move { session.close().await });

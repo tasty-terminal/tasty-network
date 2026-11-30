@@ -1381,6 +1381,26 @@ fn a_close_ends_the_files_although_russh_sftp_holds_their_bytes_or_their_end() {
     assert_eq!(ended.close(), Err(SftpError::SessionLost));
 }
 
+/// A close through a shared reference ends the session for every reference: a read that starts
+/// after it, on a file opened before it, is the session lost, as is a call through another
+/// reference; a second close gives `Ok`.
+#[test]
+fn a_shutdown_through_a_shared_reference_ends_the_session_for_every_reference() {
+    let settings = SshSettings::new();
+    let client = Arc::new(pair(&settings, Fake::default()).client.unwrap());
+    let other = Arc::clone(&client);
+    let file = client.open("/home/u/f").unwrap();
+    assert_eq!(file.read(1).unwrap(), content()[..1]);
+    client.shutdown().unwrap();
+    assert_eq!(file.read(1), Err(SftpError::SessionLost));
+    assert!(matches!(
+        other.metadata("/home/u/f"),
+        Err(SftpError::SessionLost)
+    ));
+    assert_eq!(other.shutdown(), Ok(()));
+    assert_eq!(file.close(), Err(SftpError::SessionLost));
+}
+
 /// Once the backend recorded the stream's end (the embedded channel's `ChannelTimeout`, a
 /// lost session, …), the calls of an open file fail as that end, although russh-sftp still
 /// holds bytes of an answer or the end of the file for it.
