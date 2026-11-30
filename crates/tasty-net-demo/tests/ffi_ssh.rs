@@ -262,10 +262,11 @@ impl SshPrompt for Answers {
     fn password(&self, user: String, host: String) -> Result<Option<String>, SshPromptError> {
         self.record(format!("password {user}@{host}"));
         if let Some(asked) = self.asked.lock().unwrap().take() {
-            let _ = asked.send(());
+            asked.send(()).expect("the test waits for the question");
         }
         if let Some(hold) = self.hold.lock().unwrap().take() {
-            let _ = hold.recv_timeout(STEP);
+            // The test lets the answer go by dropping its sender.
+            let _released: Result<(), mpsc::RecvTimeoutError> = hold.recv_timeout(STEP);
         }
         Ok(self.password.clone())
     }
