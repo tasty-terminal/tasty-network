@@ -208,7 +208,10 @@ pub enum ConnectError {
     /// No SSH backend was chosen ([`SshBackendError::NotFound`]), the chosen one cannot serve
     /// the target ([`SshBackendError::BackendUnavailable`]), or the embedded backend's
     /// resolution refused the target ([`SshBackendError::ConfigRefused`]); nothing reached the
-    /// network.
+    /// network. Also the embedded backend's local network errors, from port discovery or the
+    /// tunnel: the application's check refused the connection
+    /// ([`SshBackendError::LocalNetworkDenied`], no socket was opened) or Android blocked it
+    /// ([`SshBackendError::LocalNetworkBlocked`]).
     #[cfg(feature = "ssh")]
     Backend(SshBackendError),
     /// The tunnel would reach another host, port, user or jump than the port discovery did
@@ -245,7 +248,8 @@ impl ConnectError {
             Self::TargetMismatch { .. } => false,
             // Only a backend not found may change: OpenSSH may be installed before the next
             // attempt, which chooses again. A refused resolution, a missing user or a backend
-            // that cannot serve the target stays until the configuration changes.
+            // that cannot serve the target stays until the configuration changes, and a local
+            // network error until the application's permission does.
             #[cfg(feature = "ssh")]
             Self::Backend(error) => matches!(error, SshBackendError::NotFound { .. }),
             Self::P2p(error) => match error {

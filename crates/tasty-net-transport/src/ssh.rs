@@ -500,17 +500,37 @@ impl SshTransport {
         target: &SshTarget,
         discovered: &Discovered<ParsedRecord>,
         remote_port: u16,
+        cancel: &AttemptCancel,
     ) -> Result<SshTunnel, ConnectError> {
         let expected = self
             .connector
             .discovery_target(selected, target, discovered)
             .map_err(|e| ConnectError::Tunnel(TunnelError::Backend(e)))?;
+        self.open_tunnel(selected, target, remote_port, expected.as_ref(), cancel)
+    }
+
+    /// Opens the tunnel under the attempt's cancel: it reaches the tunnel's session open, also
+    /// while the local network check is waited for (docs/design/mobile.md "직접 LAN 연결").
+    fn open_tunnel(
+        &self,
+        selected: &SelectedBackend,
+        target: &SshTarget,
+        remote_port: u16,
+        expected: Option<&tasty_net_ssh::EffectiveTarget>,
+        cancel: &AttemptCancel,
+    ) -> Result<SshTunnel, ConnectError> {
+        let _scope = cancel.ssh_cancel().scope();
         self.connector
-            .tunnel(selected, target, remote_port, expected.as_ref())
+            .tunnel(selected, target, remote_port, expected)
             .map_err(|e| match e {
                 TunnelError::TargetMismatch { discovery, tunnel } => {
                     ConnectError::TargetMismatch { discovery, tunnel }
                 }
+                // A local network error is not a tunnel that failed: it is not retried.
+                TunnelError::Backend(
+                    error @ (SshBackendError::LocalNetworkDenied { .. }
+                    | SshBackendError::LocalNetworkBlocked { .. }),
+                ) => ConnectError::Backend(error),
                 other => ConnectError::Tunnel(other),
             })
     }
@@ -663,7 +683,8 @@ impl SshTransport {
                 if let Some(entry) = entry {
                     entry.phase(Phase::Tunnel);
                 }
-                let established = self.establish(&selected, target, &discovered, record.port);
+                let established =
+                    self.establish(&selected, target, &discovered, record.port, cancel);
                 if cancel.is_cancelled() {
                     if let Ok(tunnel) = established {
                         OwnedTunnel(Arc::new(tunnel)).cancel();
@@ -1042,7 +1063,8 @@ fn tunnel_info(selected: &SelectedBackend, tunnel: &SshTunnel) -> SshEntryInfo {
 /// configuration refusal while the cancel was being set: the attempt was stopped, and a stopped
 /// attempt is not shown as refused. A refusal of the discovery purpose only (`Match command`,
 /// `Match sessiontype`) ends like the tunnel purpose's refusal in [`SshTransport::choose`]:
-/// [`ConnectError::Backend`] with the entry's notes, not a retried discovery failure.
+/// [`ConnectError::Backend`] with the entry's notes, not a retried discovery failure. So does a
+/// local network error (`SshBackendError::LocalNetworkDenied`, `LocalNetworkBlocked`).
 fn discovery_error(
     e: PortDiscoveryError,
     cancelled: bool,
@@ -1050,6 +1072,11 @@ fn discovery_error(
 ) -> ConnectError {
     if e.kind() == PortDiscoveryFailureKind::Cancelled || cancelled {
         return ConnectError::Cancelled;
+    }
+    // The application's local network check refused the connection, or Android blocked it:
+    // not a retried discovery failure either.
+    if let Some(error) = e.local_network() {
+        return ConnectError::Backend(error.clone());
     }
     let Some(refusal) = e.config_refused() else {
         return ConnectError::Discovery(e);
@@ -1634,6 +1661,165 @@ mod discovery_error_tests {
             discovery_error(refused_discovery(&dir), true, None),
             ConnectError::Cancelled
         ));
+        if let Err(e) = std::fs::remove_dir_all(&dir) {
+            eprintln!("could not remove {}: {e}", dir.display());
+        }
+    }
+
+    /// A local network check that refuses every connection.
+    struct Refuse;
+
+    impl tasty_net_ssh::LocalNetworkCheck for Refuse {
+        fn allow(&self, _host: &str, _addr: Option<std::net::IpAddr>) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_local_network_error_is_a_backend_error_with_its_own_cause_and_no_retry() {
+        let dir = std::env::temp_dir().join(format!(
+            "tasty-net-transport-local-network-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let file = dir.join("config");
+        // A private address: the check is asked, refuses, and no socket is opened.
+        std::fs::write(
+            &file,
+            "Host *\n  HostName 10.255.255.1\n  Port 9\n  ConnectTimeout 1\n",
+        )
+        .expect("config");
+        let mut settings = SshSettings::new();
+        for (key, value) in [
+            ("ssh.backend", "embedded".to_string()),
+            ("embedded.config_file", file.to_string_lossy().into_owned()),
+            ("embedded.system_config_file", "none".to_string()),
+            ("embedded.home", dir.to_string_lossy().into_owned()),
+            ("embedded.local_user", "u".to_string()),
+        ] {
+            settings.set_text(key, &value).expect(key);
+        }
+        let connector = SshConnector::new(settings).with_local_network_check(Arc::new(Refuse));
+        let transport = SshTransport::from_connector(
+            connector,
+            PortDiscoveryConfig {
+                remote_program: "tasty".into(),
+                remote_args: vec!["port".into()],
+                data_dir: ".tasty".into(),
+                port_file: "port".into(),
+                explicit_port_file: None,
+            },
+            PortMode::FileUnix,
+        );
+        let denied = SshBackendError::LocalNetworkDenied {
+            host: "10.255.255.1".into(),
+        };
+        let error = match transport.connect(&SshTarget::parse("h.example"), &AttemptCancel::new()) {
+            Err(error) => error,
+            Ok(_) => panic!("connected"),
+        };
+        match &error {
+            ConnectError::Backend(e) => assert_eq!(*e, denied),
+            other => panic!("{other:?}"),
+        }
+        assert!(!error.is_retryable());
+        let cause = Cause::of_connect(&error);
+        assert_eq!(
+            (cause.as_str(), cause.is_retryable()),
+            ("local_network_denied", false)
+        );
+        let blocked = ConnectError::Backend(SshBackendError::LocalNetworkBlocked {
+            host: "h".into(),
+            addr: std::net::IpAddr::from([192, 168, 0, 2]),
+        });
+        assert!(!blocked.is_retryable());
+        let cause = Cause::of_connect(&blocked);
+        assert_eq!(
+            (cause.as_str(), cause.is_retryable()),
+            ("local_network_blocked", false)
+        );
+        // A refused resolution keeps its own cause.
+        let refused = ConnectError::Backend(SshBackendError::UserRequired { host: "h".into() });
+        assert_eq!(Cause::of_connect(&refused).as_str(), "ssh_config_refused");
+        if let Err(e) = std::fs::remove_dir_all(&dir) {
+            eprintln!("could not remove {}: {e}", dir.display());
+        }
+    }
+
+    /// A local network check that allows after a while and counts the answers.
+    struct SlowAllow(std::sync::atomic::AtomicUsize);
+
+    impl tasty_net_ssh::LocalNetworkCheck for SlowAllow {
+        fn allow(&self, _host: &str, _addr: Option<std::net::IpAddr>) -> bool {
+            std::thread::sleep(Duration::from_millis(1500));
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            true
+        }
+    }
+
+    #[test]
+    fn the_tunnel_open_sees_the_attempt_cancel_while_the_local_network_check_is_waited_for() {
+        let dir = std::env::temp_dir().join(format!(
+            "tasty-net-transport-local-network-cancel-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let file = dir.join("config");
+        std::fs::write(
+            &file,
+            "Host *\n  HostName 10.255.255.1\n  Port 9\n  ConnectTimeout 1\n",
+        )
+        .expect("config");
+        let mut settings = SshSettings::new();
+        for (key, value) in [
+            ("ssh.backend", "embedded".to_string()),
+            ("embedded.config_file", file.to_string_lossy().into_owned()),
+            ("embedded.system_config_file", "none".to_string()),
+            ("embedded.home", dir.to_string_lossy().into_owned()),
+            ("embedded.local_user", "u".to_string()),
+        ] {
+            settings.set_text(key, &value).expect(key);
+        }
+        let check = Arc::new(SlowAllow(std::sync::atomic::AtomicUsize::new(0)));
+        let connector = SshConnector::new(settings).with_local_network_check(
+            Arc::clone(&check) as Arc<dyn tasty_net_ssh::LocalNetworkCheck>
+        );
+        let transport = SshTransport::from_connector(
+            connector,
+            PortDiscoveryConfig {
+                remote_program: "tasty".into(),
+                remote_args: vec!["port".into()],
+                data_dir: ".tasty".into(),
+                port_file: "port".into(),
+                explicit_port_file: None,
+            },
+            PortMode::FileUnix,
+        );
+        let target = SshTarget::parse("h.example");
+        let selected = transport.connector.select(&target).expect("embedded");
+        let cancel = AttemptCancel::new();
+        let canceller = {
+            let cancel = cancel.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                cancel.cancel();
+            })
+        };
+        let started = Instant::now();
+        let opened = transport.open_tunnel(&selected, &target, 1, None, &cancel);
+        assert!(opened.is_err());
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "{:?}",
+            started.elapsed()
+        );
+        canceller.join().expect("the canceller");
+        // The check was asked and its answer came after the open ended.
+        let limit = Instant::now() + Duration::from_secs(20);
+        while check.0.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < limit, "the check did not return");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         if let Err(e) = std::fs::remove_dir_all(&dir) {
             eprintln!("could not remove {}: {e}", dir.display());
         }

@@ -173,6 +173,13 @@ pub enum Cause {
     /// resolution refused it, or the chosen backend cannot serve it (a target with memory keys
     /// on the system backend). The same configuration gives the same result.
     SshConfigRefused,
+    /// The application's local network check refused the embedded backend's connection to
+    /// the local network (`SshBackendError::LocalNetworkDenied`): no socket was opened. It
+    /// stays until the application's permission changes.
+    LocalNetworkDenied,
+    /// Android blocked the embedded backend's connection for the local network permission
+    /// (`SshBackendError::LocalNetworkBlocked`). It stays until the permission changes.
+    LocalNetworkBlocked,
     /// Port discovery and the tunnel would reach different targets; no token was sent. The
     /// same configuration gives the same result.
     TargetMismatch,
@@ -280,6 +287,8 @@ impl Cause {
             Self::TunnelFailed(_) => "tunnel_failed",
             Self::SshBackendUnavailable => "ssh_backend_unavailable",
             Self::SshConfigRefused => "ssh_config_refused",
+            Self::LocalNetworkDenied => "local_network_denied",
+            Self::LocalNetworkBlocked => "local_network_blocked",
             Self::TargetMismatch => "target_mismatch",
             Self::TunnelExited => "tunnel_exited",
             Self::RemoteListenerAbsent => "remote_listener_absent",
@@ -323,6 +332,8 @@ impl Cause {
             | Self::HandshakeFailed(_)
             | Self::P2pUnavailable { .. }
             | Self::SshConfigRefused
+            | Self::LocalNetworkDenied
+            | Self::LocalNetworkBlocked
             | Self::TargetMismatch
             | Self::Cancelled
             | Self::ClosedHere => false,
@@ -361,9 +372,17 @@ impl Cause {
             ConnectError::Backend(tasty_net_ssh::SshBackendError::NotFound { .. }) => {
                 Self::SshBackendUnavailable
             }
+            #[cfg(feature = "ssh")]
+            ConnectError::Backend(tasty_net_ssh::SshBackendError::LocalNetworkDenied {
+                ..
+            }) => Self::LocalNetworkDenied,
+            #[cfg(feature = "ssh")]
+            ConnectError::Backend(tasty_net_ssh::SshBackendError::LocalNetworkBlocked {
+                ..
+            }) => Self::LocalNetworkBlocked,
             // The transport gives `Backend` only for the choice and the resolution before
-            // connecting: the other errors are a refused resolution, a missing user or a
-            // backend that cannot serve the target.
+            // connecting and for the local network errors: the other errors are a refused
+            // resolution, a missing user or a backend that cannot serve the target.
             #[cfg(feature = "ssh")]
             ConnectError::Backend(_) => Self::SshConfigRefused,
             #[cfg(feature = "ssh")]
