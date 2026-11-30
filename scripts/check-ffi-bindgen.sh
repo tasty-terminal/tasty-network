@@ -6,12 +6,13 @@
 #   - 두 네임스페이스(tasty_net, tasty_link_test)의 Kotlin 파일과 Swift 파일이 모두 생긴다
 #   - tasty_net의 Kotlin 패키지는 crates/tasty-net-ffi/uniffi.toml의 값(uniffi/tasty_net 폴더)이다
 #   - 두 Kotlin 파일이 모두 입력 라이브러리 이름(tasty_net_ffi_link_test)을 싣는다(cdylib_name 없음)
-#   - tasty_net의 Kotlin 파일이 앱이 구현하는 SSH 콜백 SshPrompt를 선언한다(선언 줄 하나)
+#   - tasty_net의 Kotlin 파일이 앱이 구현하는 SSH 콜백 SshPrompt와 LocalNetworkCheck를 선언한다(콜백마다
+#     선언 줄 하나)
 #   - 라이브러리의 동적 심벌 표에 두 크레이트의 export가 정의되어 있다. nm으로 정의된 동적 심벌만 읽고
 #     (Linux nm -D --defined-only, macOS nm -gU), 이름이 접두(uniffi_tasty_net_ffi_fn_,
 #     uniffi_tasty_net_ffi_link_test_fn_)와 소문자·숫자·밑줄로만 된 함수 심벌(T)을 센다. 이름 일부만 맞는 줄과
-#     미정의 참조(U)는 세지 않는다. 정해 둔 심벌(TastyNet의 두 생성자, SSH 입구 메서드, SshKey 생성자, 시험 cdylib의
-#     함수)이 꼭 있어야 한다. nm이 없거나 이 OS의 심벌 표를 읽을 줄 모르면 실패한다(건너뛰지 않는다)
+#     미정의 참조(U)는 세지 않는다. 정해 둔 심벌(TastyNet의 두 생성자, SSH 입구·세션 목록·설정 조회 메서드,
+#     SshKey 생성자, 시험 cdylib의 함수)이 꼭 있어야 한다. nm이 없거나 이 OS의 심벌 표를 읽을 줄 모르면 실패한다(건너뛰지 않는다)
 #
 # 사용: bash scripts/check-ffi-bindgen.sh               빌드·생성·판정
 #       bash scripts/check-ffi-bindgen.sh --self-test   판정 함수를 가짜 생성 폴더로 시험한다
@@ -27,6 +28,8 @@ cd "$(dirname "$0")/.."
 TAG="[ffi-bindgen]"
 LIB_NAME=tasty_net_ffi_link_test
 NET_KT=uniffi/tasty_net/tasty_net.kt
+# 앱이 구현하는 콜백 가운데 tasty_net Kotlin 파일에 선언 줄이 꼭 있어야 하는 것.
+CALLBACKS=(SshPrompt LocalNetworkCheck)
 APP_KT=uniffi/tasty_link_test/tasty_link_test.kt
 
 run() {
@@ -54,23 +57,28 @@ verdict() {
         echo "${TAG} 실패: ${NET_KT}의 package 줄이 uniffi.tasty_net이 아니다" >&2
         failed=1
     fi
-    if [[ -s "$out/$NET_KT" ]] && ! grep -q '^public interface SshPrompt {$' "$out/$NET_KT"; then
-        echo "${TAG} 실패: ${NET_KT}에 SshPrompt 콜백 선언(public interface SshPrompt {)이 없다" >&2
-        failed=1
-    fi
+    local callback
+    for callback in "${CALLBACKS[@]}"; do
+        if [[ -s "$out/$NET_KT" ]] && ! grep -q "^public interface ${callback} {\$" "$out/$NET_KT"; then
+            echo "${TAG} 실패: ${NET_KT}에 ${callback} 콜백 선언(public interface ${callback} {)이 없다" >&2
+            failed=1
+        fi
+    done
     return "$failed"
 }
 
 NET_PREFIX=uniffi_tasty_net_ffi_fn_
 APP_PREFIX=uniffi_tasty_net_ffi_link_test_fn_
-# 꼭 있어야 하는 export: tasty_net_ffi는 TastyNet의 두 생성자와 SSH 입구 메서드, 메모리 키 SshKey의 두
-# 생성자, 시험 cdylib은 함수 하나.
+# 꼭 있어야 하는 export: tasty_net_ffi는 TastyNet의 두 생성자와 SSH 입구 메서드, 세션 목록과 설정 조회
+# 메서드, 메모리 키 SshKey의 두 생성자, 시험 cdylib은 함수 하나.
 NET_REQUIRED=(
     "${NET_PREFIX}constructor_tastynet_new"
     "${NET_PREFIX}constructor_tastynet_new_with_ssh"
     "${NET_PREFIX}method_tastynet_open_ssh_attach"
     "${NET_PREFIX}method_tastynet_ssh_exec"
     "${NET_PREFIX}method_tastynet_sftp"
+    "${NET_PREFIX}method_tastynet_ssh_sessions"
+    "${NET_PREFIX}method_tastynet_ssh_inspect"
     "${NET_PREFIX}constructor_sshkey_new"
     "${NET_PREFIX}constructor_sshkey_new_encrypted"
 )
@@ -137,10 +145,12 @@ self_test() {
     # 이름|기대(0 통과, 1 실패)|만들 파일(;로 나눈다, 파일:내용)
     local good_net="package uniffi.tasty_net
 public interface SshPrompt {
+public interface LocalNetworkCheck {
 return \"${LIB_NAME}\""
     local cases=(
         "모두 있다|0|net;app;swift;swift2"
         "SshPrompt 선언이 없다|1|netnoprompt;app;swift;swift2"
+        "LocalNetworkCheck 선언이 없다|1|netnocheck;app;swift;swift2"
         "SshPrompt가 다른 선언 안의 이름뿐|1|netnested;app;swift;swift2"
         "앱 Kotlin이 없다|1|net;swift;swift2"
         "Swift가 없다|1|net;app"
@@ -157,18 +167,25 @@ return \"${LIB_NAME}\""
         for part in "${parts[@]}"; do
             case "$part" in
                 net) printf '%s\n' "$good_net" >"$dir/$NET_KT" ;;
-                netnoprompt) printf 'package uniffi.tasty_net\nreturn "%s"\n' "$LIB_NAME" >"$dir/$NET_KT" ;;
-                netnested)
-                    printf 'package uniffi.tasty_net\nclass SshPromptImpl : SshPrompt {\nreturn "%s"\n' \
+                netnoprompt)
+                    printf 'package uniffi.tasty_net\npublic interface LocalNetworkCheck {\nreturn "%s"\n' \
                         "$LIB_NAME" >"$dir/$NET_KT"
                     ;;
+                netnocheck)
+                    printf 'package uniffi.tasty_net\npublic interface SshPrompt {\nreturn "%s"\n' \
+                        "$LIB_NAME" >"$dir/$NET_KT"
+                    ;;
+                netnested)
+                    printf 'package uniffi.tasty_net\nclass SshPromptImpl : SshPrompt {\n%s\nreturn "%s"\n' \
+                        'public interface LocalNetworkCheck {' "$LIB_NAME" >"$dir/$NET_KT"
+                    ;;
                 netother)
-                    printf 'package uniffi.tasty_net\npublic interface SshPrompt {\nreturn "uniffi_tasty_net"\n' \
-                        >"$dir/$NET_KT"
+                    printf 'package uniffi.tasty_net\npublic interface SshPrompt {\n%s\nreturn "uniffi_tasty_net"\n' \
+                        'public interface LocalNetworkCheck {' >"$dir/$NET_KT"
                     ;;
                 netpkg)
-                    printf 'package com.example\npublic interface SshPrompt {\nreturn "%s"\n' "$LIB_NAME" \
-                        >"$dir/$NET_KT"
+                    printf 'package com.example\npublic interface SshPrompt {\n%s\nreturn "%s"\n' \
+                        'public interface LocalNetworkCheck {' "$LIB_NAME" >"$dir/$NET_KT"
                     ;;
                 app) printf 'package uniffi.tasty_link_test\nreturn "%s"\n' "$LIB_NAME" >"$dir/$APP_KT" ;;
                 swift) echo "// swift" >"$dir/tasty_net.swift" ;;
