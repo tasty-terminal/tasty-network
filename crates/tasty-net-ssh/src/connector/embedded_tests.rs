@@ -3083,6 +3083,68 @@ fn jump_hosts_that_print_the_same_text_are_still_compared_hop_by_hop() {
     }
 }
 
+/// The file boundary of the bindings (docs/design/mobile.md "바인딩 API (2단계, SSH)"): with
+/// `GlobalKnownHostsFile=none` as the first override, the global known hosts list is empty, so
+/// no file under `/etc/ssh` is read. A later override and the configuration file do not
+/// change it (the first value wins); the target's own option comes before the overrides and
+/// does.
+#[test]
+fn a_first_override_of_no_global_known_hosts_holds_unless_the_target_says_otherwise() {
+    use crate::embedded::resolve::{Purpose, load, resolve_chain};
+    let dir = Dir::new("global-known-hosts");
+    let user_file = dir.0.join("known_hosts");
+    let in_dir = |name: &str| dir.0.join(name).to_string_lossy().into_owned();
+    let file = dir.0.join("config");
+    std::fs::write(
+        &file,
+        format!(
+            "Host *\n  UserKnownHostsFile \"{}\"\n  GlobalKnownHostsFile \"{}\"\n",
+            user_file.display(),
+            in_dir("config-global")
+        ),
+    )
+    .expect("config");
+    let mut s = settings("embedded");
+    s.set_text("embedded.config_file", &file.to_string_lossy())
+        .expect("config_file");
+    s.set_text("embedded.system_config_file", "none")
+        .expect("system");
+    s.set_text("embedded.home", &dir.0.to_string_lossy())
+        .expect("home");
+    s.set_text("embedded.local_user", "u").expect("user");
+    let app_global = format!("GlobalKnownHostsFile={}", in_dir("app-global"));
+    s.set_list(
+        "ssh.overrides",
+        &["GlobalKnownHostsFile=none", app_global.as_str()],
+    )
+    .expect("overrides");
+    let set = load(&s).expect("the configuration");
+    let files = |target: &SshTarget| {
+        let chain = resolve_chain(&set, &s, target, Purpose::Tunnel, true).expect("resolved");
+        (
+            chain.dest.options.system_hostfiles.clone(),
+            chain.dest.known_hosts_files.clone(),
+        )
+    };
+
+    let (global, known) = files(&SshTarget::parse("h.example"));
+    assert!(global.is_empty(), "{global:?}");
+    assert_eq!(known, [user_file.clone()]);
+    assert!(
+        known.iter().all(|f| !f.starts_with("/etc/ssh")),
+        "{known:?}"
+    );
+
+    let mut target = SshTarget::parse("h.example");
+    let target_global = in_dir("target-global");
+    target
+        .extra_options
+        .push(format!("GlobalKnownHostsFile={target_global}"));
+    let (global, known) = files(&target);
+    assert_eq!(global, [target_global.clone()]);
+    assert_eq!(known, [user_file, PathBuf::from(target_global)]);
+}
+
 mod memory_keys;
 // The session list over embedded sessions (docs/design/ssh-backends.md "SSH 세션 목록").
 mod sessions;

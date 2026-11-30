@@ -213,6 +213,8 @@ fn the_resolution_reads_no_system_configuration_file() {
     let ssh = setup(&dir, Vec::new());
     let settings = settings_of(&ssh).expect("settings");
     let inspection = tasty_net_ssh::SshConnector::new(settings).inspect(None, SshPurpose::Tunnel);
+    // The user configuration file is listed, read or missing: an empty list would check nothing.
+    assert!(!inspection.files.is_empty(), "no configuration file listed");
     for file in &inspection.files {
         assert!(
             file.path.starts_with(&ssh.home),
