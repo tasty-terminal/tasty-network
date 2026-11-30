@@ -60,7 +60,7 @@ dialer는 메시지 1에 연결 토큰(SSH 경로)을, bulk 채널의 메시지 
 
 transport의 P2P 어댑터와 `tasty-net-p2p` 의존은 feature `p2p` 뒤에 있다(`p2p = ["dep:tasty-net-p2p"]`). 기본값은 `default = ["system-ssh"]`이고 `p2p`는 들지 않는다. director 요청(2026-12-01, 기본 꺼짐 원칙)에 따라, P2P를 쓰지 않는 소비자에게 quinn·rustls·tokio와 tracing의 `log` feature를 들이지 않는다. P2P를 쓰는 소비자는 transport에 `features = ["p2p"]`를 켠다. workspace 안에서는 `tasty-net-ffi`(`["embedded-ssh", "p2p"]`)와 `tasty-net-demo`(`["p2p"]`)다. [크레이트 구성](crates.md#의존-방향)의 "feature로 기능을 켜고 끄지 않는다"의 예외이고, [SSH 백엔드 feature](ssh-backends.md#feature-계약)와 같은 규칙을 쓴다.
 
-- cfg 경계: `tasty-net-p2p`의 타입을 싣는 항목만 `#[cfg(feature = "p2p")]`로 뺀다. P2P를 뜻하지만 그 크레이트의 타입을 싣지 않는 항목은 조합과 관계없이 남는다.
+- cfg 경계: P2P 어댑터 모듈 전체(`P2pListenerConfig` 포함)와 `tasty-net-p2p`의 타입을 싣는 항목을 `#[cfg(feature = "p2p")]`로 뺀다. 그 밖에 P2P를 뜻하지만 그 크레이트의 타입을 싣지 않는 항목은 조합과 관계없이 남는다.
 - 빠지는 enum 변형은 모두 `#[non_exhaustive]` enum에 있다. 그래서 feature 통합으로 변형이 생기거나 사라져도 소비자의 `match`는 이미 `_` 갈래를 가진다. `#[non_exhaustive]`가 아닌 enum에서는 변형을 빼지 않는다.
 - 꺼진 빌드에서 부르는 곳이 없어지는 내부 도우미는 cfg로 빼거나, SSH도 쓰는 것은 `ssh`·`p2p`가 모두 꺼진 빌드에서만 `dead_code`를 허용한다(workspace의 `dead_code = "deny"`).
 - workspace 빌드에서는 ffi·demo가 켠 `p2p`가 feature 통합으로 transport에 늘 켜진다. 꺼진 조합은 transport 단독으로만 보인다.
