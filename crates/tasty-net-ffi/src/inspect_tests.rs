@@ -16,17 +16,19 @@ use crate::ssh::{
 };
 use crate::tests::{TempDir, config};
 
-/// The app's setup with `config_file` as its SSH configuration file.
-fn setup(dir: &TempDir, config_file: &Path) -> SshSetup {
+/// The app's setup with `config_file` as its SSH configuration file; none: the default file
+/// `<home>/.ssh/config`.
+fn setup(dir: &TempDir, config_file: Option<&Path>) -> SshSetup {
+    let settings = config_file.map(|file| SshSettingInput {
+        key: "embedded.config_file".to_string(),
+        value: SshSettingValue::Text {
+            value: file.to_string_lossy().into_owned(),
+        },
+    });
     SshSetup {
         home: dir.0.join("home").to_string_lossy().into_owned(),
         ssh_dir: None,
-        settings: vec![SshSettingInput {
-            key: "embedded.config_file".to_string(),
-            value: SshSettingValue::Text {
-                value: config_file.to_string_lossy().into_owned(),
-            },
-        }],
+        settings: settings.into_iter().collect(),
     }
 }
 
@@ -56,7 +58,7 @@ fn refusing_config(dir: &TempDir) -> PathBuf {
 fn the_query_record_carries_the_core_inspection() {
     let dir = TempDir::new();
     let file = refusing_config(&dir);
-    let settings = settings_of(&setup(&dir, &file)).expect("settings");
+    let settings = settings_of(&setup(&dir, Some(&file))).expect("settings");
     let ssh = SshState::new(settings, None, None);
     ssh.set_target("h".to_string(), target("h.example"))
         .expect("target");
@@ -132,14 +134,15 @@ fn a_backend_not_found_keeps_the_files_looked_at_in_order() {
     assert_eq!(record.program, None);
 }
 
-/// Through `TastyNet`: no target gives no target section, a missing file is `Missing`, a host
+/// Through `TastyNet`: no target gives no target section, a missing default file is `Missing`
+/// (a file the app names that is not there is an error of the resolution instead), a host
 /// that cannot be looked up is resolved without connecting, an unknown alias and a `TastyNet`
 /// without SSH are refused.
 #[test]
 fn the_query_through_tasty_net_reads_without_connecting() {
     let dir = TempDir::new();
-    let missing = dir.0.join("no-config");
-    let ssh_setup = setup(&dir, &missing);
+    let missing = dir.0.join("home").join(".ssh").join("config");
+    let ssh_setup = setup(&dir, None);
     let net = TastyNet::new_with_ssh(config(&dir), ssh_setup, None, None, None).expect("new");
     let plain = net
         .ssh_inspect(None, SshPurposeInput::Tunnel)
@@ -149,7 +152,7 @@ fn the_query_through_tasty_net_reads_without_connecting() {
         .files
         .iter()
         .find(|f| f.path == missing.to_string_lossy())
-        .expect("the app's file");
+        .unwrap_or_else(|| panic!("no default file: {plain:?}"));
     assert_eq!(file.state, ConfigFileStateKind::Missing);
 
     net.set_ssh_target("far".to_string(), target("nowhere.invalid"))
