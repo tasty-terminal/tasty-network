@@ -611,7 +611,7 @@ fn metadata(attrs: &Metadata) -> SftpMetadata {
 /// every [`SftpFile`] it opened) closes the session: the embedded backend closes its
 /// channel, the system one ends its `ssh` child.
 pub struct SftpClient {
-    session: Arc<SftpSession>,
+    session: Arc<Held>,
     shared: Arc<Shared>,
     backend: SelectedBackend,
 }
@@ -621,6 +621,39 @@ impl fmt::Debug for SftpClient {
         f.debug_struct("SftpClient")
             .field("backend", &self.backend)
             .finish_non_exhaustive()
+    }
+}
+
+/// The SFTP session and the client's place in the session list
+/// ([`crate::SshConnector::sessions`]), held by the client and every file it opened: the
+/// place goes with the last of them (or at [`SftpClient::close`]), so the list counts the
+/// client as one SFTP handle for as long as the session can be used.
+struct Held {
+    listed: Mutex<Option<crate::sessions::Listed>>,
+    session: SftpSession,
+    /// What owns the backend side (the embedded session, the `ssh` child): held here, so it
+    /// cannot go before the place, whatever order a holder's own fields are dropped in.
+    _shared: Arc<Shared>,
+}
+
+impl Drop for Held {
+    /// The place goes first, so the handle count changes before the backend side may close
+    /// the session's entry; the session and the backend side go after it.
+    fn drop(&mut self) {
+        drop(
+            self.listed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take(),
+        );
+    }
+}
+
+impl std::ops::Deref for Held {
+    type Target = SftpSession;
+
+    fn deref(&self) -> &SftpSession {
+        &self.session
     }
 }
 
@@ -730,7 +763,11 @@ pub(crate) fn start(
     };
     session.set_timeout(request_timeout);
     Ok(SftpClient {
-        session: Arc::new(session),
+        session: Arc::new(Held {
+            listed: Mutex::new(None),
+            session,
+            _shared: Arc::clone(&shared),
+        }),
         shared,
         backend,
     })
@@ -741,6 +778,17 @@ impl SftpClient {
     #[cfg(all(test, feature = "system-ssh", unix))]
     pub(crate) fn state_weak(&self) -> std::sync::Weak<LinkState> {
         Arc::downgrade(&self.shared.state)
+    }
+
+    /// Counts the client in the session list until it and every file it opened are dropped
+    /// (or it is closed).
+    pub(crate) fn listed(self, listed: crate::sessions::Listed) -> Self {
+        *self
+            .session
+            .listed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(listed);
+        self
     }
 
     /// The backend this session runs over, and why it was chosen.
@@ -876,6 +924,14 @@ impl SftpClient {
         let closed = self.shared.run_anyway(async move { session.close().await });
         self.shared.keep.end_now();
         let _end = self.shared.state.settled(Some(self.shared.settle));
+        // The session is over although files may still hold it: so is its place in the list.
+        drop(
+            self.session
+                .listed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take(),
+        );
         closed
     }
 }
@@ -941,7 +997,7 @@ fn within_offsets(offset: u64, len: u64) -> Result<(), SftpError> {
 pub struct SftpFile {
     file: Arc<tokio::sync::Mutex<File>>,
     shared: Arc<Shared>,
-    _session: Arc<SftpSession>,
+    _session: Arc<Held>,
 }
 
 impl fmt::Debug for SftpFile {

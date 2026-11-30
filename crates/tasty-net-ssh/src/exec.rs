@@ -394,6 +394,9 @@ fn until(timeout: Duration) -> Option<Instant> {
 /// A remote command started by [`crate::SshConnector::exec`]. Dropping it closes the channel
 /// (the command gets no more input and its output is dropped).
 pub struct SshExec {
+    /// The handle's place in the session list ([`crate::SshConnector::sessions`]). It goes
+    /// first, so the handle count changes before the session it holds may close.
+    listed: Option<crate::sessions::Listed>,
     state: Arc<ExecState>,
     control: Arc<dyn ExecControl>,
     backend: SshBackendKind,
@@ -432,7 +435,14 @@ impl SshExec {
             state,
             control,
             backend,
+            listed: None,
         }
+    }
+
+    /// Counts the exec in the session list until it is dropped.
+    pub(crate) fn listed(mut self, listed: crate::sessions::Listed) -> Self {
+        self.listed = Some(listed);
+        self
     }
 
     /// The backend that runs the command.

@@ -1472,3 +1472,48 @@ fn a_deadline_or_a_cancel_during_the_pipes_goes_before_the_child_and_their_failu
     assert_eq!(out.status, ExitStatus::Code(0));
     assert_eq!(spawns.calls(), calls + 1);
 }
+
+#[test]
+fn each_system_exec_is_a_session_of_its_own_in_the_list() {
+    use crate::{SshSessionCause, SshSessionEvent, SshSessionState};
+    let fake = FakeSsh::new("sessions", Probe::Knows);
+    let c = fake.connector(&[]);
+    let events = c.session_events();
+    let first = c
+        .exec(&target(), &sh_or("cat", "cat"), ExecOptions::default())
+        .expect("the first exec");
+    let second = c
+        .exec(&target(), &sh_or("cat", "cat"), ExecOptions::default())
+        .expect("the second exec");
+    let open = c.sessions();
+    assert_eq!(open.len(), 2, "{open:#?}");
+    for entry in &open {
+        assert_eq!(entry.backend, crate::SshBackendKind::System);
+        // `ssh` resolves the target itself: the list shows the target's own values.
+        assert_eq!(
+            (entry.host.as_str(), entry.user.as_deref(), entry.port),
+            ("box", Some("me"), None)
+        );
+        assert_eq!((entry.handles.execs, entry.handles.total()), (1, 1));
+        assert_eq!(entry.state, SshSessionState::Open);
+    }
+    assert_ne!(open[0].id, open[1].id);
+    drop(first);
+    let entries = c.sessions();
+    assert_eq!(entries[0].cause, Some(SshSessionCause::Released));
+    assert_eq!(entries[1].state, SshSessionState::Open);
+    drop(second);
+    let got: Vec<SshSessionEvent> =
+        std::iter::from_fn(|| events.next(Some(Duration::ZERO))).collect();
+    let closed: Vec<u64> = got
+        .iter()
+        .filter_map(|e| match e {
+            SshSessionEvent::Closed { id, cause } => {
+                assert_eq!(*cause, SshSessionCause::Released);
+                Some(*id)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(closed, [open[0].id, open[1].id]);
+}

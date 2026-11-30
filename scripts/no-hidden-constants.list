@@ -415,6 +415,9 @@ allow	crates/tasty-net-ssh/src/embedded/session.rs	0..plan.prompts	암호·암�
 allow	crates/tasty-net-ssh/src/embedded/session.rs	rounds = u32::MIN	keyboard-interactive 질문 회차는 0에서 시작
 allow	crates/tasty-net-ssh/src/embedded/session.rs	+= 1	세기: keyboard-interactive 질문 회차 하나
 allow	crates/tasty-net-ssh/src/embedded/session.rs	unwrap_or(Duration::MAX)	ChannelTimeout 간격이 Duration보다 길면 가장 긴 값으로 포화(그 제한은 지나지 않는다)
+allow	crates/tasty-net-ssh/src/sessions.rs	saturating_add(1)	세기: 세션 목록의 핸들 하나, 버린 이벤트 하나
+allow	crates/tasty-net-ssh/src/sessions.rs	saturating_sub(1)	세기: 놓인 핸들 하나를 뺀다
+allow	crates/tasty-net-ssh/src/sessions.rs	lagged > u64::MIN	버린 이벤트가 하나라도 있으면 Lagged를 먼저 준다
 allow	crates/tasty-net-ssh/src/embedded/tunnel.rs	(Ipv4Addr::LOCALHOST, u16::MIN)	터널 리스너는 127.0.0.1의 포트 0(OS가 고른다)
 allow	crates/tasty-net-ssh/src/embedded/discovery.rs	c == 0	원격 명령 종료 코드 0은 성공
 allow	crates/tasty-net-ssh/src/embedded/exec.rs	const SSH_EXTENDED_DATA_STDERR: u32 = 1	와이어 형식: 확장 데이터 종류 1은 stderr(RFC 4254 5.2 SSH_EXTENDED_DATA_STDERR)

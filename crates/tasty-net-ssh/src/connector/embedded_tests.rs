@@ -3084,3 +3084,5 @@ fn jump_hosts_that_print_the_same_text_are_still_compared_hop_by_hop() {
 }
 
 mod memory_keys;
+// The session list over embedded sessions (docs/design/ssh-backends.md "SSH 세션 목록").
+mod sessions;

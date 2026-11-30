@@ -21,6 +21,7 @@ use crate::cancel::{SshCancel, current_cancel};
 use crate::exec::{
     ExecControl, ExecError, ExecOptions, ExecState, ExecStream, ExitStatus, SshExec,
 };
+use crate::sessions::{HandleKind, Listed};
 
 use super::discovery::channel_env;
 use super::resolve::{Keyless, Purpose, load, resolve_keyless};
@@ -102,6 +103,7 @@ pub(crate) fn exec(
     };
     let started = run_blocking(&session.runtime, start.run())?;
     let (write, signals, timer) = ended(started)??;
+    let listed = Listed::on(&session.record, HandleKind::Exec);
     let control = EmbeddedControl {
         write,
         signals,
@@ -111,11 +113,7 @@ pub(crate) fn exec(
         open_timeout: ctx.settings.channel_open_timeout(),
         _session: session,
     };
-    Ok(SshExec::new(
-        state,
-        Arc::new(control),
-        SshBackendKind::Embedded,
-    ))
+    Ok(SshExec::new(state, Arc::new(control), SshBackendKind::Embedded).listed(listed))
 }
 
 /// A bounded wait's value, or the exec's end for a deadline or a cancel.

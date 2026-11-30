@@ -102,6 +102,9 @@ impl Error for TunnelError {
 /// The remote process the tunnel forwards to runs on its own. All methods take `&self`, so
 /// several channels can share one tunnel through an `Arc`; the last reference closes it.
 pub struct SshTunnel {
+    /// The handle's place in the session list ([`crate::SshConnector::sessions`]). It goes
+    /// first, so the handle count changes before the session it holds may close.
+    listed: Option<crate::sessions::Listed>,
     inner: Inner,
     backend: SelectedBackend,
     target: Option<EffectiveTarget>,
@@ -150,6 +153,7 @@ impl SshTunnel {
         session_id: Option<u64>,
     ) -> Self {
         Self {
+            listed: None,
             inner: Inner::System(tunnel),
             backend,
             target,
@@ -167,6 +171,7 @@ impl SshTunnel {
         resolved: ResolvedTarget,
     ) -> Self {
         Self {
+            listed: None,
             session_id: Some(tunnel.session_id()),
             notes: tunnel.notes().to_vec(),
             inner: Inner::Embedded(tunnel),
@@ -174,6 +179,12 @@ impl SshTunnel {
             target: Some(target),
             resolved: Some(resolved),
         }
+    }
+
+    /// Counts the tunnel in the session list until it is dropped.
+    pub(crate) fn listed(mut self, listed: crate::sessions::Listed) -> Self {
+        self.listed = Some(listed);
+        self
     }
 
     /// Local end: connect to `127.0.0.1:local_port`.

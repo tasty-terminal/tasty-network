@@ -55,6 +55,9 @@ pub struct SshConnector {
     /// The next session number (from 1): one per `ssh` child of a tunnel, one per embedded
     /// SSH session.
     next_session: Arc<AtomicU64>,
+    /// The session list ([`Self::sessions`]); its wait for events ends when the last clone
+    /// goes.
+    sessions: Arc<crate::sessions::ListOwner>,
 }
 
 impl fmt::Debug for SshConnector {
@@ -107,7 +110,6 @@ impl SshConnector {
         Self {
             #[cfg(feature = "system-ssh")]
             launcher: SshLauncher::system().with_settings(settings.clone()),
-            settings,
             prompt: None,
             #[cfg(feature = "embedded-ssh")]
             verify: false,
@@ -116,6 +118,10 @@ impl SshConnector {
             #[cfg(feature = "embedded-ssh")]
             embedded: Arc::default(),
             next_session: Arc::new(AtomicU64::new(1)),
+            sessions: Arc::new(crate::sessions::ListOwner(
+                crate::sessions::SessionList::new(&settings),
+            )),
+            settings,
         }
     }
 
@@ -172,6 +178,53 @@ impl SshConnector {
         &self.settings
     }
 
+    /// A new entry of the session list for one `ssh` child of the system backend, with its one
+    /// handle of `kind`: its number and its place. The host, port and user are `effective`'s
+    /// when it was read, otherwise the target's (`ssh` resolves them itself).
+    #[cfg(feature = "system-ssh")]
+    fn system_session(
+        &self,
+        target: &SshTarget,
+        effective: Option<&EffectiveTarget>,
+        kind: crate::sessions::HandleKind,
+    ) -> (u64, crate::sessions::Listed) {
+        let id = self.next_session.fetch_add(1, Ordering::Relaxed);
+        let (host, port, user) = match effective {
+            Some(e) => (e.hostname.clone(), Some(e.port), Some(e.user.clone())),
+            None => {
+                let (user, host) = match target.destination.rsplit_once('@') {
+                    Some((user, host)) => (Some(user.to_string()), host.to_string()),
+                    None => (None, target.destination.clone()),
+                };
+                (host, target.ssh_port, user)
+            }
+        };
+        let record = self.sessions.0.open(crate::sessions::NewSession {
+            id,
+            backend: SshBackendKind::System,
+            host,
+            port,
+            user,
+        });
+        (id, crate::sessions::Listed::alone(record, kind))
+    }
+
+    /// The SSH sessions this connector and its clones opened (docs/design/ssh-backends.md "SSH
+    /// 세션 목록"), oldest first: every open one, and the last `sessions.keep_closed` closed
+    /// ones. One entry is an embedded SSH session (its tunnels, exec channels and SFTP clients
+    /// together) or one `ssh` child of the system backend (one tunnel, exec or SFTP client).
+    /// A tunnel's [`SshTunnel::session_id`] is the number of its entry.
+    pub fn sessions(&self) -> Vec<crate::SshSessionInfo> {
+        self.sessions.0.sessions()
+    }
+
+    /// The events of the session list: [`crate::SshSessionEvents::next`] reads them in order.
+    /// Every call gives the one queue of the list (`sessions.event_queue_limit`), so an event is
+    /// read once. After [`crate::SshSessionEvent::Lagged`] read [`Self::sessions`] again.
+    pub fn session_events(&self) -> crate::SshSessionEvents {
+        self.sessions.0.events()
+    }
+
     /// The ssh options from settings as either backend uses them for `target`
     /// (`SshLauncher::applied_options` for the order): both pass them in the same place of
     /// the option order (docs/design/ssh-backends.md "옵션 적용 순서").
@@ -194,6 +247,7 @@ impl SshConnector {
             hook: self.hook.as_ref(),
             verify: self.verify(),
             next_session: &self.next_session,
+            sessions: &self.sessions.0,
         }
     }
 
@@ -502,13 +556,15 @@ impl SshConnector {
                 };
                 let tunnel =
                     crate::system::tunnel::SshTunnel::establish(&launcher, target, remote_port)?;
-                let session = self.next_session.fetch_add(1, Ordering::Relaxed);
-                Ok(SshTunnel::system(
-                    tunnel,
-                    selected.clone(),
-                    effective,
-                    Some(session),
-                ))
+                let (session, listed) = self.system_session(
+                    target,
+                    effective.as_ref(),
+                    crate::sessions::HandleKind::Tunnel,
+                );
+                Ok(
+                    SshTunnel::system(tunnel, selected.clone(), effective, Some(session))
+                        .listed(listed),
+                )
             }
             #[cfg(feature = "embedded-ssh")]
             (Some(SshBackendKind::Embedded), _) => {
@@ -534,6 +590,7 @@ impl SshConnector {
                 }
                 let session =
                     crate::embedded::session::open(ctx, &chain).map_err(TunnelError::Backend)?;
+                let record = Arc::clone(&session.record);
                 let tunnel = crate::embedded::tunnel::Tunnel::open(
                     session,
                     remote_port,
@@ -546,7 +603,11 @@ impl SshConnector {
                     selected.clone(),
                     chain.effective(),
                     chain.resolved(),
-                ))
+                )
+                .listed(crate::sessions::Listed::on(
+                    &record,
+                    crate::sessions::HandleKind::Tunnel,
+                )))
             }
             _ => {
                 let _ = (target, remote_port, expected);
@@ -579,7 +640,13 @@ impl SshConnector {
                 target,
                 command,
                 options,
-            ),
+            )
+            .map(|exec| {
+                exec.listed(
+                    self.system_session(target, None, crate::sessions::HandleKind::Exec)
+                        .1,
+                )
+            }),
             #[cfg(feature = "embedded-ssh")]
             (Some(SshBackendKind::Embedded), _) => {
                 crate::embedded::exec::exec(self.embedded_ctx(), target, command, options)
@@ -616,7 +683,13 @@ impl SshConnector {
                 &self.embedded,
                 target,
                 selected.clone(),
-            ),
+            )
+            .map(|client| {
+                client.listed(
+                    self.system_session(target, None, crate::sessions::HandleKind::Sftp)
+                        .1,
+                )
+            }),
             (Some(SshBackendKind::Embedded), _) => {
                 crate::embedded::sftp::sftp(self.embedded_ctx(), target, selected.clone())
             }

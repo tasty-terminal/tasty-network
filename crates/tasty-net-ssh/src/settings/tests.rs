@@ -773,3 +773,25 @@ fn the_sftp_settings_are_values_of_their_ranges() {
     // The ssh option form: whole seconds only.
     assert!(settings.set("sftp.request_timeout", ms(1500)).is_err());
 }
+
+#[test]
+fn the_session_list_settings_are_values_of_their_ranges() {
+    let mut settings = SshSettings::new();
+    assert_eq!(settings.sessions_keep_closed(), 16);
+    assert_eq!(settings.sessions_event_queue_limit(), 256);
+    for (key, inside, outside) in [
+        ("sessions.keep_closed", Value::Count(0), Value::Count(1025)),
+        (
+            "sessions.event_queue_limit",
+            Value::Count(65_536),
+            Value::Count(0),
+        ),
+    ] {
+        settings
+            .set(key, inside)
+            .unwrap_or_else(|e| panic!("{key}: {e}"));
+        assert!(settings.set(key, outside).is_err(), "{key}");
+    }
+    assert_eq!(settings.sessions_keep_closed(), 0);
+    assert_eq!(settings.sessions_event_queue_limit(), 65_536);
+}

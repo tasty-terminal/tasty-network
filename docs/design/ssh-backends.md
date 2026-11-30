@@ -703,6 +703,7 @@ OpenSSH 10.6p2의 `keywords[]`(`readconf.c:178`–`:325`)에는 132개 항목이
 | `sftp.max_concurrent_reads`, `sftp.max_concurrent_writes` | 16, 16 | 1 ~ 64 | russh-sftp 기본 |
 | `sftp.max_write_packet` | 32 KiB | 4 KiB ~ 256 KiB | russh-sftp 기본(32768) |
 | `sftp.request_timeout` | 10 s | 1 s ~ 10 min | russh-sftp `request_timeout_secs` 기본. 1초 단위다 |
+| `sessions.keep_closed`, `sessions.event_queue_limit` | 16, 256 | 0 ~ 1024, 1 ~ 65536 | [SSH 세션 목록](#ssh-세션-목록)의 닫힌 세션 보관 상한과 읽지 않은 이벤트 상한(conductor M4 2단계 D10). 기본은 transport 연결 목록의 `connections.keep_closed`·`connections.event_queue_limit`과 같다 |
 
 ### 고정값
 

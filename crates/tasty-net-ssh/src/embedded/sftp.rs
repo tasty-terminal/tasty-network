@@ -17,6 +17,7 @@ use crate::SshTarget;
 use crate::backend::{SelectedBackend, SshBackendError};
 use crate::cancel::{SshCancel, current_cancel};
 use crate::exec::ExitStatus;
+use crate::sessions::{HandleKind, Listed};
 use crate::sftp::{
     Backside, Cut, Feed, Keep, Link, LinkEnd, LinkLimits, LinkState, Negotiation, Refused,
     SftpClient, SftpError, Stream, Tail, ended_before, start,
@@ -94,6 +95,7 @@ pub(crate) fn sftp(
         stop,
         _session: Arc::clone(&session),
     });
+    let record = Arc::clone(&session.record);
     start(
         Arc::clone(&session.runtime),
         Stream { link, state, keep },
@@ -102,6 +104,7 @@ pub(crate) fn sftp(
         cancel,
         Negotiation::WithinRequestTimeout,
     )
+    .map(|client| client.listed(Listed::on(&record, HandleKind::Sftp)))
 }
 
 /// A bounded wait's value, or the open's end for a cancel.

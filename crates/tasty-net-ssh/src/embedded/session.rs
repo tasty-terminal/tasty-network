@@ -21,7 +21,9 @@ use crate::backend::SshBackendError;
 use crate::cancel::SshCancel;
 use crate::inspect::{ConfigNote, NoteClass};
 use crate::prompt::{KeyboardInteractiveRequest, SshPrompt};
+use crate::sessions::{NewSession, Record};
 use crate::settings::SshSettings;
+use crate::{SshBackendKind, SshSessionCause};
 
 use super::algorithms::{Proposal, proposal};
 use super::hostkey::{Client, GivenUp, HostCheck};
@@ -88,6 +90,23 @@ pub(crate) struct Session {
     /// When a channel of this session (exec, port discovery, tunnel) last carried something
     /// (the `global` timer of `ChannelTimeout`, [`ChannelTimer`]).
     pub(crate) used: Arc<LastUsed>,
+    /// The session's entry in the connector's session list.
+    pub(crate) record: Arc<Record>,
+}
+
+impl Drop for Session {
+    /// The last handle on the session went: it is let go here, unless its connection had
+    /// already ended.
+    fn drop(&mut self) {
+        let cause = if self.conn.is_closed() {
+            SshSessionCause::Lost {
+                detail: "the SSH connection had ended".into(),
+            }
+        } else {
+            SshSessionCause::Released
+        };
+        self.record.close(cause);
+    }
 }
 
 /// The pool key of a chain: the resolutions as `ssh -G` prints them, without the values that
@@ -271,12 +290,21 @@ pub(crate) fn open_within(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
+    let effective = chain.effective();
+    let record = ctx.sessions.open(NewSession {
+        id,
+        backend: SshBackendKind::Embedded,
+        host: effective.hostname,
+        port: Some(effective.port),
+        user: Some(effective.user),
+    });
     let session = Arc::new(Session {
         id,
         conn,
         notes,
         runtime,
         used: Arc::new(LastUsed::now()),
+        record,
     });
     {
         let mut pool = ctx.shared.pool();

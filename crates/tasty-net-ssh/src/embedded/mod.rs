@@ -122,6 +122,8 @@ pub(crate) struct Ctx<'a> {
     /// option order.
     pub(crate) verify: bool,
     pub(crate) next_session: &'a AtomicU64,
+    /// The connector's session list: each new session is an entry of it.
+    pub(crate) sessions: &'a crate::sessions::SessionList,
 }
 
 /// Runs `fut` on the runtime and waits for its result on the calling thread. It does not need

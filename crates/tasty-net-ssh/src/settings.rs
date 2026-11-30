@@ -213,6 +213,8 @@ const SFTP_MAX_CONCURRENT_READS: &str = "sftp.max_concurrent_reads";
 const SFTP_MAX_CONCURRENT_WRITES: &str = "sftp.max_concurrent_writes";
 const SFTP_MAX_WRITE_PACKET: &str = "sftp.max_write_packet";
 const SFTP_REQUEST_TIMEOUT: &str = "sftp.request_timeout";
+const SESSIONS_KEEP_CLOSED: &str = "sessions.keep_closed";
+const SESSIONS_EVENT_QUEUE_LIMIT: &str = "sessions.event_queue_limit";
 
 /// Every setting with its default and range, in the order of the design table.
 pub static DEFAULTS: &[Setting] = &[
@@ -502,6 +504,20 @@ pub static DEFAULTS: &[Setting] = &[
         secs(10),
         secs(1),
         secs(600),
+    ),
+    entry(
+        "sessions.keep_closed",
+        Kind::Count,
+        Value::Count(16),
+        Value::Count(0),
+        Value::Count(1024),
+    ),
+    entry(
+        "sessions.event_queue_limit",
+        Kind::Count,
+        Value::Count(256),
+        Value::Count(1),
+        Value::Count(65_536),
     ),
 ];
 
@@ -1447,6 +1463,20 @@ impl SshSettings {
     /// request waits for its answer once it is sent (whole seconds).
     pub fn sftp_request_timeout(&self) -> Duration {
         self.duration(SFTP_REQUEST_TIMEOUT)
+    }
+
+    /// `sessions.keep_closed`: the closed sessions the SSH session list keeps, newest last.
+    pub fn sessions_keep_closed(&self) -> usize {
+        // The range (at most 1024) fits usize.
+        usize::try_from(self.count(SESSIONS_KEEP_CLOSED)).unwrap_or(usize::MAX)
+    }
+
+    /// `sessions.event_queue_limit`: the unread events of the SSH session
+    /// list; past it the oldest go and a `Lagged` counts
+    /// them.
+    pub fn sessions_event_queue_limit(&self) -> usize {
+        // The range (at most 65536) fits usize.
+        usize::try_from(self.count(SESSIONS_EVENT_QUEUE_LIMIT)).unwrap_or(usize::MAX)
     }
 
     /// `embedded.gex.min_bits`, `preferred_bits`, `max_bits` (`min ≤ preferred ≤ max`).
