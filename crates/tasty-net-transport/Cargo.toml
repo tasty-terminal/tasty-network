@@ -20,9 +20,9 @@ system-ssh = ["ssh", "tasty-net-ssh/system-ssh"]
 embedded-ssh = ["ssh", "tasty-net-ssh/embedded-ssh"]
 # The P2P adapter and its dependency on tasty-net-p2p (quinn, rustls, tokio): not a default
 # feature. Without it the build has no tasty-net-p2p, quinn or rustls and no tracing log feature
-# from them; tokio comes only with embedded-ssh, for the embedded backend. Without it the whole P2P adapter
-# module (P2pListenerConfig too) and the items that carry a tasty-net-p2p type are left out
-# (docs/design/transport.md "feature `p2p`").
+# from them; tokio comes only with embedded-ssh, for the embedded backend. Without it the whole
+# P2P adapter module (P2pListenerConfig too) and the items that carry a tasty-net-p2p type are
+# left out (docs/design/transport.md "feature `p2p`").
 p2p = ["dep:tasty-net-p2p"]
 
 [dependencies]
