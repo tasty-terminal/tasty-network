@@ -686,11 +686,11 @@ OpenSSH 10.6p2의 `keywords[]`(`readconf.c:178`–`:325`)에는 132개 항목이
 | `pkcs1` | 0.8.0(2026-11-02) | Apache-2.0 OR MIT | `rsa`의 의존 |
 | `crypto-primes` | 0.7.2(2026-06-10) | Apache-2.0 OR MIT | `rsa`의 의존 |
 | `russh-config` | 0.65.3 | Apache-2.0 | 쓰지 않는다. `Match`·`Include`가 없고, 줄을 첫 공백으로만 나누고, 모르는 지시어를 로그만 남기고 넘기고, `ProxyCommand`를 `tokio::process`로 실행한다 |
-| `curve25519-dalek` | 5.1.0(2026-11-29). 앞 판 5.0.0(2026-07-06) | BSD-3-Clause | `russh`와 `ed25519-dalek` 3.0.0이 들인다. 5.0.0의 AVX-512 IFMA 백엔드 공지 RUSTSEC-2026-0620(해결 5.1.0 이상) 때문에 `Cargo.lock`만 올렸다. 일반 의존 목록(이 레포 `Cargo.lock`의 그 항목 dependencies)과 `rust-version = "1.85.0"`은 5.0.0과 같고, 5.1.0은 개발 의존 `hex-literal` 1을 더했다. 아래 게시 2주 규칙의 예외다: 보안 공지를 고친 판은 2주를 기다리지 않는다(게시 하루 뒤에 올렸다). 판·게시일·라이선스는 2026-11-30에 레지스트리 색인과 배포 소스(`Cargo.toml`·`LICENSE`·`CHANGELOG.md`)로 확인했다. 올린 뒤 `cargo audit`(2026-11-30): 취약점 공지 0건(대조: 259개 의존을 1589개 공지와 대조), 허용된 경고 2건(`basic-toml` 0.1.10 RUSTSEC-2026-0374, `chrono` 0.4.45 RUSTSEC-2026-0543, 둘 다 유지보수 중단) |
+| `curve25519-dalek` | 5.1.0(2026-11-29). 앞 판 5.0.0(2026-07-06) | BSD-3-Clause | `russh`와 `ed25519-dalek` 3.0.0이 들인다. 5.0.0의 AVX-512 IFMA 백엔드 공지 RUSTSEC-2026-0620(해결 5.1.0 이상) 때문에 `Cargo.lock`만 올렸다. 일반 의존 목록(이 레포 `Cargo.lock`의 그 항목 dependencies)과 `rust-version = "1.85.0"`은 5.0.0과 같고, 5.1.0은 개발 의존 `hex-literal` 1을 더했다. [게시 2주 규칙](versioning.md#새-판-게시-2주-규칙)의 보안 공지 예외다(게시 하루 뒤에 올렸다). 판·게시일·라이선스는 2026-11-30에 레지스트리 색인과 배포 소스(`Cargo.toml`·`LICENSE`·`CHANGELOG.md`)로 확인했다. 올린 뒤 `cargo audit`(2026-11-30): 취약점 공지 0건(대조: 259개 의존을 1589개 공지와 대조), 허용된 경고 2건(`basic-toml` 0.1.10 RUSTSEC-2026-0374, `chrono` 0.4.45 RUSTSEC-2026-0543, 둘 다 유지보수 중단) |
 
 - 암호 백엔드는 `ring`이다. quinn·rustls가 이미 쓰므로 C 빌드 조건이 하나다([P2P](p2p.md#외부-의존과-고정)).
 - 보안 패치: CI의 `audit` 잡이 `cargo-audit` 0.23.0(2026-11-10)으로 `cargo audit`를 돌린다([CI](../dev-guide/ci.md)). russh·russh-sftp·ssh-key의 보안 공지가 나오면 판을 올린다. 2026-11-28 결과: 취약점 공지 0건(대조: 218개 의존을 1571개 공지와 대조), 허용된 경고 1건(`chrono` 0.4.45 유지보수 중단 RUSTSEC-2026-0543, `russh-util`이 들이고 이 작업 전 `Cargo.lock`에도 있었다).
-- 게시 2주 규칙: `russh` 0.65.4는 2026-11-21 게시로, 내장 백엔드 첫 커밋 묶음(2026-11-28) 때 2주가 되지 않았다. 이 판을 그대로 둔다(결정됨). 태그가 2026-12-05 전이면 판 커밋에서 다시 정한다(아래 [후속 작업](#후속-작업과-미정)).
+- 게시 2주 규칙: `russh` 0.65.4는 2026-11-21 게시로, 내장 백엔드 첫 커밋 묶음(2026-11-28) 때 2주가 되지 않았다. 이 판을 그대로 둔다(결정됨). 규칙과 예외 표는 [버전·호환](versioning.md#새-판-게시-2주-규칙)에 있고, 태그 시점 조건은 첫 태그 결정(2026-11-30)으로 닫혔다.
 
 ## 시험의 자리
 
@@ -796,7 +796,7 @@ tasty-android가 요구한 목록(director 2865, 앱 쪽 보고서 R2의 번호)
 | 메모리 키를 넣는 해석 입구 | 175500 질문. 메모리 키를 `-i`처럼 명령행 identity로 넣어 기본 키 채움(`readconf.c:2930`–`:2941`)을 OpenSSH와 같게 하는 입구와, 메모리 키를 `IdentityFile`·`IdentitiesOnly` 값에 잇는 규칙. 결과 API의 구별은 이식 2단계가 냈다: `identity_files`의 `origin`이 `default`면 기본 키 자리, 그 밖은 사용자가 적은 값이다([결과 API](#결과-api)) |
 | 지역망 판정과 차단 사유 | 후속 작업(내장 SSH 백엔드). 지역망으로 볼 주소 범위(사설·링크 로컬 등)를 Android 정의로 확인해 정하기, `.local` 판정을 유효 `HostName`에 하는지, `LocalNetworkDenied`·`LocalNetworkBlocked`를 싣는 오류 타입과 연결 목록 원인 이름, 시험. 차단 사유를 읽는 NDK 호출([모바일](mobile.md#직접-lan-연결-android-지역망-권한))의 자리는 결정됨(director 2937): `tasty-net-ssh`를 `deny(unsafe_code)`로 바꾸고 `cfg(target_os = "android")` 모듈 하나에서만 허용한다([크레이트 구성](crates.md#unsafe-규칙)). 그 모듈 밖에 `unsafe`가 없는지 보는 검사(grep 또는 clippy 설정)의 모양 |
 | E1을 판정할 CI 조합 | 정해졌다. clippy·test 잡(세 OS)의 단계 `clippy, both SSH backends`와 `test, both SSH backends (E1)`이 `tasty-net-ssh/embedded-ssh,tasty-net-transport/embedded-ssh,tasty-net-demo/embedded-ssh`로 빌드하고 위 `_embedded` 시험을 돌린다. 같은 잡의 `embedded SSH backend alone`이 모바일 조합(내장만)의 clippy·시험이다 |
-| `russh` 판의 게시 기간 | 결정됨(conductor M4 1단계 판단 답): `=0.65.4`(2026-11-21 게시)를 그대로 둔다. 태그 시점 조건: 태그가 2026-12-05 전이면 판 커밋에서 다시 정한다 |
+| `russh` 판의 게시 기간 | 결정됨(conductor M4 1단계 판단 답): `=0.65.4`(2026-11-21 게시)를 그대로 둔다. 태그 시점 조건은 첫 태그 결정(2026-11-30)으로 닫혔다([게시 2주 규칙](versioning.md#새-판-게시-2주-규칙)의 예외 표) |
 | 연결 목록 `applied`의 백엔드 키 | 결정됨(conductor M4 1단계 판단 답): 더하지 않는다. 백엔드와 이유는 `ssh` 필드, `embedded.*` 값은 `SshConnector::inspect`의 `settings`다([transport 연결 목록](#transport-연결-목록)) |
 | 터널 채널이 세션 수신 루프를 멈추는 경우 | 알려진 한계. 로컬 쪽이 읽지 않는 터널 채널은 russh 큐를 채워 같은 세션 전체를 멈춘다. 링크 읽기가 늘 읽으므로 막는 장치를 두지 않는다 |
 | android 요구의 세부 API | 후속 작업(내장 SSH 백엔드, 바인딩 크레이트). [android 요구의 자리](#android-요구의-자리) |
