@@ -3129,7 +3129,7 @@ fn a_first_override_of_no_global_known_hosts_holds_unless_the_target_says_otherw
 
     let (global, known) = files(&SshTarget::parse("h.example"));
     assert!(global.is_empty(), "{global:?}");
-    assert_eq!(known, [user_file.clone()]);
+    assert_eq!(known, std::slice::from_ref(&user_file));
     assert!(
         known.iter().all(|f| !f.starts_with("/etc/ssh")),
         "{known:?}"
@@ -3141,7 +3141,7 @@ fn a_first_override_of_no_global_known_hosts_holds_unless_the_target_says_otherw
         .extra_options
         .push(format!("GlobalKnownHostsFile={target_global}"));
     let (global, known) = files(&target);
-    assert_eq!(global, [target_global.clone()]);
+    assert_eq!(global, std::slice::from_ref(&target_global));
     assert_eq!(known, [user_file, PathBuf::from(target_global)]);
 }
 
