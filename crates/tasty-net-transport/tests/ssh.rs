@@ -810,6 +810,14 @@ fn ssh_connection_reports_applied_sources() {
     );
     assert!(ssh.session_id.is_some(), "{ssh:?}");
     assert_eq!(ssh.resolved, None);
+    // The entry's session is the tunnel's entry in the connector's session list.
+    let sessions = transport.connector().sessions();
+    let session = sessions
+        .iter()
+        .find(|s| Some(s.id) == ssh.session_id)
+        .unwrap_or_else(|| panic!("{:?} is not in {sessions:#?}", ssh.session_id));
+    assert_eq!(session.backend, SshBackendKind::System);
+    assert_eq!(session.handles.tunnels, 1);
     let source = |key: &str| {
         entry
             .applied
@@ -1955,4 +1963,18 @@ fn a_join_shows_its_handshake_phase_and_keeps_its_failure() {
     );
     assert_eq!(pending(&table).last_cause, Some(Cause::RedialExhausted));
     drop(first);
+}
+
+#[test]
+fn the_session_list_bounds_default_to_those_of_the_connection_table() {
+    let ssh = SshSettings::new();
+    let table = tasty_net_transport::ConnectionTableConfig::new();
+    assert_eq!(
+        u64::try_from(ssh.sessions_keep_closed()).ok(),
+        Some(table.keep_closed())
+    );
+    assert_eq!(
+        u64::try_from(ssh.sessions_event_queue_limit()).ok(),
+        Some(table.event_queue_limit())
+    );
 }
