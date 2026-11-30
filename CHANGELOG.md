@@ -8,6 +8,33 @@ All crates share one workspace version and are not published to crates.io. Consu
 
 - The repository moved to `https://github.com/tasty-terminal/tasty-network`. Consumers change the `git` address of the dependency and keep the same `rev`. GitHub redirects the old address, but do not rely on the redirect.
 
+### Wire
+
+- No change. Handshake `proto` 2, `caps`, ALPN and the frame format are the same as v0.1.0.
+
+### API
+
+Breaking changes, each with what a consumer changes:
+
+- `tasty-net-ffi`: `HandshakeFailure`, `SetupFailure` and `CauseKind` have new variants, and are now `#[non_exhaustive]`.
+  New variants: `HandshakeFailure::{UnknownSshTarget, NoPortDiscovery, NoSshSetup, Discovery, Tunnel, Ssh, TargetMismatch, RemoteListenerAbsent, ChannelOpenRefused}`, `SetupFailure::{InvalidSshSetting, InvalidSshHome}`, `CauseKind::{Discovery, SshBackendUnavailable, SshConfigRefused, TargetMismatch, ChannelOpenRefused}`.
+  Before: a Rust `match` could list every variant. After: it needs a `_` arm.
+  Change (Kotlin and Swift apps): an exhaustive `when` or `switch` over these types needs the new cases; the generated code has no catch-all, so later versions can add cases the same way.
+- `tasty-net-ffi`: `ConnectionRecord` has the new field `ssh: SshEntryRecord?`.
+  Before: the record had no SSH entry. After: code that builds a `ConnectionRecord` passes the new field; code that only reads it needs no change.
+
+Additions:
+
+- `tasty-net-ssh` (`embedded-ssh`): SFTP reads over both backends: `SshConnector::sftp`, `SftpClient`, `SftpFile`, `SftpEntry`, `SftpMetadata`, `SftpFileKind`, `SftpError`, and the `sftp.*` settings ([SSH backends](docs/design/ssh-backends.md#공개-api-tasty-net-ssh)). `SftpClient::shutdown` closes the client through a shared reference.
+- `tasty-net-ssh`: `PortDiscoveryError::ssh_error`, the SSH backend error a port discovery ended with.
+- `tasty-net-ssh`: an exec's input handle and closer (`SshExec::stdin_handle` with `ExecStdinHandle`, `SshExec::closer` with `ExecCloser`), to write stdin or close the exec while another thread reads its output.
+- `tasty-net-ffi`: the embedded SSH path ([mobile](docs/design/mobile.md#바인딩-api-2단계-ssh)):
+  - `TastyNet::new_with_ssh` with `SshSetup` (the app's home and SSH directory, and SSH settings as `SshSettingInput`); `TastyNet::settings()` also lists the SSH settings.
+  - The callback interface `SshPrompt` for passphrases, passwords, keyboard-interactive rounds and unknown host keys.
+  - SSH targets with their own port discovery: `set_ssh_target`, `ssh_targets`, `remove_ssh_target`, `SshTargetInput`, `PortDiscoveryInput`, and the error `SshTargetFailure`.
+  - `open_ssh_attach` and `open_ssh_request`, which return the `AttachLink` and `RequestChannel` of v0.1.0 (`open_bulk` works on SSH links too).
+  - Remote commands (`ssh_exec`, `ExecChannel`) and SFTP reads (`sftp`, `SftpSession`, `SftpReader`), with the errors `ExecFailure`, `SftpFailure` and the shared `SshFailure`.
+
 ## v0.1.0
 
 First release. Everything below is new.
