@@ -37,7 +37,7 @@
 )]
 #![cfg_attr(
     feature = "p2p",
-    doc = "| [`P2pTransport`] · [`P2pListener`] · [`P2pListenerConfig`] · [`P2pInbound`] · [`P2pCloseReason`] | consumers that reach a peer over a direct P2P connection (`tasty-net-p2p`: punched QUIC, one connection per device pair shared by its links and channels); only with the `p2p` feature |"
+    doc = "| [`P2pTransport`] · [`P2pListener`] · [`P2pListenerConfig`] · [`P2pInbound`] · [`P2pCloseReason`] | consumers that reach a peer over a direct P2P connection (`tasty-net-p2p`: punched QUIC, one connection per device pair shared by its links and channels); only with the `p2p` feature (off by default) |"
 )]
 //! | [`memory_channel_pair`] · [`memory_transport`] · [`MemoryTransport`] · [`MemoryListener`] | tests that run channels without sockets |
 //!
@@ -45,7 +45,7 @@
 //! [`ConnectError`], [`HandshakeError`] and [`Cause`], and [`AttemptCancel`]'s SSH cancel handle
 //! are left out (docs/design/ssh-backends.md "`ssh`가 꺼진 transport에서 사라지는 것").
 //!
-//! Without the `p2p` feature the crate does not depend on `tasty-net-p2p`: the P2P adapter and
+//! Without the `p2p` feature (off by default) the crate does not depend on `tasty-net-p2p`: the P2P adapter and
 //! the items that carry a `tasty-net-p2p` type (the P2P variants of [`ConnectError`],
 //! [`HandshakeError`], [`Cause`], [`Phase`], [`Via`] and the setting values, a connection's
 //! attempt info, and the QUIC close code of a channel or link) are left out. Items without such

@@ -39,7 +39,8 @@ tasty-net-frame = { path = "../tasty-net-frame" }
 tasty-net-identity = { path = "../tasty-net-identity" }
 tasty-net-p2p = { path = "../tasty-net-p2p" }
 tasty-net-ssh = { path = "../tasty-net-ssh" }
-tasty-net-transport = { path = "../tasty-net-transport" }
+# With the P2P adapter: p2p-link and the P2P attach tests.
+tasty-net-transport = { path = "../tasty-net-transport", features = ["p2p"] }
 
 [dev-dependencies]
 # The test-only SSH server, the fallback when OpenSSH sshd cannot serve
