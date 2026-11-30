@@ -16,6 +16,15 @@ All crates share one workspace version and are not published to crates.io. Consu
 
 Breaking changes, each with what a consumer changes:
 
+- `tasty-net-ssh`: `SshTarget` has the new public field `memory_keys: Vec<MemoryKey>`.
+  Before: `SshTarget { destination, ssh_port, identity_file, extra_options }` listed every field. After: a struct literal also needs `memory_keys`.
+  Change: add `memory_keys: Vec::new()` to struct literals, or build the target with `SshTarget::parse` and set fields.
+- `tasty-net-ssh-config`: `CommandLine` has the new variant `MemoryIdentity`.
+  Change: an exhaustive `match` over `CommandLine` needs an arm for it.
+- `tasty-net-ssh`: `ResolvedTarget` has the new public field `memory_keys: Vec<KeyFingerprint>`, and `SshInspection` has `shown_backend: Option<SelectedBackend>`.
+  Change: struct literals and patterns that list every field of these types need the new fields (or `..` in patterns).
+- `tasty-net-ssh-config`: `Options` has the new public field `memory_identities: usize`.
+  Change: struct literals that list every field add `memory_identities: 0` (or end with `..Options::default()`); patterns that list every field add it or `..`.
 - `tasty-net-ffi`: `HandshakeFailure`, `SetupFailure` and `CauseKind` have new variants, and are now `#[non_exhaustive]`.
   New variants: `HandshakeFailure::{UnknownSshTarget, NoPortDiscovery, NoSshSetup, Discovery, Tunnel, Ssh, TargetMismatch, RemoteListenerAbsent, ChannelOpenRefused}`, `SetupFailure::{InvalidSshSetting, InvalidSshHome}`, `CauseKind::{Discovery, SshBackendUnavailable, SshConfigRefused, TargetMismatch, ChannelOpenRefused}`.
   Before: a Rust `match` could list every variant. After: it needs a `_` arm.
@@ -26,12 +35,13 @@ Breaking changes, each with what a consumer changes:
 Additions:
 
 - `tasty-net-ssh` (`embedded-ssh`): SFTP reads over both backends: `SshConnector::sftp`, `SftpClient`, `SftpFile`, `SftpEntry`, `SftpMetadata`, `SftpFileKind`, `SftpError`, and the `sftp.*` settings ([SSH backends](docs/design/ssh-backends.md#공개-api-tasty-net-ssh)). `SftpClient::shutdown` closes the client through a shared reference.
+- `tasty-net-ssh`: memory keys: `MemoryKey`, `KeyFingerprint`, `MemoryKeyError`, and the new variant `SshBackendError::BackendUnavailable { backend, reason }` with `UnavailableReason` (the system backend refuses a target with memory keys). `SshBackendError` was already `#[non_exhaustive]`, so a `match` keeps working; add an arm to handle this case on its own.
 - `tasty-net-ssh`: `PortDiscoveryError::ssh_error`, the SSH backend error a port discovery ended with.
 - `tasty-net-ssh`: an exec's input handle and closer (`SshExec::stdin_handle` with `ExecStdinHandle`, `SshExec::closer` with `ExecCloser`), to write stdin or close the exec while another thread reads its output.
 - `tasty-net-ffi`: the embedded SSH path ([mobile](docs/design/mobile.md#바인딩-api-2단계-ssh)):
   - `TastyNet::new_with_ssh` with `SshSetup` (the app's home and SSH directory, and SSH settings as `SshSettingInput`); `TastyNet::settings()` also lists the SSH settings.
   - The callback interface `SshPrompt` for passphrases, passwords, keyboard-interactive rounds and unknown host keys.
-  - SSH targets with their own port discovery: `set_ssh_target`, `ssh_targets`, `remove_ssh_target`, `SshTargetInput`, `PortDiscoveryInput`, and the error `SshTargetFailure`.
+  - SSH targets with their own port discovery: `set_ssh_target`, `ssh_targets`, `remove_ssh_target`, `SshTargetInput`, `PortDiscoveryInput`, and the error `SshTargetFailure`; private keys in memory as `SshKey`, made from the key's text (`SshKey::new`, `SshKey::new_encrypted`, the error `MemoryKeyFailure`), and `SshFailure::BackendUnavailable`.
   - `open_ssh_attach` and `open_ssh_request`, which return the `AttachLink` and `RequestChannel` of v0.1.0 (`open_bulk` works on SSH links too).
   - Remote commands (`ssh_exec`, `ExecChannel`) and SFTP reads (`sftp`, `SftpSession`, `SftpReader`), with the errors `ExecFailure`, `SftpFailure` and the shared `SshFailure`.
 
