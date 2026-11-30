@@ -40,6 +40,7 @@
 //! | [`SshConnector::resolve`] · [`SshTunnel::resolved`] · [`SshTunnel::config_notes`] | the connection info of the embedded backend (the resolution and the directives it did not apply) |
 //! | [`SshPrompt`] · [`HostKeyQuestion`] · [`KeyboardInteractiveRequest`] ([`SshConnector::with_prompt`]) | applications that answer passphrase, password, keyboard-interactive and host key questions |
 //! | [`HostKeyRefusal`] · [`HostKeyReason`] | consumers that show why a host key was not accepted |
+//! | [`LocalNetworkCheck`] ([`SshConnector::with_local_network_check`]) · [`SshBackendError::LocalNetworkDenied`] | applications that ask for the local network permission before the embedded backend connects to the local network |
 //! | [`SshSessionInfo`] · [`SshSessionHandles`] · [`SshSessionState`] · [`SshSessionCause`] ([`SshConnector::sessions`]) · [`SshSessionEvents`] · [`SshSessionEvent`] ([`SshConnector::session_events`]) | consumers that show the SSH sessions of a connector, with or without a tunnel, and their ends |
 //! | `SessionHook` · `SessionControl` (`embedded-ssh`) | tests that end an embedded session from outside, like [`SpawnHook`] sees `ssh` children |
 //!
@@ -63,6 +64,7 @@ mod embedded;
 mod exec;
 mod inspect;
 mod listener;
+mod local_network;
 mod memory_key;
 mod prompt;
 mod sessions;
@@ -96,6 +98,7 @@ pub use listener::{
     ChannelOpenRefused, ListenerVerdict, RemoteListenerAbsent, connection_closed_error,
     is_dropped_connection,
 };
+pub use local_network::LocalNetworkCheck;
 pub use memory_key::{KeyFingerprint, MemoryKey, MemoryKeyError};
 pub use prompt::{HostKeyQuestion, KeyboardInteractiveRequest, SshPrompt};
 pub use sessions::{

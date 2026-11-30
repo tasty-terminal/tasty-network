@@ -228,23 +228,37 @@ fn session_key(chain: &Chain) -> String {
     key
 }
 
-/// The session for `chain`: an open one with the same key, or a new one.
+/// The session for `chain`: an open one with the same key, or a new one. It has no deadline;
+/// the cancel of the current thread's [`crate::SshCancelScope`], when there is one, stops it
+/// (the transport's attempt cancel, also while the local network check is waited for).
 pub(crate) fn open(ctx: Ctx<'_>, chain: &Chain) -> Result<Arc<Session>, SshBackendError> {
-    open_within(ctx, chain, None).map_err(|stop| match stop {
+    let bound = crate::cancel::current_cancel().map(|cancel| OpenBound {
+        deadline: None,
+        cancel: Some(cancel),
+        poll: ctx.settings.poll_max(),
+        local_wait: None,
+    });
+    open_within(ctx, chain, bound).map_err(|stop| match stop {
         OpenStop::Failed(e) => e,
-        // Without a bound the open is neither cancelled nor out of time here.
-        OpenStop::Expired | OpenStop::Cancelled => SshBackendError::Session {
+        // Without a deadline the open is not out of time here.
+        OpenStop::Expired => SshBackendError::Session {
             detail: "the session open stopped".into(),
+        },
+        OpenStop::Cancelled => SshBackendError::Session {
+            detail: "the session open was cancelled".into(),
         },
     })
 }
 
-/// A bound on opening a new session: its deadline (prompt time not counted), and the cancel
-/// looked at every `poll`.
+/// A bound on opening a new session: its deadline (prompt time and the local network check's
+/// wait not counted), and the cancel looked at every `poll`. `local_wait`, when given, gets the
+/// time the local network check was waited for, for a caller whose own budget does not count
+/// it either (port discovery).
 pub(crate) struct OpenBound {
     pub(crate) deadline: Option<Instant>,
     pub(crate) cancel: Option<SshCancel>,
     pub(crate) poll: Duration,
+    pub(crate) local_wait: Option<Arc<Paused>>,
 }
 
 /// Why [`open_within`] gave no session.
@@ -291,6 +305,16 @@ pub(crate) fn open_within(
     // The memory keys stay out of the blocking thread, which keeps what it holds after a
     // cancel drops this future: they join the destination's plan once the files are read.
     let memory_keys = chain.memory_keys.clone();
+    let local = ctx.local_network.cloned().map(|check| LocalCheck {
+        check,
+        timeout: ctx.settings.local_network_check_timeout(),
+        paused: Arc::clone(&paused),
+        cancel: bound.as_ref().and_then(|b| b.cancel.clone()),
+        waited: bound.as_ref().and_then(|b| b.local_wait.clone()),
+        waiting: Arc::clone(&ctx.shared.local_checks),
+        gone: Arc::clone(&ctx.shared.gone),
+        deadline: bound.as_ref().and_then(|b| b.deadline),
+    });
     // A key recorded by `accept-new` follows the bound's cancel too (and the wait on each
     // handshake, [`GivenUp`]).
     let cancel = bound.as_ref().and_then(|b| b.cancel.clone());
@@ -326,7 +350,7 @@ pub(crate) fn open_within(
             if let Some(dest) = plans.last_mut() {
                 dest.auth.memory = memory_keys;
             }
-            connect_chain(plans, rt).await
+            connect_chain(plans, local, rt).await
         }
     };
     let conn = match bound {
@@ -624,16 +648,168 @@ fn plan(
     })
 }
 
-/// Connects the hosts of a chain in order, each over the one before it.
+/// The application's direct LAN check of a new session (docs/design/mobile.md "직접 LAN
+/// 연결"): asked only for the first hop, whose socket is the device's.
+pub(crate) struct LocalCheck {
+    check: Arc<dyn crate::LocalNetworkCheck>,
+    /// `embedded.local_network_check_timeout`.
+    timeout: Duration,
+    /// The session's question time: the wait for the answer does not count against the
+    /// connection's deadlines, as an [`SshPrompt`] answer does not.
+    paused: Arc<Paused>,
+    /// The cancel of the open's bound: an answer that comes after it is dropped.
+    cancel: Option<SshCancel>,
+    /// The caller's own record of the wait ([`OpenBound::local_wait`]).
+    waited: Option<Arc<Paused>>,
+    /// The checks the connector waits for now ([`crate::settings::LOCAL_NETWORK_CHECKS_MAX`]).
+    waiting: Arc<std::sync::atomic::AtomicUsize>,
+    /// [`super::Embedded::gone`]: the connector was dropped.
+    gone: Arc<std::sync::atomic::AtomicBool>,
+    /// The open's deadline ([`OpenBound::deadline`]), pushed back by `paused`.
+    deadline: Option<Instant>,
+}
+
+/// Whether the attempt a local network check belongs to is still going (docs/design/mobile.md
+/// "직접 LAN 연결"): it ends with the attempt's cancel, the check's deadline or the
+/// connector's drop, whichever comes first, and once ended it stays ended. An answer is
+/// valid only if its callback started and returned while the attempt was going.
+struct AttemptLife {
+    ended: std::sync::atomic::AtomicBool,
+    cancel: Option<SshCancel>,
+    /// `embedded.local_network_check_timeout` after the check started.
+    check_deadline: Instant,
+    gone: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl AttemptLife {
+    fn ended(&self) -> bool {
+        if self.ended.load(Ordering::Acquire) {
+            return true;
+        }
+        let ended = self.cancel.as_ref().is_some_and(SshCancel::is_cancelled)
+            || Instant::now() >= self.check_deadline
+            || self.gone.load(Ordering::Acquire);
+        if ended {
+            self.ended.store(true, Ordering::Release);
+        }
+        ended
+    }
+}
+
+/// A check's place among those a connector waits for, until its callback returns or its job
+/// is dropped before it started.
+struct CheckSlot(Arc<std::sync::atomic::AtomicUsize>);
+
+impl CheckSlot {
+    fn take(waiting: &Arc<std::sync::atomic::AtomicUsize>) -> Option<Self> {
+        waiting
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < crate::settings::LOCAL_NETWORK_CHECKS_MAX).then(|| n.saturating_add(1))
+            })
+            .ok()
+            .map(|_| Self(Arc::clone(waiting)))
+    }
+}
+
+impl Drop for CheckSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A blocking job that is aborted when it is dropped: a job that has not started then never
+/// runs (one that runs goes on, and its answer is not read).
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl LocalCheck {
+    /// Whether the application allows the connection to `host` (at `addr`, when it is known).
+    /// The one place the callback is called (docs/design/mobile.md "직접 LAN 연결"). An answer
+    /// is valid only if its callback started and returned while the attempt was going
+    /// ([`AttemptLife`]); the life is looked at in three places:
+    /// - Here, before a place is taken: an attempt already cancelled or past the open's
+    ///   deadline calls no callback, takes no place, and stays pending for the bound around the
+    ///   open to end it as cancelled or out of time.
+    /// - In the blocking job, right before the callback: a job taken from the queue after the
+    ///   attempt ended calls no callback.
+    /// - In the blocking job, when the callback returned: an allow that came after the end is
+    ///   no allow, whatever the order in which the wait then sees the answer and its deadline.
+    ///
+    /// Besides: no answer in `embedded.local_network_check_timeout` is a refusal, and so is a
+    /// check past [`crate::settings::LOCAL_NETWORK_CHECKS_MAX`] waiting in the connector; a job
+    /// that has not started is aborted when this future is dropped; an attempt cancelled when
+    /// the answer is read opens no socket (pending, as above); and the wait does not count
+    /// against the connection's deadlines (`paused`) or the caller's budget (`waited`).
+    async fn allows(&self, host: &str, addr: Option<std::net::IpAddr>) -> bool {
+        let past_deadline = self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline + self.paused.mark());
+        if past_deadline || self.cancel.as_ref().is_some_and(SshCancel::is_cancelled) {
+            std::future::pending::<()>().await;
+        }
+        let life = Arc::new(AttemptLife {
+            ended: std::sync::atomic::AtomicBool::new(false),
+            cancel: self.cancel.clone(),
+            check_deadline: Instant::now() + self.timeout,
+            gone: Arc::clone(&self.gone),
+        });
+        let Some(slot) = CheckSlot::take(&self.waiting) else {
+            tracing::debug!(
+                target: LOG_TARGET,
+                %host,
+                "too many local network checks are waited for; refused"
+            );
+            return false;
+        };
+        let started = Instant::now();
+        let question = self.paused.open();
+        let (check, name, job_life) =
+            (Arc::clone(&self.check), host.to_string(), Arc::clone(&life));
+        let mut job = AbortOnDrop(tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            if job_life.ended() {
+                return None;
+            }
+            let allowed = check.allow(&name, addr);
+            Some(allowed && !job_life.ended())
+        }));
+        let answer = tokio::time::timeout(self.timeout, &mut job.0).await;
+        drop(question);
+        if let Some(waited) = &self.waited {
+            waited.add(started.elapsed());
+        }
+        let allowed = matches!(answer, Ok(Ok(Some(true))));
+        tracing::debug!(
+            target: LOG_TARGET,
+            %host,
+            ?addr,
+            allowed,
+            "local network check"
+        );
+        if self.cancel.as_ref().is_some_and(SshCancel::is_cancelled) {
+            std::future::pending::<()>().await;
+        }
+        allowed
+    }
+}
+
+/// Connects the hosts of a chain in order, each over the one before it. `local` is asked
+/// before the first hop's socket.
 async fn connect_chain(
     plans: Vec<HostPlan>,
+    local: Option<LocalCheck>,
     rt: tokio::runtime::Handle,
 ) -> Result<Arc<Conn>, SshBackendError> {
     let mut parent: Option<(Arc<Conn>, Vec<String>)> = None;
     for plan in plans {
         let end = Arc::new(ConnEnd::default());
         let (mut handle, login) = match &parent {
-            None => connect_direct(&plan, &end).await?,
+            None => connect_direct(&plan, local.as_ref(), &end).await?,
             Some((jump, jump_timeouts)) => {
                 let started = Instant::now();
                 let opened = open_channel(
@@ -718,8 +894,11 @@ async fn connect_chain(
 }
 
 /// The TCP connection to the first host: its addresses in order, `ConnectionAttempts` rounds.
+/// `local` is asked first for a `.local` name (before it is looked up) or for a host with a
+/// local network address (after the lookup); a refusal opens no socket.
 async fn connect_direct(
     plan: &HostPlan,
+    local: Option<&LocalCheck>,
     end: &Arc<ConnEnd>,
 ) -> Result<(Handle<Client>, Login), SshBackendError> {
     let fail = |detail: String| SshBackendError::Connect {
@@ -727,6 +906,16 @@ async fn connect_direct(
         port: plan.port,
         detail,
     };
+    let denied = || SshBackendError::LocalNetworkDenied {
+        host: plan.host.clone(),
+    };
+    let mdns = crate::local_network::is_mdns_name(&plan.host);
+    if let Some(local) = local
+        && mdns
+        && !local.allows(&plan.host, None).await
+    {
+        return Err(denied());
+    }
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((plan.host.as_str(), plan.port))
         .await
         .map_err(|e| fail(format!("name lookup failed: {e}")))?
@@ -738,6 +927,24 @@ async fn connect_direct(
         .collect();
     if addrs.is_empty() {
         return Err(fail("no address of the allowed family".into()));
+    }
+    // A name asked about before its lookup is not asked again for its addresses.
+    let first_local = addrs
+        .iter()
+        .map(SocketAddr::ip)
+        .find(|ip| crate::local_network::is_local_address(*ip));
+    // A test server on loopback stands for a local network host where a test marks its port.
+    #[cfg(test)]
+    let first_local = first_local.or_else(|| {
+        addrs
+            .iter()
+            .find(|a| local_for_test::has(a.port()))
+            .map(SocketAddr::ip)
+    });
+    if let (Some(local), Some(ip), false) = (local, first_local, mdns)
+        && !local.allows(&plan.host, Some(ip)).await
+    {
+        return Err(denied());
     }
     let bind = match &plan.bind {
         Some(b) => Some(
@@ -764,6 +971,8 @@ async fn connect_direct(
             // The banner exchange gets what the TCP connection left of `ConnectTimeout`
             // (`ssh_connect_direct`, "timeout: %d ms remain after connect").
             let tried = Instant::now();
+            #[cfg(test)]
+            opened_sockets::record(*addr);
             match tokio::time::timeout(plan.connect_timeout, socket.connect(*addr)).await {
                 Ok(Ok(stream)) => {
                     // russh sets `TCP_NODELAY` only for its own connect.
@@ -777,6 +986,76 @@ async fn connect_direct(
         }
     }
     Err(fail(last))
+}
+
+/// Ports whose loopback addresses the local network check is asked about, as a local network
+/// address would be (a test server stands for a host on the local network). A port is marked
+/// while the [`local_for_test::Marked`] guard lives, so an OS port given to another test
+/// afterwards is loopback again.
+#[cfg(test)]
+pub(crate) mod local_for_test {
+    use std::sync::Mutex;
+
+    static PORTS: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+
+    /// The mark of one port, taken away when it is dropped.
+    pub(crate) struct Marked(u16);
+
+    impl Drop for Marked {
+        fn drop(&mut self) {
+            let mut ports = PORTS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(at) = ports.iter().position(|p| *p == self.0) {
+                ports.swap_remove(at);
+            }
+        }
+    }
+
+    #[must_use = "the port is marked while the guard lives"]
+    pub(crate) fn mark(port: u16) -> Marked {
+        PORTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(port);
+        Marked(port)
+    }
+
+    pub(crate) fn has(port: u16) -> bool {
+        PORTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&port)
+    }
+}
+
+/// The sockets the embedded backend opened in this test process, by destination: a test that
+/// refuses a connection sees that none was opened to its port.
+#[cfg(test)]
+pub(crate) mod opened_sockets {
+    use std::net::SocketAddr;
+    use std::sync::Mutex;
+
+    static OPENED: Mutex<Vec<SocketAddr>> = Mutex::new(Vec::new());
+
+    pub(crate) fn record(addr: SocketAddr) {
+        OPENED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(addr);
+    }
+
+    /// How many sockets were opened so far to `port` on an address that is not loopback (the
+    /// other tests connect to their servers on loopback, and an earlier test may have had a
+    /// server on the same port number).
+    pub(crate) fn to(port: u16) -> usize {
+        OPENED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|a| a.port() == port && !a.ip().is_loopback())
+            .count()
+    }
 }
 
 fn socket_for(
@@ -2455,4 +2734,207 @@ pub(crate) async fn close_channel(
     let _closed = tokio::time::timeout(open_timeout, channel.close())
         .await
         .is_ok_and(|sent| sent.is_ok());
+}
+
+/// The validity rule of a local network answer ([`LocalCheck::allows`]): its four cases.
+#[cfg(test)]
+mod attempt_life_tests {
+    use std::future::Future;
+    use std::net::IpAddr;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::mpsc;
+    use std::task::Poll;
+
+    use super::*;
+
+    /// A check that answers `allow` after `delay` and counts its calls.
+    struct Counting {
+        allow: bool,
+        delay: Duration,
+        calls: AtomicUsize,
+    }
+
+    impl crate::LocalNetworkCheck for Counting {
+        fn allow(&self, _host: &str, _addr: Option<IpAddr>) -> bool {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(self.delay);
+            self.allow
+        }
+    }
+
+    fn counting(allow: bool, delay: Duration) -> Arc<Counting> {
+        Arc::new(Counting {
+            allow,
+            delay,
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn calls(check: &Counting) -> usize {
+        check.calls.load(Ordering::SeqCst)
+    }
+
+    /// A check of `check` with `timeout`, `cancel`, and the connector's places `waiting`.
+    fn local(
+        check: &Arc<Counting>,
+        timeout: Duration,
+        cancel: Option<SshCancel>,
+        waiting: &Arc<AtomicUsize>,
+    ) -> LocalCheck {
+        LocalCheck {
+            check: Arc::clone(check) as Arc<dyn crate::LocalNetworkCheck>,
+            timeout,
+            paused: Arc::new(Paused::default()),
+            cancel,
+            waited: None,
+            waiting: Arc::clone(waiting),
+            gone: Arc::new(AtomicBool::new(false)),
+            deadline: None,
+        }
+    }
+
+    fn places(waiting: &AtomicUsize) -> usize {
+        waiting.load(Ordering::SeqCst)
+    }
+
+    /// Waits until `done` holds (at most 20 s).
+    fn wait_until(done: impl Fn() -> bool) {
+        let limit = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < limit, "the state did not come");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A runtime with one blocking worker, and that worker held until the sender is dropped.
+    fn one_held_worker() -> (tokio::runtime::Runtime, mpsc::Sender<()>) {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_time()
+            .build()
+            .expect("runtime");
+        let (release, held) = mpsc::channel::<()>();
+        let (started, running) = mpsc::channel::<()>();
+        drop(rt.spawn_blocking(move || {
+            started.send(()).expect("started");
+            // Held until the sender goes (a receive error then).
+            while held.recv().is_ok() {}
+        }));
+        running.recv().expect("the worker is held");
+        (rt, release)
+    }
+
+    #[test]
+    fn an_attempt_that_already_ended_calls_no_callback_and_takes_no_place() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let check = counting(true, Duration::ZERO);
+        let cancel = SshCancel::new();
+        cancel.cancel();
+        let cancelled = local(&check, Duration::from_secs(5), Some(cancel), &waiting);
+        let mut past = local(&check, Duration::from_secs(5), None, &waiting);
+        past.deadline = Some(Instant::now());
+        for ended in [cancelled, past] {
+            let answer = rt.block_on(async {
+                tokio::time::timeout(Duration::from_millis(200), ended.allows("h", None)).await
+            });
+            // Pending: the bound around the open ends it as cancelled or out of time.
+            assert!(answer.is_err());
+            assert_eq!((calls(&check), places(&waiting)), (0, 0));
+        }
+    }
+
+    #[test]
+    fn a_job_taken_from_the_queue_after_the_attempt_ended_calls_no_callback() {
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let check = counting(true, Duration::ZERO);
+        // Cancelled while its job waits in the queue, the wait still going.
+        let (rt, release) = one_held_worker();
+        let cancel = SshCancel::new();
+        let queued = local(
+            &check,
+            Duration::from_secs(5),
+            Some(cancel.clone()),
+            &waiting,
+        );
+        let asking = rt.spawn(async move { queued.allows("h", None).await });
+        wait_until(|| places(&waiting) == 1);
+        cancel.cancel();
+        drop(release);
+        wait_until(|| places(&waiting) == 0);
+        assert_eq!(calls(&check), 0);
+        asking.abort();
+        // Dropped (the open given up) while its job waits in the queue: the job is aborted.
+        let (rt2, release) = one_held_worker();
+        let queued = local(&check, Duration::from_secs(5), None, &waiting);
+        let asking = rt2.spawn(async move { queued.allows("h", None).await });
+        wait_until(|| places(&waiting) == 1);
+        asking.abort();
+        // The wait is dropped before the worker is let go.
+        assert!(rt2.block_on(asking).is_err_and(|e| e.is_cancelled()));
+        drop(release);
+        wait_until(|| places(&waiting) == 0);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(calls(&check), 0);
+        // The place is free again: a live attempt is asked and allowed.
+        let live = local(&check, Duration::from_secs(5), None, &waiting);
+        assert!(rt2.block_on(live.allows("h", None)));
+        assert_eq!((calls(&check), places(&waiting)), (1, 0));
+        drop(rt);
+        drop(rt2);
+    }
+
+    #[test]
+    fn an_allow_that_returns_after_the_check_deadline_is_no_allow_when_both_are_ready() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let check = counting(true, Duration::from_millis(300));
+        let late = local(&check, Duration::from_millis(100), None, &waiting);
+        let allowed = rt.block_on(async {
+            let mut asking = std::pin::pin!(late.allows("h", None));
+            let first = std::future::poll_fn(|cx| Poll::Ready(asking.as_mut().poll(cx))).await;
+            assert!(first.is_pending());
+            // The runtime's only thread is held past the deadline and the answer: both are
+            // ready when the wait is polled again.
+            std::thread::sleep(Duration::from_millis(600));
+            asking.await
+        });
+        assert!(!allowed);
+        assert_eq!((calls(&check), places(&waiting)), (1, 0));
+    }
+
+    #[test]
+    fn an_allow_that_comes_with_the_cancel_is_no_allow() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let check = counting(true, Duration::from_millis(300));
+        let cancel = SshCancel::new();
+        let asked = local(
+            &check,
+            Duration::from_secs(5),
+            Some(cancel.clone()),
+            &waiting,
+        );
+        let answer = rt.block_on(async {
+            let mut asking = std::pin::pin!(asked.allows("h", None));
+            let first = std::future::poll_fn(|cx| Poll::Ready(asking.as_mut().poll(cx))).await;
+            assert!(first.is_pending());
+            // The cancel comes while the callback runs; it allows after it.
+            wait_until(|| calls(&check) == 1);
+            cancel.cancel();
+            tokio::time::timeout(Duration::from_secs(2), asking).await
+        });
+        assert!(answer.is_err(), "pending: the bound ends it as cancelled");
+        assert_eq!((calls(&check), places(&waiting)), (1, 0));
+    }
 }

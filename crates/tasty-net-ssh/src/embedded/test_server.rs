@@ -265,6 +265,11 @@ impl TestServer {
         )
     }
 
+    /// The loopback port the server listens on.
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+
     /// The configuration that points `h.example` at this server with only `key` and the
     /// known_hosts file `known`.
     pub(crate) fn config(&self, key: &Path, known: &Path) -> String {

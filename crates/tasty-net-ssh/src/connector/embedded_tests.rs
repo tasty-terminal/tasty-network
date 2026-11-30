@@ -3086,3 +3086,6 @@ fn jump_hosts_that_print_the_same_text_are_still_compared_hop_by_hop() {
 mod memory_keys;
 // The session list over embedded sessions (docs/design/ssh-backends.md "SSH 세션 목록").
 mod sessions;
+
+// The direct LAN check before the first hop's socket (docs/design/mobile.md "직접 LAN 연결").
+mod local_network;

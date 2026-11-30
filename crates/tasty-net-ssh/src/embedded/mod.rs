@@ -66,6 +66,17 @@ pub(crate) struct Embedded {
     /// 세션을 나눈다"). A session lives while a handle on it does.
     pool: Mutex<HashMap<String, Weak<session::Session>>>,
     pool_poison_reported: AtomicBool,
+    /// The local network checks waited for now ([`crate::settings::LOCAL_NETWORK_CHECKS_MAX`]).
+    pub(crate) local_checks: Arc<AtomicUsize>,
+    /// Set when the connector (its last clone) is dropped: a local network check whose job
+    /// starts after it calls no callback.
+    pub(crate) gone: Arc<AtomicBool>,
+}
+
+impl Drop for Embedded {
+    fn drop(&mut self) {
+        self.gone.store(true, Ordering::Release);
+    }
 }
 
 impl fmt::Debug for Embedded {
@@ -117,6 +128,8 @@ pub(crate) struct Ctx<'a> {
     pub(crate) shared: &'a Embedded,
     pub(crate) settings: &'a SshSettings,
     pub(crate) prompt: Option<&'a Arc<dyn SshPrompt>>,
+    /// The application's direct LAN check, asked before the first hop's socket.
+    pub(crate) local_network: Option<&'a Arc<dyn crate::LocalNetworkCheck>>,
     pub(crate) hook: Option<&'a SessionHook>,
     /// The launcher's `with_verify`: `StrictHostKeyChecking=accept-new` at place 3 of the
     /// option order.
@@ -401,13 +414,14 @@ impl fmt::Debug for SessionControl {
     }
 }
 
-/// Asks `prompt` on a blocking worker and waits up to `timeout` for the answer. The time
-/// waited goes into `paused`. `None` when it gave no answer in time.
-pub(crate) async fn ask<T: Send + 'static>(
-    prompt: Arc<dyn SshPrompt>,
+/// Asks `prompt` (an [`SshPrompt`] or the [`crate::LocalNetworkCheck`]) on a blocking worker
+/// and waits up to `timeout` for the answer. The time waited goes into `paused`. `None` when it
+/// gave no answer in time.
+pub(crate) async fn ask<P: ?Sized + Send + Sync + 'static, T: Send + 'static>(
+    prompt: Arc<P>,
     timeout: Duration,
     paused: &Paused,
-    question: impl FnOnce(&dyn SshPrompt) -> T + Send + 'static,
+    question: impl FnOnce(&P) -> T + Send + 'static,
 ) -> Option<T> {
     let open = paused.open();
     let job = tokio::task::spawn_blocking(move || question(prompt.as_ref()));

@@ -246,6 +246,14 @@ pub enum SshBackendError {
         /// (`bad_key_permissions`), so the caller sees why a key was not offered.
         notes: Vec<ConfigNote>,
     },
+    /// The application's [`crate::LocalNetworkCheck`] refused, or did not answer in
+    /// `embedded.local_network_check_timeout`, a connection of the embedded backend to the
+    /// local network: no socket was opened. Connecting again gives the same answer until the
+    /// application's permission changes, so it is not retried.
+    LocalNetworkDenied {
+        /// The host of the first hop (its effective `HostName`).
+        host: String,
+    },
     /// The SSH session failed after it was set up, or the embedded runtime could not run it.
     Session {
         /// What failed.
@@ -415,6 +423,10 @@ impl fmt::Display for SshBackendError {
                 }
                 Ok(())
             }
+            SshBackendError::LocalNetworkDenied { host } => write!(
+                f,
+                "The connection to {host} on the local network was not allowed."
+            ),
             SshBackendError::Session { detail } => write!(f, "The SSH session failed: {detail}"),
         }
     }

@@ -28,6 +28,9 @@ pub(crate) struct EmbeddedRun<'a> {
     pub(crate) target: &'a SshTarget,
     /// The effective target of the resolution the last successful run used.
     pub(crate) reached: std::sync::Mutex<Option<crate::EffectiveTarget>>,
+    /// The time the runs waited for the local network check
+    /// ([`RemoteRun::local_network_wait`]).
+    waited: std::sync::Arc<Paused>,
 }
 
 impl<'a> EmbeddedRun<'a> {
@@ -36,6 +39,7 @@ impl<'a> EmbeddedRun<'a> {
             ctx,
             target,
             reached: std::sync::Mutex::new(None),
+            waited: std::sync::Arc::default(),
         }
     }
 }
@@ -52,6 +56,10 @@ struct Output {
 impl RemoteRun for EmbeddedRun<'_> {
     fn what(&self) -> String {
         "embedded ssh".to_string()
+    }
+
+    fn local_network_wait(&self) -> Duration {
+        self.waited.mark()
     }
 
     fn run(
@@ -72,20 +80,31 @@ impl RemoteRun for EmbeddedRun<'_> {
             ));
         }
         let started = Instant::now();
+        // The time of this run without the local network check's wait: the budget and the
+        // classification of a failure by its time both use it.
+        let waited_before = self.waited.mark();
+        let elapsed = || {
+            started
+                .elapsed()
+                .saturating_sub(self.waited.since(waited_before))
+        };
         // OpenSSH joins the words with spaces into one command string.
         let command = remote_argv.join(" ");
         let connection_failed = |e: SshBackendError| {
             let kind = refine_with_elapsed(
                 PortDiscoveryFailureKind::SshConnectionFailed,
-                started.elapsed(),
+                elapsed(),
                 limits.connect_timeout,
             );
             PortDiscoveryError::new(kind, format!("{what}: {e}"))
         };
         // A refused resolution (this purpose and command only, such as `Match command`) keeps
-        // its structure, so the caller sees the refused directive and does not retry.
+        // its structure, so the caller sees the refused directive and does not retry. So does
+        // a connection the local network check refused.
         let failed = |e: SshBackendError| match e {
-            SshBackendError::ConfigRefused { .. } => PortDiscoveryError::refused(what, e),
+            SshBackendError::ConfigRefused { .. } | SshBackendError::LocalNetworkDenied { .. } => {
+                PortDiscoveryError::refused(what, e)
+            }
             other => connection_failed(other),
         };
         // The configuration files are read on a blocking thread under the budget and the
@@ -125,11 +144,13 @@ impl RemoteRun for EmbeddedRun<'_> {
             }
         };
         // Connecting, the host key check and authentication (agent answers included) stop at
-        // the discovery budget and the cancel too.
+        // the discovery budget and the cancel too. The local network check's wait is not
+        // counted against the budget, here and for the channel after it.
         let bound = OpenBound {
             deadline: Some(deadline),
             cancel: cancel.clone(),
             poll,
+            local_wait: Some(std::sync::Arc::clone(&self.waited)),
         };
         let session = match open_within(self.ctx, &chain, Some(bound)) {
             Ok(session) => session,
@@ -145,7 +166,7 @@ impl RemoteRun for EmbeddedRun<'_> {
         if cancel.as_ref().is_some_and(SshCancel::is_cancelled) {
             return Err(cancelled_error(what));
         }
-        let left = budget.saturating_sub(started.elapsed());
+        let left = budget.saturating_sub(elapsed());
         let request = Request {
             command,
             env: channel_env(&chain.dest),
@@ -183,7 +204,7 @@ impl RemoteRun for EmbeddedRun<'_> {
             ));
         }
         if out.code != Some(0) {
-            let elapsed = started.elapsed();
+            let elapsed = elapsed();
             let stderr = sanitize_stderr(
                 &String::from_utf8_lossy(&out.stderr),
                 out.stderr_over,

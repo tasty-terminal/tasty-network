@@ -213,6 +213,7 @@ const SFTP_MAX_CONCURRENT_READS: &str = "sftp.max_concurrent_reads";
 const SFTP_MAX_CONCURRENT_WRITES: &str = "sftp.max_concurrent_writes";
 const SFTP_MAX_WRITE_PACKET: &str = "sftp.max_write_packet";
 const SFTP_REQUEST_TIMEOUT: &str = "sftp.request_timeout";
+const LOCAL_NETWORK_CHECK_TIMEOUT: &str = "embedded.local_network_check_timeout";
 const SESSIONS_KEEP_CLOSED: &str = "sessions.keep_closed";
 const SESSIONS_EVENT_QUEUE_LIMIT: &str = "sessions.event_queue_limit";
 
@@ -397,6 +398,13 @@ pub static DEFAULTS: &[Setting] = &[
         "embedded.auth_timeout",
         Kind::Duration,
         secs(120),
+        secs(1),
+        secs(3600),
+    ),
+    entry(
+        "embedded.local_network_check_timeout",
+        Kind::Duration,
+        secs(300),
         secs(1),
         secs(3600),
     ),
@@ -631,6 +639,13 @@ const LOCAL_USER: &str = "embedded.local_user";
 
 /// The most entries `ssh.overrides` takes.
 const OVERRIDES_MAX: usize = 64;
+
+/// The most local network checks one connector waits for at a time (docs/design/ssh-backends.md
+/// `embedded.local_network_check_timeout`). A check past it is a denial, so checks the
+/// application does not answer cannot pile up on the runtime's blocking workers. A check keeps
+/// its place until its callback returns, also after the attempt gave it up.
+#[cfg(feature = "embedded-ssh")]
+pub(crate) const LOCAL_NETWORK_CHECKS_MAX: usize = 4;
 
 /// Every text setting, in the order of the design table.
 pub static TEXT_DEFAULTS: &[TextSetting] = &[
@@ -1391,6 +1406,14 @@ impl SshSettings {
     /// `LoginGraceTime`, whose default this one has.
     pub fn auth_timeout(&self) -> Duration {
         self.duration(AUTH_TIMEOUT)
+    }
+
+    /// `embedded.local_network_check_timeout`: how long the embedded backend waits for the
+    /// app's local network check (android requirement #14), which may ask the person for
+    /// the permission. Like a prompt, the wait does not count in the connect timeout. No answer
+    /// in time is a denial.
+    pub fn local_network_check_timeout(&self) -> Duration {
+        self.duration(LOCAL_NETWORK_CHECK_TIMEOUT)
     }
 
     /// `embedded.runtime.worker_threads`: the worker threads of the embedded backend's runtime.

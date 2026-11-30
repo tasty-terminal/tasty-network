@@ -273,7 +273,8 @@ pub struct PortDiscoveryError {
     /// Exit code of the remote command. `None` if it did not finish or ended by a signal.
     pub(crate) exit_code: Option<i32>,
     /// The embedded backend's resolution for port discovery refused the target
-    /// ([`SshBackendError::ConfigRefused`]) before anything reached the network.
+    /// ([`SshBackendError::ConfigRefused`]) before anything reached the network, or its
+    /// connection was refused by the local network check ([`SshBackendError::LocalNetworkDenied`]).
     pub(crate) refusal: Option<Box<SshBackendError>>,
 }
 
@@ -299,7 +300,8 @@ impl PortDiscoveryError {
     /// The error of a lookup whose configuration resolution refused the target, or whose
     /// backend cannot serve it: `refusal` is the [`SshBackendError::ConfigRefused`] or
     /// [`SshBackendError::BackendUnavailable`]. Its kind is a failed connection, and no other
-    /// step or mode runs after it (the same configuration and backend refuse them too).
+    /// step or mode runs after it (the same configuration and backend refuse them too). A
+    /// connection the local network check refused ends the same way.
     pub(crate) fn refused(what: &str, refusal: SshBackendError) -> Self {
         let mut error = Self::new(
             PortDiscoveryFailureKind::SshConnectionFailed,
@@ -335,7 +337,21 @@ impl PortDiscoveryError {
     /// ([`SshBackendError::BackendUnavailable`]). The same configuration refuses again, so a
     /// caller does not retry it.
     pub fn config_refused(&self) -> Option<&SshBackendError> {
-        self.refusal.as_deref()
+        self.refusal.as_deref().filter(|e| {
+            matches!(
+                e,
+                SshBackendError::ConfigRefused { .. } | SshBackendError::BackendUnavailable { .. }
+            )
+        })
+    }
+
+    /// The local network error that ended the lookup: the embedded backend's local network
+    /// check refused the connection ([`SshBackendError::LocalNetworkDenied`], no socket was
+    /// opened). No other step or mode runs after it, and a caller does not retry it.
+    pub fn local_network(&self) -> Option<&SshBackendError> {
+        self.refusal
+            .as_deref()
+            .filter(|e| matches!(e, SshBackendError::LocalNetworkDenied { .. }))
     }
 }
 
@@ -426,6 +442,14 @@ impl Deadline {
     /// budget. `Duration::ZERO` means the budget is used up (no ssh is started).
     pub(crate) fn step_budget(self, step: Duration) -> Duration {
         step.min(self.remaining())
+    }
+
+    /// The deadline moved later by `waited`, time the budget does not count (the local
+    /// network check's wait, [`RemoteRun::local_network_wait`]).
+    pub(crate) fn extended(self, waited: Duration) -> Self {
+        Self {
+            at: self.at + waited,
+        }
     }
 }
 
@@ -571,6 +595,13 @@ pub(crate) trait RemoteRun {
     fn last_target(&self) -> Option<crate::EffectiveTarget> {
         None
     }
+
+    /// All the time the runs so far waited for the application's local network check, which
+    /// the discovery budget does not count, as the connect timeout does not
+    /// (docs/design/mobile.md "직접 LAN 연결"). Zero for a backend that does not ask.
+    fn local_network_wait(&self) -> Duration {
+        Duration::ZERO
+    }
 }
 
 /// One discovery call: the backend's runner, names, the shared deadline, and the values in
@@ -613,6 +644,10 @@ impl RemoteRun for Recording<'_> {
         });
         Ok(out)
     }
+
+    fn local_network_wait(&self) -> Duration {
+        self.inner.local_network_wait()
+    }
 }
 
 pub(crate) struct Probe<'a> {
@@ -650,7 +685,9 @@ impl Probe<'_> {
         let what = self.runner.what();
         let out = self.runner.run(
             remote_argv,
-            self.deadline.step_budget(self.limits.step_timeout),
+            self.deadline
+                .extended(self.runner.local_network_wait())
+                .step_budget(self.limits.step_timeout),
             &what,
             self.limits,
         )?;
@@ -854,4 +891,82 @@ pub(crate) fn detect<T, E>(
     decode: &impl Fn(&str) -> Result<T, E>,
 ) -> Result<PortMode, PortDiscoveryError> {
     detect_first_success(|m| probe.single_mode(m, decode).map(|_| ()))
+}
+
+#[cfg(test)]
+mod local_wait_tests {
+    use super::*;
+
+    /// A runner that has waited `waited` for the local network check and records the budget of
+    /// each run.
+    struct Waited {
+        waited: Duration,
+        budgets: std::sync::Mutex<Vec<Duration>>,
+    }
+
+    impl RemoteRun for Waited {
+        fn what(&self) -> String {
+            "test".to_string()
+        }
+
+        fn run(
+            &self,
+            _remote_argv: &[&str],
+            budget: Duration,
+            what: &str,
+            _limits: Limits,
+        ) -> Result<String, PortDiscoveryError> {
+            self.budgets.lock().unwrap().push(budget);
+            Err(PortDiscoveryError::new(
+                PortDiscoveryFailureKind::SshConnectionFailed,
+                what,
+            ))
+        }
+
+        fn local_network_wait(&self) -> Duration {
+            self.waited
+        }
+    }
+
+    /// The budget the next step of a probe whose deadline is now gets from a runner that waited
+    /// `waited`.
+    fn next_budget(waited: Duration) -> Duration {
+        let runner = Waited {
+            waited,
+            budgets: std::sync::Mutex::new(Vec::new()),
+        };
+        let config = PortDiscoveryConfig {
+            remote_program: "tasty".into(),
+            remote_args: vec!["port".into()],
+            data_dir: ".tasty".into(),
+            port_file: "port".into(),
+            explicit_port_file: None,
+        };
+        let settings = SshSettings::new();
+        let probe = Probe {
+            runner: &runner,
+            config: &config,
+            deadline: Deadline::after(Duration::ZERO),
+            limits: Limits::new(&settings, &SshTarget::parse("h")),
+        };
+        probe
+            .run(&["true"], &|out: &str| {
+                Ok::<_, std::convert::Infallible>(out.to_owned())
+            })
+            .expect_err("the runner fails");
+        let budgets = runner.budgets.lock().unwrap().clone();
+        assert_eq!(budgets.len(), 1);
+        budgets[0]
+    }
+
+    #[test]
+    fn the_local_network_wait_of_earlier_runs_is_not_counted_against_the_next_step() {
+        assert_eq!(next_budget(Duration::ZERO), Duration::ZERO);
+        // The wait gives back more than a step: the step gets its own bound.
+        let step = SshSettings::new().step_timeout();
+        assert_eq!(next_budget(step * 3), step);
+        // A shorter wait gives back about itself.
+        let left = next_budget(step / 2);
+        assert!(left > step / 4 && left <= step / 2, "{left:?}");
+    }
 }

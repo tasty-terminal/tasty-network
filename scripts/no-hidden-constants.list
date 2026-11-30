@@ -364,6 +364,7 @@ allow	crates/tasty-net-ssh/src/discovery.rs	cmds[1]	명시 경로 명령의 둘�
 allow	crates/tasty-net-ssh/src/discovery.rs	-> [String; 2]	명시 경로 명령은 cat과 type 둘
 allow	crates/tasty-net-ssh/src/discovery.rs	const AUTO_FALLBACK_CHAIN: [PortMode; 3] = [PortMode::Subcommand, PortMode::FileUnix, PortMode::FileWindows,]	Auto 사슬의 세 단계
 allow	crates/tasty-net-ssh/src/discovery.rs	const PRIORITY: [PortDiscoveryFailureKind; 6] = [PortDiscoveryFailureKind::Cancelled, PortDiscoveryFailureKind::RemoteInstanceExited, PortDiscoveryFailureKind::TimedOut, PortDiscoveryFailureKind::SshConnectionFailed, PortDiscoveryFailureKind::RemoteInstanceNotRunning, PortDiscoveryFailureKind::PortParseFailed,]	실패 분류 여섯의 대표 순서
+allow	crates/tasty-net-ssh/src/discovery.rs	Duration::ZERO	지역망 판정을 묻지 않는 백엔드는 기다린 시간이 없다(RemoteRun::local_network_wait 기본값)
 allow	crates/tasty-net-ssh/src/lib.rs	&path[1..]	앞의 ~ 한 글자를 뗀다
 allow	crates/tasty-net-ssh/src/lib.rs	const SECS_PER_MINUTE: u64 = 60	OpenSSH 시간 형식의 단위 m
 allow	crates/tasty-net-ssh/src/lib.rs	const SECS_PER_HOUR: u64 = 60 * SECS_PER_MINUTE	OpenSSH 시간 형식의 단위 h
@@ -404,6 +405,8 @@ allow	crates/tasty-net-ssh/src/embedded/session.rs	fetch_add(1,	세션 번호를
 allow	crates/tasty-net-ssh/src/embedded/session.rs	strong_count() > 0	풀에서 살아 있는 세션만 남긴다(강한 참조가 하나라도 있으면 산다)
 allow	crates/tasty-net-ssh/src/embedded/session.rs	limit > usize::MIN	OpenSSH: RekeyLimit 0은 데이터 한도 없음(설정값을 쓴다)
 allow	crates/tasty-net-ssh/src/embedded/session.rs	n > usize::MIN	바이트를 하나라도 쓴 쓰기만 채널 사용으로 센다(ChannelTimeout)
+allow	crates/tasty-net-ssh/src/embedded/session.rs	saturating_add(1)	세기: 기다리는 LAN 판정 하나를 더한다(상한은 설정 모듈의 LOCAL_NETWORK_CHECKS_MAX)
+allow	crates/tasty-net-ssh/src/embedded/session.rs	fetch_sub(1,	세기: 끝난 LAN 판정 하나를 뺀다
 allow	crates/tasty-net-ssh/src/embedded/session.rs	*s > u64::MIN	OpenSSH: RekeyLimit 시간·ServerAliveInterval 0은 끔
 allow	crates/tasty-net-ssh/src/embedded/session.rs	unwrap_or(usize::MAX)	변환이 넘치면 타입 최대로 포화
 allow	crates/tasty-net-ssh/src/embedded/session.rs	u32::from(u16::MIN)	점프 채널의 발신 포트 0(ssh -W가 보내는 값)

@@ -71,6 +71,7 @@ pub(crate) fn sftp(
         deadline: None,
         cancel: cancel.clone(),
         poll,
+        local_wait: None,
     };
     let session = open_within(ctx, &chain, Some(bound)).map_err(|stop| match stop {
         OpenStop::Failed(e) => SftpError::Backend(e),

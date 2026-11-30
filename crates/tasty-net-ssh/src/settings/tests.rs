@@ -795,3 +795,21 @@ fn the_session_list_settings_are_values_of_their_ranges() {
     assert_eq!(settings.sessions_keep_closed(), 0);
     assert_eq!(settings.sessions_event_queue_limit(), 65_536);
 }
+
+#[test]
+fn the_local_network_check_timeout_is_a_value_of_its_range() {
+    let mut settings = SshSettings::new();
+    assert_eq!(
+        settings.local_network_check_timeout(),
+        Duration::from_secs(300)
+    );
+    let key = "embedded.local_network_check_timeout";
+    settings
+        .set(key, secs(1))
+        .unwrap_or_else(|e| panic!("{key}: {e}"));
+    assert!(settings.set(key, ms(999)).is_err(), "{key}");
+    assert_eq!(
+        settings.local_network_check_timeout(),
+        Duration::from_secs(1)
+    );
+}

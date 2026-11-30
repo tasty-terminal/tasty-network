@@ -44,6 +44,8 @@ pub struct SshConnector {
     #[cfg(feature = "system-ssh")]
     launcher: SshLauncher,
     prompt: Option<Arc<dyn SshPrompt>>,
+    /// The application's direct LAN check ([`Self::with_local_network_check`]).
+    local_network: Option<Arc<dyn crate::LocalNetworkCheck>>,
     /// Whether the embedded backend puts `StrictHostKeyChecking=accept-new` in the option
     /// order (the system backend's launcher keeps its own).
     #[cfg(feature = "embedded-ssh")]
@@ -67,6 +69,7 @@ impl fmt::Debug for SshConnector {
         #[cfg(feature = "system-ssh")]
         d.field("launcher", &self.launcher);
         d.field("prompt", &self.prompt.is_some());
+        d.field("local_network_check", &self.local_network.is_some());
         #[cfg(feature = "embedded-ssh")]
         d.field("embedded", &self.embedded);
         d.finish_non_exhaustive()
@@ -111,6 +114,7 @@ impl SshConnector {
             #[cfg(feature = "system-ssh")]
             launcher: SshLauncher::system().with_settings(settings.clone()),
             prompt: None,
+            local_network: None,
             #[cfg(feature = "embedded-ssh")]
             verify: false,
             #[cfg(feature = "embedded-ssh")]
@@ -162,6 +166,14 @@ impl SshConnector {
     /// keyboard-interactive answers and unknown host keys. Without one it asks nothing.
     pub fn with_prompt(mut self, prompt: Arc<dyn SshPrompt>) -> Self {
         self.prompt = Some(prompt);
+        self
+    }
+
+    /// The check the embedded backend asks before it connects to the local network
+    /// ([`crate::LocalNetworkCheck`]). Without one it connects without asking. The system
+    /// backend does not ask.
+    pub fn with_local_network_check(mut self, check: Arc<dyn crate::LocalNetworkCheck>) -> Self {
+        self.local_network = Some(check);
         self
     }
 
@@ -244,6 +256,7 @@ impl SshConnector {
             shared: &self.embedded,
             settings: &self.settings,
             prompt: self.prompt.as_ref(),
+            local_network: self.local_network.as_ref(),
             hook: self.hook.as_ref(),
             verify: self.verify(),
             next_session: &self.next_session,
