@@ -61,6 +61,7 @@ mod embedded;
 mod exec;
 mod inspect;
 mod listener;
+mod memory_key;
 mod prompt;
 pub mod settings;
 #[cfg(feature = "embedded-ssh")]
@@ -92,6 +93,7 @@ pub use listener::{
     ChannelOpenRefused, ListenerVerdict, RemoteListenerAbsent, connection_closed_error,
     is_dropped_connection,
 };
+pub use memory_key::{KeyFingerprint, MemoryKey, MemoryKeyError};
 pub use prompt::{HostKeyQuestion, KeyboardInteractiveRequest, SshPrompt};
 pub use settings::{
     BackendChoice, PORT_DISCOVERY_STEP_TIMEOUT, PORT_DISCOVERY_TOTAL_TIMEOUT, SSH_CONNECT_TIMEOUT,
@@ -125,6 +127,13 @@ pub struct SshTarget {
     pub identity_file: Option<String>,
     /// Extra ssh options. `"Key=Value"` becomes `-o Key=Value`.
     pub extra_options: Vec<String>,
+    /// Private keys given in memory, offered first, at the place of `-i` (the embedded
+    /// backend only: the system backend refuses a target that has one,
+    /// [`SshBackendError::BackendUnavailable`]). They are not tied to an `IdentityFile` of the
+    /// configuration by name, and with one the default key files are not offered
+    /// (docs/design/ssh-backends.md "android 요구의 자리" #2, #13). `Debug` shows their
+    /// fingerprints only.
+    pub memory_keys: Vec<MemoryKey>,
 }
 
 impl SshTarget {
@@ -136,6 +145,7 @@ impl SshTarget {
             ssh_port: None,
             identity_file: None,
             extra_options: Vec::new(),
+            memory_keys: Vec::new(),
         }
     }
 }

@@ -11,13 +11,13 @@ use tasty_net_ssh_config::{
     Refusal, RefusalKind, Resolution, ResolveContext,
 };
 
-use crate::SshTarget;
 use crate::backend::{EffectiveTarget, HopTarget, SshBackendError};
 use crate::inspect::{
     ConfigFileReport, ConfigFileState, ConfigNote, JumpHop, NoteAction, NoteClass, RefusalNote,
     ResolvedTarget, ValueSource,
 };
 use crate::settings::SshSettings;
+use crate::{MemoryKey, SshTarget};
 
 /// The OpenSSH default port.
 pub(crate) const SSH_PORT: u16 = 22;
@@ -57,6 +57,10 @@ pub(crate) const SFTP_SUBSYSTEM: &str = "sftp";
 pub(crate) struct Chain {
     pub(crate) hops: Vec<Resolution>,
     pub(crate) dest: Resolution,
+    /// The target's memory keys: the destination's only, as `ssh` gives its `-i` files to the
+    /// destination and not to the jump hosts' `ssh -W` (docs/design/ssh-backends.md "android
+    /// 요구의 자리" #2).
+    pub(crate) memory_keys: Vec<MemoryKey>,
     /// The notes of every resolution of the chain, without repeats.
     pub(crate) notes: Vec<ConfigNote>,
 }
@@ -96,7 +100,7 @@ impl Chain {
     }
 
     pub(crate) fn resolved(&self) -> ResolvedTarget {
-        let mut resolved = resolved_target(&self.dest);
+        let mut resolved = resolved_target(&self.dest, &self.memory_keys);
         resolved.proxy_jump = self
             .hops
             .iter()
@@ -154,10 +158,14 @@ fn option(value: String, label: &str) -> CommandLineValue {
 /// does not have, and would only add notes.
 fn command_line(
     settings: &SshSettings,
-    target: &SshTarget,
+    target: &Keyless,
     purpose: Purpose<'_>,
     verify: bool,
 ) -> Vec<CommandLineValue> {
+    let Keyless {
+        target,
+        memory_identities,
+    } = target;
     let mut cl = vec![
         option("BatchMode=no".into(), "forced"),
         option(
@@ -192,6 +200,14 @@ fn command_line(
             label: "target".into(),
         });
     }
+    // The memory keys first, then the target's file: both are at the place of `-i`.
+    cl.extend(
+        std::iter::repeat_with(|| CommandLineValue {
+            value: CommandLine::MemoryIdentity,
+            label: "target".into(),
+        })
+        .take(*memory_identities),
+    );
     if let Some(identity) = &target.identity_file {
         cl.push(CommandLineValue {
             value: CommandLine::Identity(identity.clone()),
@@ -260,9 +276,45 @@ fn local_hostname() -> Option<String> {
     name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty())
 }
 
-/// Resolves `target` for `purpose`, and its jump hosts the way `ssh` resolves them: each hop
-/// with the same files, its own `Host`/`Match`, and only the user and port of the `ProxyJump`
-/// text (`ssh -l <user> -p <port> -J <rest> -W ... <hop>`, `ssh.c:1278`-`:1324`).
+/// A target without its memory keys, for the resolution on a blocking thread: the resolution
+/// needs only their number, and the keys stay with the caller. A blocking thread that reads a
+/// file that does not answer keeps what was moved into it after its caller is cancelled and
+/// gone, so a key moved there would live as long as the read
+/// (docs/design/ssh-backends.md "메모리 키").
+#[derive(Clone, Debug)]
+pub(crate) struct Keyless {
+    /// The target, its `memory_keys` empty.
+    target: SshTarget,
+    /// How many memory keys the target has.
+    memory_identities: usize,
+}
+
+impl Keyless {
+    /// Takes the memory keys out of `target`, after the door of their number
+    /// ([`crate::memory_key::count_limit`]).
+    pub(crate) fn split(target: &SshTarget) -> Result<(Self, Vec<MemoryKey>), SshBackendError> {
+        crate::memory_key::count_limit(target)?;
+        let mut keyless = target.clone();
+        let keys = std::mem::take(&mut keyless.memory_keys);
+        Ok((
+            Self {
+                target: keyless,
+                memory_identities: keys.len(),
+            },
+            keys,
+        ))
+    }
+}
+
+impl Chain {
+    /// The chain with the target's memory keys, given back after a [`Keyless`] resolution.
+    pub(crate) fn with_keys(mut self, memory_keys: Vec<MemoryKey>) -> Self {
+        self.memory_keys = memory_keys;
+        self
+    }
+}
+
+/// [`resolve_keyless`] on the calling thread, with the target's memory keys put back.
 pub(crate) fn resolve_chain(
     set: &ConfigSet,
     settings: &SshSettings,
@@ -270,10 +322,25 @@ pub(crate) fn resolve_chain(
     purpose: Purpose<'_>,
     verify: bool,
 ) -> Result<Chain, SshBackendError> {
+    let (keyless, keys) = Keyless::split(target)?;
+    resolve_keyless(set, settings, &keyless, purpose, verify).map(|chain| chain.with_keys(keys))
+}
+
+/// Resolves `target` for `purpose`, and its jump hosts the way `ssh` resolves them: each hop
+/// with the same files, its own `Host`/`Match`, and only the user and port of the `ProxyJump`
+/// text (`ssh -l <user> -p <port> -J <rest> -W ... <hop>`, `ssh.c:1278`-`:1324`). The chain
+/// has no memory keys ([`Chain::with_keys`]).
+pub(crate) fn resolve_keyless(
+    set: &ConfigSet,
+    settings: &SshSettings,
+    target: &Keyless,
+    purpose: Purpose<'_>,
+    verify: bool,
+) -> Result<Chain, SshBackendError> {
     let mut ctx = local_context(settings);
     ctx.command_line = command_line(settings, target, purpose, verify);
     ctx.command = purpose.command();
-    let dest = set.resolve(&target.destination, &ctx);
+    let dest = set.resolve(&target.target.destination, &ctx);
     let mut notes = Vec::new();
     // A tunnel's channels on the target are `direct-tcpip`; the other uses open `session`.
     absorb(&mut notes, &dest)?;
@@ -306,7 +373,12 @@ pub(crate) fn resolve_chain(
     }
     // The first hop is the last one found (`ProxyJump` of the destination is the nearest).
     hops.reverse();
-    Ok(Chain { hops, dest, notes })
+    Ok(Chain {
+        hops,
+        dest,
+        notes,
+        memory_keys: Vec::new(),
+    })
 }
 
 /// The next hop of a resolution: its destination and command line.
@@ -455,7 +527,7 @@ const TARGET_KEYWORDS: &[&str] = &[
     "numberofpasswordprompts",
 ];
 
-pub(crate) fn resolved_target(res: &Resolution) -> ResolvedTarget {
+pub(crate) fn resolved_target(res: &Resolution, memory_keys: &[MemoryKey]) -> ResolvedTarget {
     let mut sources: Vec<ValueSource> = res
         .sources
         .iter()
@@ -490,6 +562,10 @@ pub(crate) fn resolved_target(res: &Resolution) -> ResolvedTarget {
         hostname: res.host.clone(),
         user: res.options.user.clone().filter(|u| !u.is_empty()),
         port: Chain::port(res),
+        memory_keys: memory_keys
+            .iter()
+            .map(|k| k.fingerprint().clone())
+            .collect(),
         identity_files: res
             .identity_files
             .iter()
@@ -531,14 +607,14 @@ pub(crate) fn file_reports(set: &ConfigSet, refusal: Option<&Refusal>) -> Vec<Co
 pub(crate) fn inspect(
     set: &ConfigSet,
     settings: &SshSettings,
-    target: &SshTarget,
+    target: &Keyless,
     purpose: Purpose<'_>,
     verify: bool,
 ) -> (Resolution, Result<Chain, SshBackendError>) {
     let mut ctx = local_context(settings);
     ctx.command_line = command_line(settings, target, purpose, verify);
     ctx.command = purpose.command();
-    let dest = set.resolve(&target.destination, &ctx);
-    let chain = resolve_chain(set, settings, target, purpose, verify);
+    let dest = set.resolve(&target.target.destination, &ctx);
+    let chain = resolve_keyless(set, settings, target, purpose, verify);
     (dest, chain)
 }

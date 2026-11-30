@@ -611,20 +611,41 @@ impl SshConnector {
             inspection.files = resolve::file_reports(&set, None);
             return inspection;
         };
+        let (keyless, keys) = match resolve::Keyless::split(target) {
+            Ok(split) => split,
+            Err(e) => {
+                let mut inspection = empty_inspection(settings, backend);
+                inspection.resolver = resolver;
+                inspection.files = resolve::file_reports(&set, None);
+                if let SshBackendError::ConfigRefused { refusal, notes } = e {
+                    inspection.target = Some(TargetInspection {
+                        resolved: None,
+                        notes,
+                        refusal: Some(*refusal),
+                    });
+                }
+                return inspection;
+            }
+        };
         let (dest, chain) = resolve::inspect(
             &set,
             &self.settings,
-            target,
+            &keyless,
             embedded_purpose(purpose),
             self.verify(),
         );
         let (resolved, notes, refusal) = match chain {
-            Ok(chain) => (Some(chain.resolved()), chain.notes, None),
-            Err(SshBackendError::ConfigRefused { refusal, notes }) => {
-                (Some(resolve::resolved_target(&dest)), notes, Some(*refusal))
+            Ok(chain) => {
+                let chain = chain.with_keys(keys);
+                (Some(chain.resolved()), chain.notes, None)
             }
+            Err(SshBackendError::ConfigRefused { refusal, notes }) => (
+                Some(resolve::resolved_target(&dest, &keys)),
+                notes,
+                Some(*refusal),
+            ),
             Err(e) => (
-                Some(resolve::resolved_target(&dest)),
+                Some(resolve::resolved_target(&dest, &keys)),
                 dest.notes.iter().map(resolve::config_note).collect(),
                 Some(crate::inspect::RefusalNote {
                     kind: "undeterminable",

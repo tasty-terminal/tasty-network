@@ -609,6 +609,7 @@ fn sshd_target(sshd: &SshServer, extra: &[String]) -> SshTarget {
         ssh_port: Some(sshd.port),
         identity_file: Some(ssh_path(&sshd.identity)),
         extra_options,
+        memory_keys: Vec::new(),
     }
 }
 

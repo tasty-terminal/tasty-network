@@ -211,6 +211,9 @@ pub struct ResolvedTarget {
     pub user: Option<String>,
     /// The port.
     pub port: u16,
+    /// The memory keys of the target, tried before the key files, by their public keys
+    /// ([`crate::SshTarget::memory_keys`]; the jump hosts get none).
+    pub memory_keys: Vec<crate::KeyFingerprint>,
     /// The key files tried, in order.
     pub identity_files: Vec<PathBuf>,
     /// The jump hosts, first hop first.

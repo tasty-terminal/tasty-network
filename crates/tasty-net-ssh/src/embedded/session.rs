@@ -16,6 +16,7 @@ use russh::{Disconnect, Limits, MethodKind};
 use tasty_net_ssh_config::options::{AddressFamily, Flag, KeepAlives, PubkeyAuth};
 use tasty_net_ssh_config::{Origin, Resolution};
 
+use crate::MemoryKey;
 use crate::backend::SshBackendError;
 use crate::cancel::SshCancel;
 use crate::inspect::{ConfigNote, NoteClass};
@@ -41,10 +42,10 @@ const DEFAULT_METHODS: &str = "gssapi-with-mic,hostbased,publickey,keyboard-inte
 /// The originator of the `direct-tcpip` channels of jump hosts (`ssh -W` sends these).
 pub(crate) const ORIGINATOR: &str = "127.0.0.1";
 /// The start of a PuTTY key file, which OpenSSH does not read.
-const PPK_HEADER: &str = "PuTTY-User-Key-File-";
+pub(crate) const PPK_HEADER: &str = "PuTTY-User-Key-File-";
 /// The PEM line of an encrypted PKCS#8 key. russh decodes such a file without a passphrase as
 /// a plain one and gives a DER error, not `KeyIsEncrypted` (`keys/format/pkcs8.rs`).
-const PKCS8_ENCRYPTED_HEADER: &str = "-----BEGIN ENCRYPTED PRIVATE KEY-----";
+pub(crate) const PKCS8_ENCRYPTED_HEADER: &str = "-----BEGIN ENCRYPTED PRIVATE KEY-----";
 
 /// One SSH connection: a russh handle and the jump host connection it runs over.
 pub(crate) struct Conn {
@@ -91,7 +92,9 @@ pub(crate) struct Session {
 
 /// The pool key of a chain: the resolutions as `ssh -G` prints them, without the values that
 /// are per channel (docs/design/ssh-backends.md "용도마다 해석하고, 같을 때만 세션을
-/// 나눈다"), with the key files and known_hosts files.
+/// 나눈다"), with the key files and known_hosts files, and the public keys of the target's
+/// memory keys: two targets that differ only in those get two sessions, so a call never runs
+/// on a session another key got in with.
 fn session_key(chain: &Chain) -> String {
     const PER_CHANNEL: [&str; 5] = [
         "sessiontype",
@@ -119,6 +122,10 @@ fn session_key(chain: &Chain) -> String {
             key.push('\n');
         }
         key.push('\0');
+    }
+    for k in &chain.memory_keys {
+        key.push_str(&k.fingerprint().to_string());
+        key.push('\n');
     }
     key
 }
@@ -183,13 +190,16 @@ pub(crate) fn open_within(
         .cloned()
         .collect();
     let (settings, prompt) = (ctx.settings.clone(), ctx.prompt.cloned());
+    // The memory keys stay out of the blocking thread, which keeps what it holds after a
+    // cancel drops this future: they join the destination's plan once the files are read.
+    let memory_keys = chain.memory_keys.clone();
     // A key recorded by `accept-new` follows the bound's cancel too (and the wait on each
     // handshake, [`GivenUp`]).
     let cancel = bound.as_ref().and_then(|b| b.cancel.clone());
     let opening = {
         let (notes, paused) = (Arc::clone(&notes), Arc::clone(&paused));
         async move {
-            let plans = blocking(move || {
+            let mut plans = blocking(move || {
                 hosts
                     .iter()
                     .map(|res| {
@@ -214,6 +224,10 @@ pub(crate) fn open_within(
                     })
             })
             .await??;
+            // The memory keys go to the destination only (its `-i` place).
+            if let Some(dest) = plans.last_mut() {
+                dest.auth.memory = memory_keys;
+            }
             connect_chain(plans, rt).await
         }
     };
@@ -290,6 +304,9 @@ struct AuthPlan {
     user: String,
     host: String,
     methods: Vec<MethodKind>,
+    /// The target's memory keys, before the key files (the destination's plan only, put in
+    /// outside the blocking thread that makes the plans).
+    memory: Vec<MemoryKey>,
     identities: Vec<(PathBuf, Origin)>,
     certificates: Vec<PathBuf>,
     try_cert_files: bool,
@@ -472,6 +489,8 @@ fn plan(
             user: Chain::user(res).to_string(),
             host: res.host.clone(),
             methods,
+            // The destination's are put in after the plans are made (`open_within`).
+            memory: Vec::new(),
             identities: res
                 .identity_files
                 .iter()
@@ -1217,8 +1236,11 @@ enum Candidate {
         cert: Box<Certificate>,
         file: Option<(PathBuf, Origin)>,
     },
-    /// A key the agent holds, signed by the agent: a key file's, or one of its own.
-    Agent(russh::keys::PublicKey),
+    /// A key the agent holds, signed by the agent: a key file's, a memory key's, or one of
+    /// its own. A memory key with the same public key signs when the agent refuses.
+    Agent(russh::keys::PublicKey, Option<MemoryKey>),
+    /// A memory key of the target the agent does not hold, signed with itself.
+    Memory(MemoryKey),
     /// A key file the agent does not hold. It is read (with a passphrase when it asks for one)
     /// when it is tried. `public` is its public key when it can be read without that.
     File {
@@ -1307,9 +1329,11 @@ impl KeyFiles {
 }
 
 /// The list of `ssh` (`pubkey_prepare`): the `CertificateFile` certificates, the agent's keys
-/// that are key files (in the agent's order), the agent's other keys unless `IdentitiesOnly`,
-/// then the key files the agent does not hold, each followed by its `<file>-cert` when no
-/// `CertificateFile` is given. Agent keys and certificates (of every source) smaller than
+/// that are key files or memory keys (in the agent's order), the agent's other keys unless
+/// `IdentitiesOnly`, then the memory keys and the key files the agent does not hold, in that
+/// order (the memory keys are at the place of `-i`), each key file followed by its
+/// `<file>-cert` when no `CertificateFile` is given. `IdentitiesOnly` leaves out agent keys
+/// only, so the memory keys are offered with it too (`sshconnect2.c:1866`, `:1901`). Agent keys and certificates (of every source) smaller than
 /// `RequiredRSASize` are left out, as `pubkey_prepare` checks each with
 /// `sshkey_check_rsa_length`.
 fn candidates(plan: &AuthPlan, agent_ids: &[AgentIdentity], read: KeyFiles) -> Vec<Candidate> {
@@ -1317,7 +1341,12 @@ fn candidates(plan: &AuthPlan, agent_ids: &[AgentIdentity], read: KeyFiles) -> V
     let user_cert = |cert: &Certificate| {
         cert.cert_type() == CertType::User && !data_too_small(cert.public_key(), plan.required_rsa)
     };
-    let mut files = Vec::new();
+    let mut files: Vec<Candidate> = plan
+        .memory
+        .iter()
+        .filter(|k| !too_small(k.public_key(), plan.required_rsa))
+        .map(|k| Candidate::Memory(k.clone()))
+        .collect();
     for ((path, origin), (public, cert)) in plan.identities.iter().zip(read.identities) {
         files.push(Candidate::File {
             path: path.clone(),
@@ -1348,15 +1377,22 @@ fn candidates(plan: &AuthPlan, agent_ids: &[AgentIdentity], read: KeyFiles) -> V
                 if too_small(key, plan.required_rsa) {
                     continue;
                 }
-                let held = files.iter().position(
-                    |f| matches!(f, Candidate::File { public: Some(p), .. } if same_key(p, key)),
-                );
+                let held = files.iter().position(|f| match f {
+                    Candidate::File {
+                        public: Some(p), ..
+                    } => same_key(p, key),
+                    Candidate::Memory(m) => same_key(m.public_key(), key),
+                    _ => false,
+                });
                 if let Some(at) = held {
-                    files.remove(at);
-                    matched.push(Candidate::Agent(key.clone()));
+                    let memory = match files.remove(at) {
+                        Candidate::Memory(memory) => Some(memory),
+                        _ => None,
+                    };
+                    matched.push(Candidate::Agent(key.clone(), memory));
                     continue;
                 }
-                Candidate::Agent(key.clone())
+                Candidate::Agent(key.clone(), None)
             }
             AgentIdentity::Certificate { certificate, .. } => {
                 if !user_cert(certificate) {
@@ -1442,7 +1478,7 @@ async fn publickey(
         // A candidate is used up when it is reached, sent or not (`id->tried++`).
         *tried = true;
         let result = match &*candidate {
-            Candidate::Agent(key) => {
+            Candidate::Agent(key, memory) => {
                 let Some(client) = agent.as_mut() else {
                     continue;
                 };
@@ -1456,7 +1492,18 @@ async fn publickey(
                     Ok(res) => res,
                     Err(e) => {
                         tracing::debug!(target: LOG_TARGET, "agent signing failed: {e}");
-                        continue;
+                        // The memory key of the same public key signs instead: the target
+                        // gave it, so a refusing agent does not take it away.
+                        let Some(memory) = memory else {
+                            continue;
+                        };
+                        handle
+                            .authenticate_publickey(
+                                plan.user.clone(),
+                                PrivateKeyWithHashAlg::new(memory.private_key(), rsa_hash),
+                            )
+                            .await
+                            .map_err(session_failed)?
                     }
                 }
             }
@@ -1502,30 +1549,44 @@ async fn publickey(
                 if let Some(res) = signed {
                     res
                 } else {
-                    // The key file of the certificate: its own file, or a key file with the
-                    // same public key (`sign_and_send_pubkey`). The key files of the plan are
-                    // searched, not the list, as the list holds a key file the agent also
-                    // holds as the agent's key, and the agent may have refused to sign.
-                    let file = match file.clone() {
-                        Some(file) => Some(file),
-                        None => {
-                            let (identities, want) =
-                                (plan.identities.clone(), cert.public_key().clone());
-                            blocking(move || {
-                                identities.into_iter().find(|(path, _)| {
-                                    file_public(path).is_some_and(|p| p.key_data() == &want)
+                    // The key of the certificate: its own file, or a memory key or a key file
+                    // with the same public key, in the order of the identities
+                    // (`sign_and_send_pubkey`). The plan's keys are searched, not the list, as
+                    // the list holds a key the agent also holds as the agent's key, and the
+                    // agent may have refused to sign.
+                    let memory = if file.is_none() {
+                        plan.memory
+                            .iter()
+                            .find(|m| m.public_key().key_data() == cert.public_key())
+                            .map(MemoryKey::private_key)
+                    } else {
+                        None
+                    };
+                    let key = if let Some(key) = memory {
+                        key
+                    } else {
+                        let file = match file.clone() {
+                            Some(file) => Some(file),
+                            None => {
+                                let (identities, want) =
+                                    (plan.identities.clone(), cert.public_key().clone());
+                                blocking(move || {
+                                    identities.into_iter().find(|(path, _)| {
+                                        file_public(path).is_some_and(|p| p.key_data() == &want)
+                                    })
                                 })
-                            })
-                            .await
-                            .ok()
-                            .flatten()
-                        }
-                    };
-                    let Some((path, origin)) = file else {
-                        continue;
-                    };
-                    let Some(key) = read_key(plan, &mut loaded, &path, &origin).await else {
-                        continue;
+                                .await
+                                .ok()
+                                .flatten()
+                            }
+                        };
+                        let Some((path, origin)) = file else {
+                            continue;
+                        };
+                        let Some(key) = read_key(plan, &mut loaded, &path, &origin).await else {
+                            continue;
+                        };
+                        key
                     };
                     if key.public_key().key_data() != cert.public_key() {
                         continue;
@@ -1551,6 +1612,19 @@ async fn publickey(
                         }
                     }
                 }
+            }
+            Candidate::Memory(memory) => {
+                let key = memory.private_key();
+                if !accepted(&key.algorithm()) {
+                    continue;
+                }
+                handle
+                    .authenticate_publickey(
+                        plan.user.clone(),
+                        PrivateKeyWithHashAlg::new(key, rsa_hash),
+                    )
+                    .await
+                    .map_err(session_failed)?
             }
             Candidate::File {
                 path,

@@ -16,7 +16,7 @@ publish = false
 # "내장 폴백 활성 기준").
 default = ["system-ssh"]
 system-ssh = ["dep:mio", "dep:windows-sys"]
-embedded-ssh = ["dep:russh", "dep:russh-sftp", "dep:tokio", "dep:ring", "dep:base64"]
+embedded-ssh = ["dep:russh", "dep:russh-sftp", "dep:tokio", "dep:ring", "dep:base64", "dep:zeroize", "dep:bcrypt-pbkdf", "dep:ed25519", "dep:pkcs8"]
 
 [dependencies]
 tracing = "0.1"
@@ -38,6 +38,19 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "
 ring = { version = "=0.17.14", optional = true }
 # The key blob of a written known_hosts line, the same version the OpenSSH port uses.
 base64 = { version = "=0.23.1", default-features = false, features = ["alloc"], optional = true }
+# Wipes the bytes and the passphrase of a memory key once it is decoded (src/memory_key.rs), the
+# version ssh-key already brings in.
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"], optional = true }
+# Not used here: named only to turn on their `zeroize` feature, so the passphrase hash of an
+# encrypted OpenSSH key (bcrypt-pbkdf `Bhash`) and the Ed25519 key of a PKCS#8 memory key
+# (ed25519 `KeypairBytes`) are wiped too (docs/design/ssh-backends.md "메모리 키"). The versions
+# ssh-key and ed25519-dalek already lock.
+bcrypt-pbkdf = { version = "=0.11.0", default-features = false, features = ["zeroize"], optional = true }
+ed25519 = { version = "=3.0.0", default-features = false, features = ["zeroize"], optional = true }
+# The envelope of an encrypted PKCS#8 memory key (EncryptedPrivateKeyInfo and its PBES2
+# parameters), read before the passphrase is used (src/memory_key.rs). The version russh already
+# locks, with the `encryption` feature russh turns on.
+pkcs8 = { version = "=0.11.0", default-features = false, features = ["encryption"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
 # The system backend's exec and SFTP on Windows read the child's stdout and stderr from

@@ -460,6 +460,9 @@ allow	crates/tasty-net-ssh/src/system/sftp.rs	const LOG_FILE_TRIES: u8 = 8	로�
 allow	crates/tasty-net-ssh/src/system/sftp.rs	const LOG_FILE_MODE: u32 = 0o600	OS: 로그 파일은 소유자만 읽고 쓴다(사용자·호스트·키 파일 이름이 들 수 있다)
 allow	crates/tasty-net-ssh/src/system/sftp.rs	const READ_BUFFER: usize = 8192	로그 파일을 한 번에 읽는 조각(읽는 단위이지 상한이 아니다). 거절 줄을 가리려고 담아 두는 한 줄도 이보다 길면 버린다(거절 줄은 50바이트 안이다)
 allow	crates/tasty-net-ssh/src/system/sftp.rs	nap * 2	자식의 끝을 보는 간격을 두 배씩 늘린다(discovery.poll_min에서 poll_max까지)
+allow	crates/tasty-net-ssh/src/memory_key.rs	const MAX_KEY_BYTES: usize = 0x0800_0000	OpenSSH sshbuf.h SSHBUF_SIZE_MAX 0x8000000(sshbuf_load_fd가 키 파일을 읽는 상한, 메모리 키 바이트 상한)
+allow	crates/tasty-net-ssh/src/memory_key.rs	const MAX_KDF_ROUNDS: u32 = 1 << 20	OpenSSH sshkey.c MAX_KDF_ROUNDS (1<<20)(암호 OpenSSH 키의 bcrypt 반복 상한)
+allow	crates/tasty-net-ssh/src/memory_key.rs	vec![0;	푼 본문을 담을 버퍼를 0으로 채워 한 번에 만든다
 # tasty-net-p2p
 target	crates/tasty-net-p2p/src/
 settings	crates/tasty-net-p2p/src/settings.rs

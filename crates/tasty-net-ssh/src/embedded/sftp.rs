@@ -24,7 +24,7 @@ use crate::sftp::{
 
 use super::discovery::channel_env;
 use super::exec::{SSH_EXTENDED_DATA_STDERR, signal_text};
-use super::resolve::{Purpose, SFTP_SUBSYSTEM, load, resolve_chain};
+use super::resolve::{Keyless, Purpose, SFTP_SUBSYSTEM, load, resolve_keyless};
 use super::session::{
     ChannelTimer, OpenBound, OpenBy, OpenStop, Session, SessionChannel, Watched, moves_bytes,
     open_session_channel, open_within,
@@ -47,14 +47,16 @@ pub(crate) fn sftp(
     }
     let poll = ctx.settings.poll_max();
     // The configuration files are read on a blocking thread under the cancel, as for exec.
+    // The memory keys stay here: the blocking read gets their number only.
+    let (dest, keys) = Keyless::split(target)?;
     let runtime = ctx.shared.runtime(ctx.settings)?;
-    let (settings, dest, verify) = (ctx.settings.clone(), target.clone(), ctx.verify);
+    let (settings, verify) = (ctx.settings.clone(), ctx.verify);
     let watch = cancel.clone();
     let resolved = run_blocking(&runtime, async move {
         Ok(within(
             blocking(move || {
                 let set = load(&settings)?;
-                resolve_chain(&set, &settings, &dest, Purpose::Sftp, verify)
+                resolve_keyless(&set, &settings, &dest, Purpose::Sftp, verify)
             }),
             None,
             &Paused::default(),
@@ -63,7 +65,7 @@ pub(crate) fn sftp(
         )
         .await)
     })?;
-    let chain = ended(resolved)?.and_then(|chain| chain)?;
+    let chain = ended(resolved)?.and_then(|chain| chain)?.with_keys(keys);
     let bound = OpenBound {
         deadline: None,
         cancel: cancel.clone(),

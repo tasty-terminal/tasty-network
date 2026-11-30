@@ -167,6 +167,7 @@ dependencies = [
  "blowfish",
  "pbkdf2",
  "sha2",
+ "zeroize",
 ]
 
 [[package]]
@@ -586,6 +587,7 @@ checksum = "29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a"
 dependencies = [
  "pkcs8",
  "signature",
+ "zeroize",
 ]
 
 [[package]]
@@ -2219,8 +2221,11 @@ name = "tasty-net-ssh"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "bcrypt-pbkdf",
+ "ed25519",
  "futures",
  "mio",
+ "pkcs8",
  "ring",
  "russh",
  "russh-sftp",
@@ -2228,6 +2233,7 @@ dependencies = [
  "tokio",
  "tracing",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

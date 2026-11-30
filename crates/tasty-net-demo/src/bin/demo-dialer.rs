@@ -243,6 +243,7 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             .into_iter()
             .map(str::to_string)
             .collect(),
+        memory_keys: Vec::new(),
     };
     let discovery = PortDiscoveryConfig {
         remote_program: "demo-server".into(),

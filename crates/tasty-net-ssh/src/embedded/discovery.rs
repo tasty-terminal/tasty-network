@@ -14,7 +14,7 @@ use crate::discovery::{
     classify_by_exit_code, refine_with_elapsed, sanitize_stderr,
 };
 
-use super::resolve::{Purpose, load, resolve_chain};
+use super::resolve::{Keyless, Purpose, load, resolve_keyless};
 use super::session::{
     ChannelTimer, OpenBound, OpenBy, OpenStop, Session, SessionChannel, close_channel,
     open_session_channel, open_within,
@@ -90,12 +90,10 @@ impl RemoteRun for EmbeddedRun<'_> {
         };
         // The configuration files are read on a blocking thread under the budget and the
         // cancel: a file that does not answer stops neither, and holds no runtime worker.
+        // The memory keys stay here: the blocking read gets their number only.
+        let (target, keys) = Keyless::split(self.target).map_err(failed)?;
         let runtime = self.ctx.shared.runtime(self.ctx.settings).map_err(failed)?;
-        let (settings, target, verify) = (
-            self.ctx.settings.clone(),
-            self.target.clone(),
-            self.ctx.verify,
-        );
+        let (settings, verify) = (self.ctx.settings.clone(), self.ctx.verify);
         let line = command.clone();
         let (deadline, poll) = (started + budget, limits.poll_max);
         let watch = cancel.clone();
@@ -103,7 +101,7 @@ impl RemoteRun for EmbeddedRun<'_> {
             Ok(bounded(
                 blocking(move || {
                     let set = load(&settings)?;
-                    resolve_chain(&set, &settings, &target, Purpose::Discovery(&line), verify)
+                    resolve_keyless(&set, &settings, &target, Purpose::Discovery(&line), verify)
                 }),
                 deadline,
                 &Paused::default(),
@@ -114,7 +112,10 @@ impl RemoteRun for EmbeddedRun<'_> {
         })
         .map_err(connection_failed)?;
         let chain = match resolved {
-            Bounded::Done(read) => read.and_then(|chain| chain).map_err(failed)?,
+            Bounded::Done(read) => read
+                .and_then(|chain| chain)
+                .map_err(failed)?
+                .with_keys(keys),
             Bounded::Cancelled => return Err(cancelled_error(what)),
             Bounded::Expired => {
                 return Err(PortDiscoveryError::new(

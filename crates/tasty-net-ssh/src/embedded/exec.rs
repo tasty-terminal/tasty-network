@@ -23,7 +23,7 @@ use crate::exec::{
 };
 
 use super::discovery::channel_env;
-use super::resolve::{Purpose, load, resolve_chain};
+use super::resolve::{Keyless, Purpose, load, resolve_keyless};
 use super::session::{
     ChannelTimer, OpenBound, OpenBy, OpenStop, Session, SessionChannel, moves_bytes,
     open_session_channel, open_within,
@@ -55,19 +55,16 @@ pub(crate) fn exec(
     let poll = ctx.settings.poll_max();
     // The configuration files are read on a blocking thread under the deadline and the
     // cancel: a file that does not answer stops neither, and holds no runtime worker.
+    // The memory keys stay here: the blocking read gets their number only.
+    let (dest, keys) = Keyless::split(target)?;
     let runtime = ctx.shared.runtime(ctx.settings)?;
-    let (settings, dest, verify, line) = (
-        ctx.settings.clone(),
-        target.clone(),
-        ctx.verify,
-        command.to_string(),
-    );
+    let (settings, verify, line) = (ctx.settings.clone(), ctx.verify, command.to_string());
     let watch = cancel.clone();
     let resolved = run_blocking(&runtime, async move {
         Ok(within(
             blocking(move || {
                 let set = load(&settings)?;
-                resolve_chain(&set, &settings, &dest, Purpose::Exec(&line), verify)
+                resolve_keyless(&set, &settings, &dest, Purpose::Exec(&line), verify)
             }),
             deadline,
             &Paused::default(),
@@ -76,7 +73,7 @@ pub(crate) fn exec(
         )
         .await)
     })?;
-    let chain = ended(resolved)?.and_then(|chain| chain)?;
+    let chain = ended(resolved)?.and_then(|chain| chain)?.with_keys(keys);
     let bound = OpenBound {
         deadline,
         cancel: cancel.clone(),
