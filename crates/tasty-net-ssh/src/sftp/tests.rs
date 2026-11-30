@@ -322,6 +322,18 @@ struct Ends {
     state: Arc<LinkState>,
     to_link: Feed,
     asked: Arc<AtomicBool>,
+    /// The session it holds, as the embedded backend's side holds its `Session`.
+    _session: Option<Arc<ListedSession>>,
+}
+
+/// A session as the embedded backend's `Session` is to the list: its entry closes as released
+/// when the last holder of the session goes.
+struct ListedSession(Arc<crate::sessions::Record>);
+
+impl Drop for ListedSession {
+    fn drop(&mut self) {
+        self.0.close(crate::SshSessionCause::Released);
+    }
 }
 
 impl Backside for Ends {
@@ -342,6 +354,11 @@ struct Pair {
 }
 
 fn pair(settings: &SshSettings, fake: Fake) -> Pair {
+    pair_with(settings, fake, None)
+}
+
+/// [`pair`] with a backend side that holds `session`.
+fn pair_with(settings: &SshSettings, fake: Fake, session: Option<Arc<ListedSession>>) -> Pair {
     let rt = runtime(settings);
     let state = Arc::new(LinkState::default());
     let (to_link, incoming) = test_feed(&state, settings);
@@ -367,6 +384,7 @@ fn pair(settings: &SshSettings, fake: Fake) -> Pair {
         state: Arc::clone(&state),
         to_link: to_link.clone(),
         asked: Arc::clone(&ended),
+        _session: session,
     };
     let client = start(
         Arc::clone(&rt),
@@ -1411,4 +1429,73 @@ fn the_stderr_tail_keeps_the_last_bytes() {
     assert_eq!(tail.text(), "cdefg");
     tail.push(b"0123456789");
     assert_eq!(tail.text(), "56789");
+}
+
+/// The last file of a dropped client gives its place in the session list back before the
+/// backend side it shares goes, also when that side holds the session's last hold: the
+/// channel task's hold went while the file lived (as when the embedded channel ended).
+#[test]
+fn the_last_file_gives_its_place_back_before_the_session_its_backend_side_holds_closes() {
+    let settings = SshSettings::new();
+    let owner = crate::sessions::ListOwner(crate::sessions::SessionList::new(&settings));
+    let events = owner.0.events();
+    let record = owner.0.open(crate::sessions::NewSession {
+        id: 1,
+        backend: crate::SshBackendKind::Embedded,
+        host: "h.example".into(),
+        port: Some(22),
+        user: Some("u".into()),
+    });
+    // The channel task's hold and the backend side's.
+    let task = Arc::new(ListedSession(Arc::clone(&record)));
+    let Pair { client, .. } = pair_with(&settings, Fake::default(), Some(Arc::clone(&task)));
+    let client = client.unwrap().listed(crate::sessions::Listed::on(
+        &record,
+        crate::sessions::HandleKind::Sftp,
+    ));
+    let file = client.open("/home/u/f").unwrap();
+    drop(client);
+    assert_eq!(file.read_at(0, 3).unwrap(), content()[..3]);
+    let session = Arc::downgrade(&task);
+    drop(task);
+    assert_eq!(
+        session.strong_count(),
+        1,
+        "the backend side's hold is the last"
+    );
+    let entry = |state| {
+        let [info] = owner.0.sessions().try_into().expect("one entry");
+        assert_eq!(info.state, state);
+        info.handles
+    };
+    assert_eq!(entry(crate::SshSessionState::Open).sftp, 1);
+    drop(file);
+    assert_eq!(session.strong_count(), 0);
+    let all: Vec<_> = std::iter::from_fn(|| events.next(Some(Duration::ZERO))).collect();
+    let closed = all
+        .iter()
+        .position(|e| matches!(e, crate::SshSessionEvent::Closed { .. }))
+        .unwrap_or_else(|| panic!("no close: {all:?}"));
+    assert!(
+        matches!(
+            all[..closed].last(),
+            Some(crate::SshSessionEvent::HandlesChanged { handles, .. })
+                if *handles == crate::SshSessionHandles::default()
+        ),
+        "{all:?}"
+    );
+    assert!(
+        matches!(
+            &all[closed],
+            crate::SshSessionEvent::Closed {
+                cause: crate::SshSessionCause::Released,
+                ..
+            }
+        ),
+        "{all:?}"
+    );
+    assert_eq!(
+        entry(crate::SshSessionState::Closed),
+        crate::SshSessionHandles::default()
+    );
 }
