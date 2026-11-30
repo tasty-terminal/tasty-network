@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use tasty_net_identity::{DeviceId, DeviceKey, PeerRef};
 use tasty_net_p2p::{P2pConfig, P2pEndpoint, PairingList, RendezvousServer};
+use tasty_net_ssh::ExecOptions;
 use tasty_net_transport::{
     AttemptCancel, ConnectOptions, ConnectionEvent, ConnectionTable, ConnectionTableConfig,
     DialConfig, Holder, P2pTransport, Transport, dial_handshake, dial_request,
@@ -16,6 +17,7 @@ use tasty_net_transport::{
 
 use crate::channel::{AttachLink, CancelHandle, RequestChannel};
 use crate::error::{HandshakeFailure, SetupFailure};
+use crate::exec::{ExecChannel, ExecFailure, ExecOptionsInput, deadline_of};
 use crate::prompt::SshPrompt;
 use crate::records::{ConnectionRecord, LinkHolder, NetEvent, SettingEntry};
 use crate::settings::{FfiSettings, show};
@@ -507,6 +509,40 @@ impl TastyNet {
         self.dialer
             .request(transport, &entry.target, &peer_name, &options, cancel)
             .map(Arc::new)
+    }
+
+    /// Runs `command` on the SSH target registered as `alias` (no port discovery needed).
+    /// Blocks until the command started: through resolution, connection, authentication and
+    /// the channel; the app's [`SshPrompt`] is asked on a library thread meanwhile. `cancel`
+    /// ends the opening and, later, the command.
+    pub fn ssh_exec(
+        &self,
+        alias: String,
+        command: String,
+        options: ExecOptionsInput,
+        cancel: Option<Arc<CancelHandle>>,
+    ) -> Result<Arc<ExecChannel>, ExecFailure> {
+        let ssh = self.ssh.as_ref().ok_or(ExecFailure::NoSshSetup)?;
+        let entry = ssh
+            .entry(&alias)
+            .ok_or(ExecFailure::UnknownSshTarget { alias })?;
+        let own = AttemptCancel::new();
+        let cancel = cancel.as_ref().map_or(&own, |c| &c.inner);
+        let core = ExecOptions {
+            env: options
+                .env
+                .into_iter()
+                .map(|var| (var.name, var.value))
+                .collect(),
+            close_stdin: options.close_stdin,
+            deadline: deadline_of(options.deadline),
+            cancel: Some(cancel.ssh_cancel().clone()),
+        };
+        let exec = ssh
+            .connector
+            .exec(&entry.target, &command, core)
+            .map_err(|e| ExecFailure::from(&e))?;
+        Ok(Arc::new(ExecChannel::new(exec)))
     }
 
     /// The user's re-registration of `peer` with `device_id` after a key change
