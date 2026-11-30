@@ -19,10 +19,10 @@ use support::sshd::SshServer;
 use tasty_net_ffi::{
     AttachOptions, CancelHandle, ExecChannel, ExecEventRecord, ExecFailure, ExecOptionsInput,
     ExecStreamKind, ExitRecord, FrameTag, HandshakeFailure, HostKeyQuestionRecord,
-    HostKeyReasonKind, KeyboardInteractiveRecord, LinkHolder, PortDiscoveryInput, PortModeKind,
-    RequestOptions, SftpFailure, SftpFileKindRecord, SshBackendKindRecord, SshFailure, SshPrompt,
-    SshPromptError, SshSettingInput, SshSettingValue, SshSetup, SshTargetInput, TastyNet,
-    TastyNetConfig,
+    HostKeyReasonKind, KeyboardInteractiveRecord, LinkHolder, MemoryKeyFailure, PortDiscoveryInput,
+    PortModeKind, RequestOptions, SftpFailure, SftpFileKindRecord, SshBackendKindRecord,
+    SshFailure, SshKey, SshPrompt, SshPromptError, SshSettingInput, SshSettingValue, SshSetup,
+    SshTargetInput, TastyNet, TastyNetConfig,
 };
 
 /// How long a step that connects may take.
@@ -963,4 +963,111 @@ fn sftp_reads_and_ends_at_force_close() {
     assert!(matches!(reader.read(10), Err(SftpFailure::SessionLost)));
     drop((reader, other, session, net));
     let _gone = sshd.stop();
+}
+
+/// The middle line of a key file's text: a piece only that key has.
+fn key_piece(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len() / 2].to_string()
+}
+
+/// E9, S2 and S5: a private key in memory signs in where the key file is gone, plain and
+/// encrypted; the bindings show its fingerprint and nothing of its text or passphrase, in
+/// their values, their `Debug` and the logs. More than 100 keys end in `ConfigRefused` at the
+/// first step.
+#[test]
+fn a_memory_key_signs_in_and_shows_only_its_fingerprint() {
+    use russh::keys::PrivateKey;
+    use russh::keys::ssh_key::{Cipher, Kdf, LineEnding};
+
+    let _logs = logs();
+    let app = App::new("ffi-memory-key");
+    let server = served(&app, Secrets::default(), ACCEPT_NEW);
+    let plain = std::fs::read_to_string(app.key()).expect("the client key");
+    // Only the key in memory can sign in now.
+    std::fs::remove_file(app.key()).expect("the key file goes");
+    let passphrase = "mk-pass-mark-5c2e";
+    let encrypted = PrivateKey::from_openssh(&plain)
+        .expect("decode")
+        .encrypt_with(
+            Cipher::Aes256Ctr,
+            Kdf::Bcrypt {
+                salt: vec![1; 16],
+                rounds: 2,
+            },
+            7,
+            passphrase,
+        )
+        .expect("encrypt")
+        .to_openssh(LineEnding::LF)
+        .expect("encode")
+        .to_string();
+
+    let mut seen = Vec::new();
+    for e in [
+        SshKey::new(encrypted.clone()).expect_err("no passphrase"),
+        SshKey::new_encrypted(encrypted.clone(), "wrong".to_string()).expect_err("wrong"),
+    ] {
+        assert!(
+            matches!(
+                e,
+                MemoryKeyFailure::PassphraseRequired | MemoryKeyFailure::WrongPassphrase
+            ),
+            "{e:?}"
+        );
+        seen.push(format!("{e}\n{e:?}"));
+    }
+
+    let keys = [
+        SshKey::new(plain.clone()).expect("the plain key"),
+        SshKey::new_encrypted(encrypted.clone(), passphrase.to_string())
+            .expect("the encrypted key"),
+    ];
+    assert_eq!(keys[0].fingerprint(), keys[1].fingerprint());
+    assert!(keys[0].fingerprint().fingerprint.starts_with("SHA256:"));
+    for key in &keys {
+        let net = app.net(vec![], None);
+        let mut t = target(None);
+        t.keys = vec![Arc::clone(key)];
+        let input = format!("{t:?}");
+        let fingerprints = net.set_ssh_target("h".to_string(), t).expect("target");
+        assert_eq!(fingerprints, [key.fingerprint()]);
+        assert_eq!(net.ssh_targets()[0].keys, [key.fingerprint()]);
+        let out = exec(&net, "printf ok", None)
+            .output(Some(STEP))
+            .expect("output");
+        assert_eq!(out.stdout, b"ok");
+        seen.push(shown(
+            &net,
+            &[format!("{key:?}"), input, format!("{out:?}")],
+        ));
+    }
+
+    // A target with more keys than the core takes is registered and refused on open.
+    let net = app.net(vec![], None);
+    let mut t = target(None);
+    t.keys = vec![Arc::clone(&keys[0]); 101];
+    net.set_ssh_target("h".to_string(), t).expect("target");
+    match net.ssh_exec("h".to_string(), "true".to_string(), no_options(), None) {
+        Err(
+            e @ ExecFailure::Ssh {
+                failure: SshFailure::ConfigRefused { .. },
+            },
+        ) => seen.push(format!("{e}\n{e:?}\n{}", shown(&net, &[]))),
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("101 keys were taken"),
+    }
+
+    let all = seen.join("\n");
+    let logged = logs().lock().unwrap().clone();
+    assert!(!logged.is_empty(), "nothing was logged at TRACE");
+    for secret in [
+        key_piece(&plain),
+        key_piece(&encrypted),
+        passphrase.to_string(),
+    ] {
+        assert!(!all.contains(&secret), "{secret} shows");
+        assert!(!logged.contains(&secret), "{secret} is logged");
+    }
+    server.stop();
 }
