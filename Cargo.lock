@@ -2128,9 +2128,11 @@ dependencies = [
 name = "tasty-net-demo"
 version = "0.1.0"
 dependencies = [
+ "log",
  "russh",
  "serde_json",
  "sha2",
+ "tasty-net-ffi",
  "tasty-net-frame",
  "tasty-net-identity",
  "tasty-net-p2p",
@@ -2138,6 +2140,7 @@ dependencies = [
  "tasty-net-ssh",
  "tasty-net-transport",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

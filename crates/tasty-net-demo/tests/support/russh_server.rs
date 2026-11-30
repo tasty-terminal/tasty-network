@@ -13,12 +13,17 @@
 //! - `direct-tcpip` (`ssh -L`): connects to the requested address and carries bytes both
 //!   ways. A refused connect is answered with the SSH "connect failed" open failure, as
 //!   OpenSSH does.
+//!
+//! [`RusshServer::start_with`] also lets in a password and a keyboard-interactive login of
+//! several rounds ([`Secrets`]), and the server counts its connections.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -27,8 +32,8 @@ use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData};
 use russh::keys::{PrivateKey, PublicKey};
 use russh::server::Handle;
 use russh::server::{
-    Auth, ChannelOpenHandle, Config, Handler, Msg, PublicKeyOffer, RunningServerHandle, Server,
-    Session, VerifiedPublicKey,
+    Auth, ChannelOpenHandle, Config, Handler, Msg, PublicKeyOffer, Response, RunningServerHandle,
+    Server, Session, VerifiedPublicKey,
 };
 use russh::{Channel, ChannelId, ChannelOpenFailure};
 use tasty_net_identity::DeviceKey;
@@ -37,6 +42,15 @@ pub struct RusshServer {
     runtime: tokio::runtime::Runtime,
     handle: RunningServerHandle,
     port: u16,
+    connections: Arc<AtomicUsize>,
+}
+
+/// The logins besides the client key: a password, and keyboard-interactive rounds of one
+/// prompt each, `(prompt, answer)` in order.
+#[derive(Clone, Default)]
+pub struct Secrets {
+    pub password: Option<String>,
+    pub rounds: Vec<(String, String)>,
 }
 
 /// 32 random bytes, from the identity crate's OS randomness.
@@ -71,6 +85,11 @@ fn write_private_key(key: &PrivateKey, path: &Path) -> Result<(), String> {
 impl RusshServer {
     /// Starts the server and writes the one client key it lets in to `client_key`.
     pub fn start(client_key: &Path) -> Result<Self, String> {
+        Self::start_with(client_key, Secrets::default())
+    }
+
+    /// [`Self::start`] that also lets in `secrets`.
+    pub fn start_with(client_key: &Path, secrets: Secrets) -> Result<Self, String> {
         let client = ed25519_key()?;
         write_private_key(&client, client_key)?;
         let config = Arc::new(Config {
@@ -87,9 +106,13 @@ impl RusshServer {
             .build()
             .map_err(|e| format!("tokio runtime: {e}"))?;
         let (tx, rx) = mpsc::channel();
+        let connections = Arc::new(AtomicUsize::new(0));
         let mut server = TestServer {
             allowed: Arc::new(client.public_key().clone()),
             channels: HashMap::new(),
+            secrets: Arc::new(secrets),
+            round: 0,
+            connections: Arc::clone(&connections),
         };
         runtime.spawn(async move {
             let socket = match tokio::net::TcpListener::bind(("127.0.0.1", 0)).await {
@@ -119,11 +142,17 @@ impl RusshServer {
             runtime,
             handle,
             port,
+            connections,
         })
     }
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// The SSH connections the server took so far.
+    pub fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
     }
 
     /// Ends the server and its runtime.
@@ -141,6 +170,10 @@ struct TestServer {
     allowed: Arc<PublicKey>,
     /// The `session` channels of one connection.
     channels: HashMap<ChannelId, SessionIo>,
+    secrets: Arc<Secrets>,
+    /// The keyboard-interactive round of this connection's login.
+    round: usize,
+    connections: Arc<AtomicUsize>,
 }
 
 /// One `session` channel: the `env` it was given, then its command's stdin.
@@ -154,6 +187,7 @@ impl Server for TestServer {
     type Handler = Self;
 
     fn new_client(&mut self, _peer: Option<std::net::SocketAddr>) -> Self {
+        self.connections.fetch_add(1, Ordering::SeqCst);
         self.clone()
     }
 }
@@ -331,6 +365,47 @@ impl Handler for TestServer {
         key: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
         Ok(self.judge(key.public_key))
+    }
+
+    async fn auth_password(&mut self, _user: &str, password: &str) -> Result<Auth, Self::Error> {
+        Ok(match &self.secrets.password {
+            Some(want) if want == password => Auth::Accept,
+            _ => Auth::reject(),
+        })
+    }
+
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        _user: &str,
+        _submethods: &str,
+        response: Option<Response<'a>>,
+    ) -> Result<Auth, Self::Error> {
+        if self.secrets.rounds.is_empty() {
+            return Ok(Auth::reject());
+        }
+        match response {
+            None => self.round = 0,
+            Some(mut answers) => {
+                let answer = answers.next().map(|a| a.to_vec()).unwrap_or_default();
+                let want = self.secrets.rounds[self.round].1.as_bytes();
+                if answer != want {
+                    self.round = 0;
+                    return Ok(Auth::reject());
+                }
+                self.round += 1;
+                if self.round == self.secrets.rounds.len() {
+                    self.round = 0;
+                    return Ok(Auth::Accept);
+                }
+            }
+        }
+        let prompt = self.secrets.rounds[self.round].0.clone();
+        let prompts: Vec<(Cow<'static, str>, bool)> = vec![(Cow::Owned(prompt), false)];
+        Ok(Auth::Partial {
+            name: Cow::Owned(format!("round {}", self.round + 1)),
+            instructions: Cow::Borrowed(""),
+            prompts: Cow::Owned(prompts),
+        })
     }
 
     async fn channel_open_session(

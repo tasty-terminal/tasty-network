@@ -14,7 +14,7 @@
 | `tasty-net-p2p` | `crates/tasty-net-p2p` | 다시 정함(2026-11-27, iroh 제거) | P2P 소켓과 패킷 나누기, NAT 판별, 펀칭, quinn 연결과 스트림, 기기 키 인증, 페어링 허용 목록, 상태 기계·연결 정보·설정값 조회, `P2pCloseReason`과 QUIC 종료 코드 표, 소유 런타임과 동기 API | identity, rendezvous |
 | `tasty-net-rendezvous` | `crates/tasty-net-rendezvous` | 새로 정함(2026-11-27) | 라이브러리: 조정 메시지 형식, STUN 부분 집합 코덱, 펀칭 프로브 형식, raw public key TLS 설정, 서버 본체(상태·상한·접근 정책). 실행 파일 `tasty-rendezvous` | identity |
 | `tasty-net-topology` | `crates/tasty-net-topology` | 가안 그대로 | 노드·엣지 모델, 질의·결과 메시지, 탐색 상태 기계 | frame, identity |
-| `tasty-net-demo` | `crates/tasty-net-demo` | 새로 정함 | 예제 바이너리, 전송 계층 두 프로세스 통합 시험(SSH, transport 위 P2P), 시험용 sshd 도우미. 배포하지 않는다(`publish = false`) | transport, p2p, ssh, identity, frame. 시험 전용으로 rendezvous(아래 "의존 방향") |
+| `tasty-net-demo` | `crates/tasty-net-demo` | 새로 정함 | 예제 바이너리, 전송 계층 두 프로세스 통합 시험(SSH, transport 위 P2P), 시험용 sshd 도우미. 배포하지 않는다(`publish = false`) | transport, p2p, ssh, identity, frame. 시험 전용으로 rendezvous·ffi(아래 "의존 방향") |
 | `tasty-net-ffi` | `crates/tasty-net-ffi` | 새로 정함(2026-11-27). 1단계가 만들었다(2026-11-28) | UniFFI로 Kotlin·Swift 바인딩을 만드는 경계, FFI용 레코드·오류 enum, 이벤트 끌어오기, 앱 수명 이벤트 전달, SSH exec·SFTP 노출([모바일](mobile.md#바인딩-층)). 시험 전용 cdylib `tasty-net-ffi-link-test`(`crates/tasty-net-ffi/link-test`, 배포하지 않는다)가 rlib 링크와 생성 검사를 맡는다 | transport, p2p, identity, frame, ssh(`embedded-ssh`만, 2단계). topology는 그 바인딩이 들어올 때 |
 | (크레이트 아님) | `rendezvous/` | 다시 정함(2026-11-27) | rendezvous 서버 이미지 빌드 파일, 설정 예시, compose 예시, 설정 검사 스크립트, 자체 운영 안내([rendezvous](rendezvous.md#배포-형태)) | 없음 |
 
@@ -53,6 +53,7 @@ frame, ssh-config, identity ─> (없음)
 ```
 transport  ─dev─> rendezvous   (tests/p2p_adapter.rs가 프로세스 안 서버를 띄운다. tokio도 시험 전용)
 demo       ─dev─> rendezvous   (tests/p2p_attach.rs가 프로세스 안 서버를 띄운다. p2p-link 바이너리는 서버 주소·공개키만 받는다)
+demo       ─dev─> ffi          (tests/ffi_ssh.rs가 바인딩의 SSH 입구를 공개 `TastyNet`으로 끝까지 돌린다)
 ffi        ─dev─> rendezvous   (src/p2p_tests.rs가 공개 TastyNet의 P2P 시험에 프로세스 안 서버를 띄운다. tokio도 시험 전용)
 ffi-link-test ─> ffi           (시험 전용 cdylib. 일반 의존이지만 패키지 자체가 시험 전용이고 어떤 크레이트도 이것에 의존하지 않는다)
 ```

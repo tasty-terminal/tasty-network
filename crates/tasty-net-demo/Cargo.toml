@@ -49,6 +49,11 @@ russh = { version = "0.65", default-features = false, features = ["ring"] }
 # (docs/design/testing.md "P2P 시험").
 tasty-net-rendezvous = { path = "../tasty-net-rendezvous" }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time"] }
+# The SSH bindings driven end to end (tests/ffi_ssh.rs), and the two loggers whose records
+# its secret checks read at TRACE (the core logs with tracing, russh with log).
+tasty-net-ffi = { path = "../tasty-net-ffi" }
+tracing = "0.1"
+log = "0.4"
 
 [lints]
 workspace = true
