@@ -59,7 +59,8 @@ GITHUB_HOSTS = {"github.com", "www.github.com", "ssh.github.com"}
 
 
 def repo_of_git_source(src):
-    """git 출처 문자열에서 (호스트, 저장소 경로)를 꺼낸다. 소문자, .git 접미사와 양끝 '/' 없이."""
+    """git 출처 문자열에서 (호스트, 저장소 경로)를 꺼낸다. 소문자, 양끝 '/' 없이.
+    .git 접미사는 마지막 조각(저장소 이름)에서만 뗀다. 독립된 '.git' 조각은 빈 조각으로 남아 조각 수가 줄지 않는다."""
     url = src[len("git+"):] if src.startswith("git+") else src
     url = re.split(r"[?#]", url, maxsplit=1)[0]
     m = re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://(?:[^@/]*@)?([^/:]+)(?::\d*)?(/.*)?$", url)
@@ -71,10 +72,10 @@ def repo_of_git_source(src):
         if not m:
             return None, None
         host, path = m.group(1), m.group(2)
-    path = path.strip("/").lower()
-    if path.endswith(".git"):
-        path = path[: -len(".git")]
-    return host.lower(), path.strip("/")
+    parts = path.strip("/").lower().split("/")
+    if parts[-1].endswith(".git"):
+        parts[-1] = parts[-1][: -len(".git")]
+    return host.lower(), "/".join(parts)
 
 
 def is_tasty_git(src):
@@ -159,6 +160,10 @@ def self_test(tmp):
         "git+https://example.com/example-owner/tasty",
         "git+https://github.com.example.com/tasty-terminal/tasty",
         "git+https://github.com.example.com/example-owner/tasty",
+        "git+https://github.com/example-owner/my-tasty",
+        "git+https://github.com/tasty-terminal/extra/tasty",
+        "git+https://github.com/example-owner/tasty/.git",
+        "git+ssh://git@ssh.github.com:443/example-owner/tasty/.git",
     ]
     failed = 0
     for src in tasty:
