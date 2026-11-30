@@ -1,6 +1,7 @@
 //! The direct LAN check of the embedded backend (docs/design/mobile.md "직접 LAN 연결",
 //! android 요구 #14): before the first SSH hop's socket is opened, the application says
-//! whether a connection to the local network may be made.
+//! whether a connection to the local network may be made, and a failed connection whose
+//! socket Android blocked for the local network permission is told apart from other failures.
 
 use std::net::IpAddr;
 
@@ -47,6 +48,57 @@ pub(crate) fn is_local_address(ip: IpAddr) -> bool {
             Some(v4) => is_local_address(IpAddr::V4(v4)),
             None => v6.is_unicast_link_local() || v6.is_unique_local(),
         },
+    }
+}
+
+/// `ANDROID_NETWORK_BLOCKED_REASON_LNP` of the NDK's `enum NetworkBlockedReason`
+/// (`android/multinetwork.h`): the socket was blocked for the local network permission.
+#[cfg(feature = "embedded-ssh")]
+const BLOCKED_REASON_LNP: i32 = 1;
+
+/// Whether a value of `android_getnetworkblockedreason` says the local network permission
+/// blocked the socket. `NONE` (0) and the negative POSIX errors are not.
+#[cfg(feature = "embedded-ssh")]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn is_local_network_block(reason: i32) -> bool {
+    reason == BLOCKED_REASON_LNP
+}
+
+/// A second descriptor of a socket about to connect, so its block reason can be read after a
+/// failed connect closed the socket's own descriptor (tokio's `TcpSocket::connect` closes it
+/// on failure). It goes with the attempt.
+#[cfg(all(feature = "embedded-ssh", target_os = "android"))]
+pub(crate) struct BlockProbe(Option<std::os::fd::OwnedFd>);
+
+#[cfg(all(feature = "embedded-ssh", target_os = "android"))]
+impl BlockProbe {
+    pub(crate) fn of(socket: &tokio::net::TcpSocket) -> Self {
+        use std::os::fd::AsFd as _;
+        Self(socket.as_fd().try_clone_to_owned().ok())
+    }
+
+    /// Whether Android blocked the socket for the local network permission. `false` when the
+    /// descriptor could not be duplicated or the OS has no `android_getnetworkblockedreason`.
+    pub(crate) fn blocked(&self) -> bool {
+        self.0
+            .as_ref()
+            .and_then(crate::android::network_blocked_reason)
+            .is_some_and(is_local_network_block)
+    }
+}
+
+/// No block reason off Android.
+#[cfg(all(feature = "embedded-ssh", not(target_os = "android")))]
+pub(crate) struct BlockProbe;
+
+#[cfg(all(feature = "embedded-ssh", not(target_os = "android")))]
+impl BlockProbe {
+    pub(crate) fn of(_socket: &tokio::net::TcpSocket) -> Self {
+        Self
+    }
+
+    pub(crate) fn blocked(&self) -> bool {
+        false
     }
 }
 
@@ -127,6 +179,14 @@ mod tests {
             "",
         ] {
             assert!(!is_mdns_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn only_the_local_network_reason_is_a_local_network_block() {
+        assert!(is_local_network_block(BLOCKED_REASON_LNP));
+        for reason in [0, 2, -1, -9, i32::MIN, i32::MAX] {
+            assert!(!is_local_network_block(reason), "{reason}");
         }
     }
 }

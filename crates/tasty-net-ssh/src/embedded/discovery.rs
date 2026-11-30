@@ -100,11 +100,11 @@ impl RemoteRun for EmbeddedRun<'_> {
         };
         // A refused resolution (this purpose and command only, such as `Match command`) keeps
         // its structure, so the caller sees the refused directive and does not retry. So does
-        // a connection the local network check refused.
+        // a connection the local network check refused or Android blocked.
         let failed = |e: SshBackendError| match e {
-            SshBackendError::ConfigRefused { .. } | SshBackendError::LocalNetworkDenied { .. } => {
-                PortDiscoveryError::refused(what, e)
-            }
+            SshBackendError::ConfigRefused { .. }
+            | SshBackendError::LocalNetworkDenied { .. }
+            | SshBackendError::LocalNetworkBlocked { .. } => PortDiscoveryError::refused(what, e),
             other => connection_failed(other),
         };
         // The configuration files are read on a blocking thread under the budget and the

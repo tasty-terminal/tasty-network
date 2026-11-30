@@ -421,6 +421,7 @@ allow	crates/tasty-net-ssh/src/embedded/session.rs	unwrap_or(Duration::MAX)	Chan
 allow	crates/tasty-net-ssh/src/sessions.rs	saturating_add(1)	세기: 세션 목록의 핸들 하나, 버린 이벤트 하나
 allow	crates/tasty-net-ssh/src/sessions.rs	saturating_sub(1)	세기: 놓인 핸들 하나를 뺀다
 allow	crates/tasty-net-ssh/src/sessions.rs	lagged > u64::MIN	버린 이벤트가 하나라도 있으면 Lagged를 먼저 준다
+allow	crates/tasty-net-ssh/src/local_network.rs	const BLOCKED_REASON_LNP: i32 = 1	NDK 형식: android/multinetwork.h의 ANDROID_NETWORK_BLOCKED_REASON_LNP 1
 allow	crates/tasty-net-ssh/src/embedded/tunnel.rs	(Ipv4Addr::LOCALHOST, u16::MIN)	터널 리스너는 127.0.0.1의 포트 0(OS가 고른다)
 allow	crates/tasty-net-ssh/src/embedded/discovery.rs	c == 0	원격 명령 종료 코드 0은 성공
 allow	crates/tasty-net-ssh/src/embedded/exec.rs	const SSH_EXTENDED_DATA_STDERR: u32 = 1	와이어 형식: 확장 데이터 종류 1은 stderr(RFC 4254 5.2 SSH_EXTENDED_DATA_STDERR)

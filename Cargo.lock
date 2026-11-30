@@ -2224,6 +2224,7 @@ dependencies = [
  "bcrypt-pbkdf",
  "ed25519",
  "futures",
+ "libc",
  "mio",
  "pkcs8",
  "ring",

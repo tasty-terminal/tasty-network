@@ -16,7 +16,7 @@ publish = false
 # "내장 폴백 활성 기준").
 default = ["system-ssh"]
 system-ssh = ["dep:mio", "dep:windows-sys"]
-embedded-ssh = ["dep:russh", "dep:russh-sftp", "dep:tokio", "dep:ring", "dep:base64", "dep:zeroize", "dep:bcrypt-pbkdf", "dep:ed25519", "dep:pkcs8"]
+embedded-ssh = ["dep:russh", "dep:russh-sftp", "dep:tokio", "dep:ring", "dep:base64", "dep:zeroize", "dep:bcrypt-pbkdf", "dep:ed25519", "dep:pkcs8", "dep:libc"]
 
 [dependencies]
 tracing = "0.1"
@@ -60,6 +60,12 @@ mio = { version = "1", default-features = false, features = ["os-ext"], optional
 # The flags the child's end of each of those pipes is opened with (identification only to the
 # pipe's server), the version the other crates use.
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"], optional = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# The embedded backend looks up the NDK's android_getnetworkblockedreason (dlsym, dlopen) to read
+# why Android blocked a socket (src/android.rs, docs/design/mobile.md "직접 LAN 연결"). The
+# version already in the graph.
+libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
 # The SSH agent of the embedded backend's tests: russh's agent server takes the connections as

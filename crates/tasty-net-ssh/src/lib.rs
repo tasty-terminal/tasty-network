@@ -40,7 +40,7 @@
 //! | [`SshConnector::resolve`] · [`SshTunnel::resolved`] · [`SshTunnel::config_notes`] | the connection info of the embedded backend (the resolution and the directives it did not apply) |
 //! | [`SshPrompt`] · [`HostKeyQuestion`] · [`KeyboardInteractiveRequest`] ([`SshConnector::with_prompt`]) | applications that answer passphrase, password, keyboard-interactive and host key questions |
 //! | [`HostKeyRefusal`] · [`HostKeyReason`] | consumers that show why a host key was not accepted |
-//! | [`LocalNetworkCheck`] ([`SshConnector::with_local_network_check`]) · [`SshBackendError::LocalNetworkDenied`] | applications that ask for the local network permission before the embedded backend connects to the local network |
+//! | [`LocalNetworkCheck`] ([`SshConnector::with_local_network_check`]) · [`SshBackendError::LocalNetworkDenied`] · [`SshBackendError::LocalNetworkBlocked`] | applications that ask for the local network permission before the embedded backend connects to the local network, and show why such a connection did not go out |
 //! | [`SshSessionInfo`] · [`SshSessionHandles`] · [`SshSessionState`] · [`SshSessionCause`] ([`SshConnector::sessions`]) · [`SshSessionEvents`] · [`SshSessionEvent`] ([`SshConnector::session_events`]) | consumers that show the SSH sessions of a connector, with or without a tunnel, and their ends |
 //! | `SessionHook` · `SessionControl` (`embedded-ssh`) | tests that end an embedded session from outside, like [`SpawnHook`] sees `ssh` children |
 //!
@@ -54,6 +54,8 @@
 #[cfg(not(any(feature = "system-ssh", feature = "embedded-ssh")))]
 compile_error!("tasty-net-ssh needs the system-ssh or embedded-ssh feature");
 
+#[cfg(all(target_os = "android", feature = "embedded-ssh"))]
+mod android;
 mod backend;
 mod backoff;
 mod cancel;

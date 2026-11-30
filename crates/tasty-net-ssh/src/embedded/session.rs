@@ -895,7 +895,9 @@ async fn connect_chain(
 
 /// The TCP connection to the first host: its addresses in order, `ConnectionAttempts` rounds.
 /// `local` is asked first for a `.local` name (before it is looked up) or for a host with a
-/// local network address (after the lookup); a refusal opens no socket.
+/// local network address (after the lookup); a refusal opens no socket. A socket Android
+/// blocked for the local network permission ends the connection with no further address or
+/// round.
 async fn connect_direct(
     plan: &HostPlan,
     local: Option<&LocalCheck>,
@@ -971,6 +973,8 @@ async fn connect_direct(
             // The banner exchange gets what the TCP connection left of `ConnectTimeout`
             // (`ssh_connect_direct`, "timeout: %d ms remain after connect").
             let tried = Instant::now();
+            // The block reason is read before the attempt's descriptor goes (Android only).
+            let probe = crate::local_network::BlockProbe::of(&socket);
             #[cfg(test)]
             opened_sockets::record(*addr);
             match tokio::time::timeout(plan.connect_timeout, socket.connect(*addr)).await {
@@ -982,6 +986,12 @@ async fn connect_direct(
                 }
                 Ok(Err(e)) => last = format!("{addr}: {e}"),
                 Err(_) => last = format!("{addr}: timed out after {:?}", plan.connect_timeout),
+            }
+            if probe.blocked() {
+                return Err(SshBackendError::LocalNetworkBlocked {
+                    host: plan.host.clone(),
+                    addr: addr.ip(),
+                });
             }
         }
     }

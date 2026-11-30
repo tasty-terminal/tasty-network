@@ -254,6 +254,15 @@ pub enum SshBackendError {
         /// The host of the first hop (its effective `HostName`).
         host: String,
     },
+    /// Android blocked the embedded backend's connection to `addr` for the local network
+    /// permission (the block reason read from the socket before it was closed). It is not
+    /// retried.
+    LocalNetworkBlocked {
+        /// The host of the first hop (its effective `HostName`).
+        host: String,
+        /// The address the socket connected to.
+        addr: std::net::IpAddr,
+    },
     /// The SSH session failed after it was set up, or the embedded runtime could not run it.
     Session {
         /// What failed.
@@ -426,6 +435,10 @@ impl fmt::Display for SshBackendError {
             SshBackendError::LocalNetworkDenied { host } => write!(
                 f,
                 "The connection to {host} on the local network was not allowed."
+            ),
+            SshBackendError::LocalNetworkBlocked { host, addr } => write!(
+                f,
+                "The connection to {host} ({addr}) was blocked for the local network permission."
             ),
             SshBackendError::Session { detail } => write!(f, "The SSH session failed: {detail}"),
         }

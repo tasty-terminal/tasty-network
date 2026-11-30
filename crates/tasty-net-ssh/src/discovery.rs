@@ -274,7 +274,8 @@ pub struct PortDiscoveryError {
     pub(crate) exit_code: Option<i32>,
     /// The embedded backend's resolution for port discovery refused the target
     /// ([`SshBackendError::ConfigRefused`]) before anything reached the network, or its
-    /// connection was refused by the local network check ([`SshBackendError::LocalNetworkDenied`]).
+    /// connection was refused by the local network check or blocked by Android
+    /// ([`SshBackendError::LocalNetworkDenied`], [`SshBackendError::LocalNetworkBlocked`]).
     pub(crate) refusal: Option<Box<SshBackendError>>,
 }
 
@@ -301,7 +302,7 @@ impl PortDiscoveryError {
     /// backend cannot serve it: `refusal` is the [`SshBackendError::ConfigRefused`] or
     /// [`SshBackendError::BackendUnavailable`]. Its kind is a failed connection, and no other
     /// step or mode runs after it (the same configuration and backend refuse them too). A
-    /// connection the local network check refused ends the same way.
+    /// connection the local network check refused or Android blocked ends the same way.
     pub(crate) fn refused(what: &str, refusal: SshBackendError) -> Self {
         let mut error = Self::new(
             PortDiscoveryFailureKind::SshConnectionFailed,
@@ -347,11 +348,16 @@ impl PortDiscoveryError {
 
     /// The local network error that ended the lookup: the embedded backend's local network
     /// check refused the connection ([`SshBackendError::LocalNetworkDenied`], no socket was
-    /// opened). No other step or mode runs after it, and a caller does not retry it.
+    /// opened) or Android blocked it ([`SshBackendError::LocalNetworkBlocked`]). No other step
+    /// or mode runs after it, and a caller does not retry it.
     pub fn local_network(&self) -> Option<&SshBackendError> {
-        self.refusal
-            .as_deref()
-            .filter(|e| matches!(e, SshBackendError::LocalNetworkDenied { .. }))
+        self.refusal.as_deref().filter(|e| {
+            matches!(
+                e,
+                SshBackendError::LocalNetworkDenied { .. }
+                    | SshBackendError::LocalNetworkBlocked { .. }
+            )
+        })
     }
 }
 
