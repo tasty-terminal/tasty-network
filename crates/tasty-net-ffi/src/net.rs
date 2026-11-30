@@ -608,8 +608,9 @@ impl TastyNet {
             .is_some_and(|ssh| ssh.remove_target(&alias))
     }
 
-    /// Closes the P2P endpoint; links over it end. Drops the registered SSH targets; open SSH
-    /// links stay. Opening needs a new [`TastyNet`].
+    /// Closes the P2P endpoint; links over it end, and a P2P link needs a new [`TastyNet`]
+    /// after it. Drops the registered SSH targets; open SSH links stay, and a target
+    /// registered again with [`TastyNet::set_ssh_target`] opens as before.
     pub fn shutdown(&self) {
         if let Some(p2p) = &self.p2p {
             p2p.endpoint().close();
