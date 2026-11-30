@@ -6,6 +6,41 @@ All crates share one workspace version and are not published to crates.io. Consu
 
 ## v0.2.0
 
+### Wire
+
+- No change. Handshake `proto` 2, `caps`, ALPN and the frame format are the same as v0.2.0.
+
+### API
+
+Rust consumers of the other crates (Tasty included) have nothing to change: only `tasty-net-ffi` changed.
+
+Breaking changes, each with what a consumer changes:
+
+- `tasty-net-ffi`: `TastyNet::new_with_ssh` takes a fifth argument, `local_network_check: Option<Arc<dyn LocalNetworkCheck>>`.
+  Before: `new_with_ssh(config, ssh, peer_store, ssh_prompt)`. After: `new_with_ssh(config, ssh, peer_store, ssh_prompt, local_network_check)`.
+  Change: Rust callers add `None`, or the app's check. Kotlin and Swift: the argument defaults to `null` / `nil`, so existing calls compile unchanged. A Swift function reference written with the four labels `newWithSsh(config:ssh:peerStore:sshPrompt:)` needs the fifth label.
+- `tasty-net-ffi`: `NetEvent` has the new variant `SshSession { event: SshSessionEventRecord }` and is now `#[non_exhaustive]`.
+  Before: a Rust `match` could list every variant. After: it needs a `_` arm.
+  Change (Kotlin and Swift apps): an exhaustive `when` or `switch` over `NetEvent` needs the new case. After `SshSession { event: Lagged }`, read `ssh_sessions()` again; after `NetEvent::Lagged`, read `connections()` again, as before.
+- `tasty-net-ffi`: `SshFailure` has the new variants `LocalNetworkDenied { host }` and `LocalNetworkBlocked { host, addr }`, and `CauseKind` has `LocalNetworkDenied` and `LocalNetworkBlocked`.
+  Before: v0.2.0 installed no local network check, so `LocalNetworkDenied` could not happen. `LocalNetworkBlocked` (Android only) came as `SshFailure::Other { detail }`, and in the connection list as `CauseKind::Other` with the `code` `local_network_blocked`. After: both have their own variants in the handshake (`HandshakeFailure::Ssh`), exec (`ExecFailure::Ssh`) and SFTP (`SftpFailure::Ssh`) errors and in the connection list; `LocalNetworkDenied` comes only when the app gives a check.
+  Change: Rust code needs no new arm (both enums are `#[non_exhaustive]`), but code that told these errors apart by the text of `Other` reads the new variants instead. Code that used the connection `code` keeps working. Kotlin and Swift apps add the new cases to exhaustive `when` and `switch`.
+- `tasty-net-ffi`: `TastyNet` has the new methods `ssh_sessions()` and `ssh_inspect()`.
+  Before: a Kotlin or Swift test double could implement the generated `TastyNetInterface` / `TastyNetProtocol` with the v0.2.0 methods. After: those interfaces require the new methods.
+  Change: test doubles add the two methods. Calls on `TastyNet` itself need no change.
+- `tasty-net-ffi`: `SshTargetFailure` has the new variant `UnknownSshTarget { alias }` (returned by `ssh_inspect` for an alias that is not registered).
+  Before: a Kotlin `when` or Swift `switch` could list every case. After: it needs the new case. Rust code needs no change (the enum is `#[non_exhaustive]`).
+
+Update the generated Kotlin and Swift sources and the native library together, both from this version.
+
+Additions:
+
+- `tasty-net-ffi`: the callback interface `LocalNetworkCheck` (`allow(host, addr) -> bool`, the error `LocalNetworkCheckError`), asked before the embedded backend connects to a host on the local network ([mobile](docs/design/mobile.md#직접-lan-연결-android-지역망-권한)). An error the app's Kotlin or Swift check throws (a Kotlin `Exception`, a Swift `Error`) is a refusal. Without a check the backend connects without asking. The check should not hold the `TastyNet` strongly (a cycle keeps both alive).
+- `tasty-net-ffi`: the SSH session list: `TastyNet::ssh_sessions()` with `SshSessionRecord`, `SshSessionHandlesRecord`, `SshSessionStateKind`, `SshSessionCauseRecord` and `SshSessionCauseKind`, and its events in the `EventStream` as `NetEvent::SshSession` with `SshSessionEventRecord`. The bounds are the SSH settings `sessions.keep_closed` and `sessions.event_queue_limit`.
+- `tasty-net-ffi`: the SSH settings query `TastyNet::ssh_inspect(alias, purpose)` with `SshPurposeInput`, `SshInspectionRecord` and its records. It does not connect. For `Discovery` it reads the settings with an empty remote command, so `Match command` and `Match sessiontype` lines can differ from a real discovery.
+
+## Unreleased
+
 - The repository moved to `https://github.com/tasty-terminal/tasty-network`. Consumers change the `git` address of the dependency and keep the same `rev`. GitHub redirects the old address, but do not rely on the redirect.
 
 ### Wire
