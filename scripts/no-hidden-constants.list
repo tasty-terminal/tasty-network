@@ -640,3 +640,7 @@ allow	crates/tasty-net-ssh-config/src/scaled.rs	i64::MAX	i64 범위 안에서만
 target	crates/tasty-net-ffi/src/
 settings	crates/tasty-net-ffi/src/settings.rs
 table	crates/tasty-net-ffi/src/settings.rs	mobile.md	FFI 설정값
+allow	crates/tasty-net-ffi/src/ssh.rs	const OVERRIDES_MAX: usize = 64	코어 ssh.overrides 상한 64의 사본(코어 상수는 비공개, the_app_gives_up_to_63_overrides가 대조)
+allow	crates/tasty-net-ffi/src/ssh.rs	OVERRIDES_MAX - 1	FFI가 맨 앞에 넣는 GlobalKnownHostsFile=none 한 줄을 뺀 앱 몫(거절 글)
+allow	crates/tasty-net-ffi/src/ssh.rs	len() + 1	FFI가 맨 앞에 넣는 한 줄을 더한 목록 용량
+allow	crates/tasty-net-ffi/src/sftp.rs	unwrap_or(usize::MAX)	변환이 넘치면 타입 최대로 포화(코어가 응답 하나 크기로 다시 자른다)
