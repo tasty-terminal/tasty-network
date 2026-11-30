@@ -3082,3 +3082,5 @@ fn jump_hosts_that_print_the_same_text_are_still_compared_hop_by_hop() {
         Ok(_) => panic!("the tunnel opened through another jump host"),
     }
 }
+
+mod memory_keys;

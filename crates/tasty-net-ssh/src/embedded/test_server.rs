@@ -92,6 +92,8 @@ pub(crate) enum AuthRule {
     KeyAmidChangingLists,
     /// Every password fails with a list of methods that keeps changing and keeps `password`.
     PasswordAmidChangingLists,
+    /// [`AuthRule::Key`], and also the key of [`second_key`].
+    TwoKeys,
 }
 
 /// What the server saw, in order.
@@ -110,6 +112,8 @@ pub(crate) enum Event {
     Requested(String),
     /// A password.
     Password,
+    /// A subsystem asked for, by its name. The server does not answer it.
+    Subsystem(String),
 }
 
 /// What [`TestServer::on_first_refusal`] runs before the server answers.
@@ -130,6 +134,11 @@ pub(crate) struct TestServer {
 /// The client key the server lets in.
 pub(crate) fn client_key() -> PrivateKey {
     key(7)
+}
+
+/// The other key [`AuthRule::TwoKeys`] lets in.
+pub(crate) fn second_key() -> PrivateKey {
+    key(9)
 }
 
 fn key(seed: u8) -> PrivateKey {
@@ -272,13 +281,24 @@ impl TestServer {
     /// Starts an SSH agent on the Unix socket `socket` that holds `keys`.
     #[cfg(unix)]
     pub(crate) fn agent(&self, socket: &Path, keys: &[PrivateKey]) {
-        self.serve_agent(socket, keys, AgentAnswer::Sign);
+        self.serve_agent(socket, keys, AgentAnswer::default());
     }
 
-    /// An agent that lists `keys` but refuses every signature (a confirmation said no).
+    /// An agent that lists `keys` but refuses every signature (a confirmation said no), and
+    /// the number of signatures it refused.
     #[cfg(unix)]
-    pub(crate) fn refusing_agent(&self, socket: &Path, keys: &[PrivateKey]) {
-        self.serve_agent(socket, keys, AgentAnswer::Refuse);
+    pub(crate) fn refusing_agent(
+        &self,
+        socket: &Path,
+        keys: &[PrivateKey],
+    ) -> Arc<std::sync::atomic::AtomicUsize> {
+        let answer = AgentAnswer {
+            sign: false,
+            ..AgentAnswer::default()
+        };
+        let refused = Arc::clone(&answer.refused);
+        self.serve_agent(socket, keys, answer);
+        refused
     }
 
     #[cfg(unix)]
@@ -292,6 +312,11 @@ impl TestServer {
             let next = listener.accept().await.map(|(stream, _)| stream);
             Some((next, listener))
         });
+        let constraints = if answer.sign {
+            Vec::new()
+        } else {
+            vec![Constraint::Confirm]
+        };
         runtime.spawn(async move {
             let _served = russh::keys::agent::server::serve(Box::pin(connections), answer)
                 .await
@@ -299,10 +324,6 @@ impl TestServer {
         });
         runtime.block_on(async {
             let mut client = AgentClient::connect_uds(socket).await.expect("agent");
-            let constraints = match answer {
-                AgentAnswer::Sign => Vec::new(),
-                AgentAnswer::Refuse => vec![Constraint::Confirm],
-            };
             for key in keys {
                 client
                     .add_identity(key, &constraints)
@@ -393,6 +414,12 @@ impl Handle {
         let only = |method| Some(russh::MethodSet::from(&[method][..]));
         let in_order = match self.rule {
             AuthRule::Key | AuthRule::SlowKey(_) | AuthRule::PasswordAmidChangingLists => true,
+            AuthRule::TwoKeys => {
+                if key.key_data() == second_key().public_key().key_data() {
+                    return Auth::Accept;
+                }
+                true
+            }
             AuthRule::KeyAmidChangingLists => {
                 if key.key_data() == self.allowed.key_data() {
                     return Auth::Accept;
@@ -553,6 +580,17 @@ impl Handler for Handle {
         Ok(())
     }
 
+    async fn subsystem_request(
+        &mut self,
+        _channel: ChannelId,
+        name: &str,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        // Noted only: like russh's own handler, no answer goes back.
+        self.note(Event::Subsystem(name.to_string()));
+        Ok(())
+    }
+
     async fn exec_request(
         &mut self,
         channel: ChannelId,
@@ -680,12 +718,23 @@ impl Handler for Handle {
     }
 }
 
-/// How the test agent answers a signature request of a key added with a confirmation.
+/// How the test agent answers a signature request of a key added with a confirmation, and
+/// how many it refused.
 #[cfg(unix)]
-#[derive(Clone, Copy)]
-enum AgentAnswer {
-    Sign,
-    Refuse,
+#[derive(Clone)]
+struct AgentAnswer {
+    sign: bool,
+    refused: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(unix)]
+impl Default for AgentAnswer {
+    fn default() -> Self {
+        Self {
+            sign: true,
+            refused: Arc::default(),
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -694,7 +743,11 @@ impl russh::keys::agent::server::Agent for AgentAnswer {
         self,
         _pk: Arc<PrivateKey>,
     ) -> Box<dyn std::future::Future<Output = (Self, bool)> + Unpin + Send> {
-        let yes = matches!(self, AgentAnswer::Sign);
+        let yes = self.sign;
+        if !yes {
+            self.refused
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         Box::new(futures::future::ready((self, yes)))
     }
 }

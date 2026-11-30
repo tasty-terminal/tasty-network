@@ -1152,6 +1152,49 @@ fn system_only() -> SshSettings {
     settings
 }
 
+/// A target with memory keys ends at the system backend's choice before any `ssh` starts,
+/// and its entry still shows that backend and the file it found.
+#[cfg(feature = "embedded-ssh")]
+#[test]
+fn a_target_refused_for_its_memory_keys_shows_the_system_choice() {
+    use russh::keys::ssh_key::LineEnding;
+    use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData};
+    let fake = FakeSsh::new("memory-key");
+    let table = ConnectionTable::default();
+    let transport = fake
+        .transport_with(system_only())
+        .with_connections(table.clone());
+    let text = russh::keys::PrivateKey::new(
+        KeypairData::Ed25519(Ed25519Keypair::from_seed(&[1; 32])),
+        "test",
+    )
+    .expect("key")
+    .to_openssh(LineEnding::LF)
+    .expect("encode");
+    let mut target = target();
+    target
+        .memory_keys
+        .push(tasty_net_ssh::MemoryKey::new(text.as_bytes().to_vec(), None).expect("memory key"));
+    let error = transport
+        .connect(&target, &AttemptCancel::new())
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            ConnectError::Backend(tasty_net_ssh::SshBackendError::BackendUnavailable { .. })
+        ),
+        "{error:?}"
+    );
+    let entry = table.connections().pop().expect("the entry");
+    // A backend that cannot serve the target is a refusal before the network.
+    assert_eq!(entry.last_cause, Some(Cause::SshConfigRefused));
+    let ssh = entry.ssh.as_ref().expect("the ssh field");
+    assert_eq!(ssh.backend.backend, Some(SshBackendKind::System));
+    assert_eq!(ssh.backend.reason, BackendReason::Configured);
+    assert_eq!(ssh.backend.program(), Some(fake.script.as_path()));
+    assert!(fake.tunnel_pids().is_empty(), "no ssh started");
+}
+
 /// A transport whose ssh program does not exist, reporting in `table`: its attempts find no
 /// backend (`ssh_backend_unavailable`) and give a lost entry to redial.
 fn broken_transport(fake: &FakeSsh, table: &ConnectionTable) -> SshTransport {
