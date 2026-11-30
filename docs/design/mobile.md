@@ -347,7 +347,7 @@ director 추천(2856)은 바인딩 크레이트를 이 레포 안 `tasty-net-ffi
 | 단계 | 취소 |
 |---|---|
 | attach·request의 포트 발견 | 듣는다. 인증 질문 대기 중에도 끝난다 |
-| attach·request의 터널 | 터널 수립 앞뒤로 본다. 터널이 새 세션을 열 때의 인증 질문 대기는 취소를 보지 않는다. 그 대기의 벽시계 상한은 약속하지 않는다(`prompt_timeout`은 질문 하나의 상한이다) |
+| attach·request의 터널 | 듣는다. 터널 수립 앞뒤로 보고, 터널이 새 세션을 열 때(접속, 호스트 키 확인, 인증 질문 대기를 포함한 인증)와 LAN 판정(`LocalNetworkCheck`) 대기 중에도 끝난다. 이미 불린 콜백은 앱이 돌아올 때까지 남고 늦은 답은 버린다(위 `SshPrompt` 항목) |
 | attach·request의 handshake | 1단계와 같다 |
 | exec 열기, exec 연 뒤 | 듣는다. 연 뒤에는 같은 손잡이의 `cancel()`이 실행을 `Cancelled`로 끝낸다 |
 | SFTP 열기 | 듣는다 |
