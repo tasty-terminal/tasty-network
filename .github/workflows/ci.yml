@@ -151,6 +151,12 @@ jobs:
       # has no tasty-net-ssh in its dependency graph.
       - name: transport without ssh
         run: scripts/check.sh transport-no-ssh
+      # The p2p feature contract (docs/design/transport.md "feature `p2p`"): the
+      # dependency graph of tasty-net-transport without p2p has no tasty-net-p2p,
+      # quinn or rustls (and no tokio without the embedded backend), and the
+      # default build and the p2p-only build pass clippy, their tests and docs.
+      - name: transport without p2p
+        run: scripts/check.sh transport-no-p2p
       # Criterion D8 of docs/design/done-criteria.md: the P2P crates pass their tests
       # built alone, without the features other workspace members turn on.
       - name: test tasty-net-rendezvous alone

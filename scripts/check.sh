@@ -2,7 +2,7 @@
 # 이 레포의 검사 진입점. git 훅, CI, 원격 빌드가 모두 이 스크립트의 단계를 부른다.
 #
 #   scripts/check.sh [all]          fmt + shell + no-tasty-deps + p2p-isolation + no-hidden-constants
-#                                   + no-process-spawn + lint + test + transport-no-ssh
+#                                   + no-process-spawn + lint + test + transport-no-ssh + transport-no-p2p
 #   scripts/check.sh fmt            cargo fmt --all --check
 #   scripts/check.sh lint           cargo clippy (workspace, 모든 target, -D warnings)
 #   scripts/check.sh test [ARGS]    cargo test --workspace. ARGS는 cargo test에 그대로 넘긴다
@@ -11,6 +11,11 @@
 #                                   그래프 판정 자체 시험 뒤 tasty-net-transport를 SSH 없이(--no-default-features)
 #                                   clippy·시험·문서(깨진 문서 링크는 실패)하고, 그 의존 그래프에
 #                                   tasty-net-ssh가 없는지 본다
+#   scripts/check.sh transport-no-p2p
+#                                   그래프 판정 자체 시험 뒤 p2p가 꺼진 tasty-net-transport의 일반 의존 그래프에 P2P 묶음
+#                                   (tasty-net-p2p·rendezvous·quinn·rustls, 내장 SSH가 없으면 tokio도)과 기본 그래프의
+#                                   tracing log feature가 없는지 보고(--features p2p 그래프와 대조), 기본 조합의
+#                                   clippy·시험·문서와 --no-default-features --features p2p의 clippy·문서를 돌린다
 #   scripts/check.sh shell          판정 자체 시험 뒤 추적된 셸 자산 전체의 shellcheck와 ASCII 밖 글자 앞 $이름 검사
 #                                   (scripts/check-shell-assets.sh), 그 뒤 git 훅 갈래 시험(scripts/test-githooks.sh)
 #   scripts/check.sh no-tasty-deps  판정 자체 시험 뒤 tasty 레포 크레이트 의존 없음 (scripts/check-no-tasty-deps.sh)
@@ -151,6 +156,168 @@ cmd_transport_no_ssh() {
     # SSH 없는 문서도 남는 항목의 링크가 모두 풀린다(조건부 항목을 무조건 링크하지 않는다).
     RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" \
         run cargo doc --locked -p tasty-net-transport --no-default-features --no-deps
+}
+# transport의 일반·build 의존 그래프(모든 target)를 패키지마다 한 줄로 찍는다. dev 의존은 넣지 않는다:
+# P2P 시험이 쓰는 rendezvous가 quinn을 늘 보이기 때문이다. 자체 시험이 이 함수를 가짜로 바꿔 끼운다.
+transport_normal_tree() {
+    run cargo tree --locked --color never -p tasty-net-transport "$@" --target all -e normal,build \
+        --prefix none -f '{p}'
+}
+# 같은 그래프에서 tracing과 그것에 켜진 feature를 한 줄씩 찍는다. 자체 시험이 바꿔 끼운다.
+transport_tracing_features() {
+    run cargo tree --locked --color never -p tasty-net-transport "$@" --target all -e normal,build,features \
+        -i tracing --prefix none
+}
+# 그래프를 찍는다. cargo tree가 실패하거나 출력에 tasty-net-transport 줄이 없으면 찍지 않고 1로 끝난다.
+transport_tree_checked() {
+    local tree rc=0
+    tree=$(transport_normal_tree "$@") || rc=$?
+    if [[ $rc -ne 0 ]]; then
+        echo "cargo tree가 실패했다(종료 코드 $rc, 인자: ${*:-기본 feature})" >&2
+        return 1
+    fi
+    if ! grep -q '^tasty-net-transport v' <<<"$tree"; then
+        echo "cargo tree 출력에 tasty-net-transport가 없다(인자: ${*:-기본 feature})" >&2
+        return 1
+    fi
+    printf '%s\n' "$tree"
+}
+# 그래프($1)에 있는 패키지를 뒤 인자 가운데서 골라 한 줄씩 찍는다.
+tree_has() {
+    local tree=$1 p
+    shift
+    for p in "$@"; do
+        if grep -q "^$p v" <<<"$tree"; then printf '%s\n' "$p"; fi
+    done
+}
+# tracing의 feature 줄을 찍는다. 조회가 실패하거나 출력에 tracing 줄이 없으면 1로 끝난다.
+tracing_features_checked() {
+    local out rc=0
+    out=$(transport_tracing_features "$@") || rc=$?
+    if [[ $rc -ne 0 ]]; then
+        echo "tracing feature 조회가 실패했다(종료 코드 $rc, 인자: ${*:-기본 feature})" >&2
+        return 1
+    fi
+    if ! grep -q '^tracing v' <<<"$out"; then
+        echo "tracing feature 조회 출력에 tracing이 없다(인자: ${*:-기본 feature})" >&2
+        return 1
+    fi
+    printf '%s\n' "$out"
+}
+# P2P 묶음: p2p feature가 꺼진 transport의 일반 그래프에 없어야 하는 패키지(tokio는 따로 본다).
+TRANSPORT_P2P_STACK=(tasty-net-p2p tasty-net-rendezvous quinn quinn-proto rustls)
+# 그래프 판정(docs/design/transport.md "feature `p2p`"): p2p를 켠 그래프에 tasty-net-p2p·quinn이 있고
+# tracing에 log feature가 켜지는지 먼저 대조하고, 기본·--no-default-features 그래프에 P2P 묶음과 tokio가,
+# 내장 SSH 조합 그래프에 P2P 묶음이(tokio는 내장 백엔드가 들인다), 기본 그래프의 tracing에 log feature가
+# 없어야 통과(0)다.
+transport_p2p_graph_verdict() {
+    local tree found feats name
+    local -a args
+    tree=$(transport_tree_checked --features p2p) || return 1
+    found=$(tree_has "$tree" tasty-net-p2p quinn)
+    if [[ "$found" != $'tasty-net-p2p\nquinn' ]]; then
+        echo "대조 실패: --features p2p 그래프에서 tasty-net-p2p·quinn을 찾지 못했다" >&2
+        return 1
+    fi
+    feats=$(tracing_features_checked --features p2p) || return 1
+    if ! grep -q '^tracing feature "log"' <<<"$feats"; then
+        echo "대조 실패: --features p2p 그래프의 tracing에서 log feature를 찾지 못했다" >&2
+        return 1
+    fi
+    for name in 기본 no-default embedded-ssh; do
+        case "$name" in
+            기본) args=() ;;
+            no-default) args=(--no-default-features) ;;
+            embedded-ssh) args=(--no-default-features --features embedded-ssh) ;;
+        esac
+        tree=$(transport_tree_checked ${args[@]+"${args[@]}"}) || return 1
+        if [[ "$name" == embedded-ssh ]]; then
+            found=$(tree_has "$tree" "${TRANSPORT_P2P_STACK[@]}")
+        else
+            found=$(tree_has "$tree" "${TRANSPORT_P2P_STACK[@]}" tokio)
+        fi
+        if [[ -n "$found" ]]; then
+            echo "실패: p2p가 꺼진 transport 그래프($name)에 있다: $(tr '\n' ' ' <<<"$found")" >&2
+            return 1
+        fi
+    done
+    feats=$(tracing_features_checked) || return 1
+    if grep -q '^tracing feature "log"' <<<"$feats"; then
+        echo "실패: 기본 feature 그래프의 tracing에 log feature가 켜져 있다" >&2
+        return 1
+    fi
+}
+# 그래프 판정의 자체 시험: 가짜 cargo tree(그래프와 tracing feature 출력, 종료 코드)를 넣어 통과·실패를 본다.
+transport_no_p2p_self_test() {
+    local root='tasty-net-transport v0.1.0 (/w/crates/tasty-net-transport)'
+    local p2p='tasty-net-p2p v0.1.0 (/w/crates/tasty-net-p2p)' quinn='quinn v0.11.12'
+    local rustls='rustls v0.23.46' tokio='tokio v1.48.0' ssh='tasty-net-ssh v0.1.0 (/w/crates/tasty-net-ssh)'
+    local tl='tracing v0.1.44' log='tracing feature "log"' std='tracing feature "std"'
+    local on="$root;$p2p;$quinn;$rustls;$tokio" def="$root;$ssh" emb="$root;$ssh;$tokio"
+    local failed=0 c name want def_out nodef_out emb_out p2p_out def_rc trace_def trace_p2p trace_rc got
+    # 이름|기대(0 통과, 1 실패)|기본|no-default|embedded-ssh|p2p|기본 종료 코드|기본 tracing|p2p tracing|tracing 종료 코드
+    local cases=(
+        "정상|0|$def|$root|$emb|$on|0|$tl;$std|$tl;$std;$log|0"
+        "기본 그래프에 tasty-net-p2p가 남았다|1|$def;$p2p|$root|$emb|$on|0|$tl;$std|$tl;$std;$log|0"
+        "no-default 그래프에 quinn이 남았다|1|$def|$root;$quinn|$emb|$on|0|$tl;$std|$tl;$std;$log|0"
+        "embedded-ssh 그래프에 rustls가 남았다|1|$def|$root|$emb;$rustls|$on|0|$tl;$std|$tl;$std;$log|0"
+        "기본 그래프에 tokio가 남았다|1|$def;$tokio|$root|$emb|$on|0|$tl;$std|$tl;$std;$log|0"
+        "p2p 그래프에 tasty-net-p2p가 없다(대조 실패)|1|$def|$root|$emb|$root;$quinn|0|$tl;$std|$tl;$std;$log|0"
+        "기본 cargo tree가 줄을 다 찍고 101로 끝난다|1|$def|$root|$emb|$on|101|$tl;$std|$tl;$std;$log|0"
+        "no-default 출력에 루트 줄이 없다|1|$def||$emb|$on|0|$tl;$std|$tl;$std;$log|0"
+        "기본 tracing에 log feature가 켜졌다|1|$def|$root|$emb|$on|0|$tl;$std;$log|$tl;$std;$log|0"
+        "p2p tracing에 log feature가 없다(대조 실패)|1|$def|$root|$emb|$on|0|$tl;$std|$tl;$std|0"
+        "tracing 조회가 줄을 찍고 42로 끝난다|1|$def|$root|$emb|$on|0|$tl;$std|$tl;$std;$log|42"
+    )
+    for c in "${cases[@]}"; do
+        IFS='|' read -r name want def_out nodef_out emb_out p2p_out def_rc trace_def trace_p2p trace_rc <<<"$c"
+        got=0
+        (
+            # shellcheck disable=SC2329  # transport_tree_checked이 부른다
+            transport_normal_tree() {
+                local out=$def_out rc=$def_rc
+                case " $* " in
+                    *" p2p "*) out=$p2p_out rc=0 ;;
+                    *" embedded-ssh "*) out=$emb_out rc=0 ;;
+                    *" --no-default-features "*) out=$nodef_out rc=0 ;;
+                esac
+                [[ -n "$out" ]] && tr ';' '\n' <<<"$out"
+                return "$rc"
+            }
+            # shellcheck disable=SC2329  # tracing_features_checked이 부른다
+            transport_tracing_features() {
+                local out=$trace_def
+                [[ " $* " == *" p2p "* ]] && out=$trace_p2p
+                tr ';' '\n' <<<"$out"
+                return "$trace_rc"
+            }
+            transport_p2p_graph_verdict
+        ) >/dev/null 2>&1 || got=1
+        if [[ "$got" == "$want" ]]; then
+            echo "자체 시험 통과: $name" >&2
+        else
+            echo "자체 시험 실패: $name (기대 $want, 결과 $got)" >&2
+            failed=1
+        fi
+    done
+    return "$failed"
+}
+# p2p feature 계약(docs/design/transport.md "feature `p2p`"): 그래프 판정의 자체 시험 뒤, p2p가 꺼진
+# transport 그래프에 P2P 묶음이 없고(p2p를 켠 그래프와 대조) 기본 조합(tasty가 쓰는 SSH 조합)과 p2p만 켠
+# 조합(ffi의 SSH 없는 조합)이 선다. workspace 빌드는 feature 통합으로 늘 p2p를 켜므로 transport 단독으로 본다.
+cmd_transport_no_p2p() {
+    transport_no_p2p_self_test
+    transport_p2p_graph_verdict
+    echo "transport 기본·--no-default-features 그래프에 P2P 묶음·tokio 없음, embedded-ssh 그래프에 P2P 묶음 없음," \
+        "기본 tracing에 log feature 없음(대조: --features p2p에는 있음)" >&2
+    run cargo clippy --locked -p tasty-net-transport --all-targets -- -D warnings
+    run cargo test --locked -p tasty-net-transport
+    run cargo clippy --locked -p tasty-net-transport --no-default-features --features p2p --all-targets -- -D warnings
+    # p2p가 꺼진 문서도, p2p만 켠 문서도 남는 항목의 링크가 모두 풀린다.
+    RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" \
+        run cargo doc --locked -p tasty-net-transport --no-deps
+    RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" \
+        run cargo doc --locked -p tasty-net-transport --no-default-features --features p2p --no-deps
 }
 cmd_no_tasty_deps() {
     run bash scripts/check-no-tasty-deps.sh --self-test
@@ -427,12 +594,14 @@ case "$sub" in
         cmd_lint
         cmd_test
         cmd_transport_no_ssh
+        cmd_transport_no_p2p
         ;;
     fmt) cmd_fmt ;;
     lint) cmd_lint ;;
     test) cmd_test "$@" ;;
     check) cmd_check ;;
     transport-no-ssh) cmd_transport_no_ssh ;;
+    transport-no-p2p) cmd_transport_no_p2p ;;
     shell) cmd_shell ;;
     no-tasty-deps) cmd_no_tasty_deps ;;
     p2p-isolation) cmd_p2p_isolation ;;
@@ -443,7 +612,7 @@ case "$sub" in
     mobile-check) cmd_mobile_check "$@" ;;
     ffi-bindgen) cmd_ffi_bindgen ;;
     -h | --help | help)
-        sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,44p' "$0" | sed 's/^# \{0,1\}//'
         ;;
     *)
         echo "모르는 단계: $sub (scripts/check.sh help)" >&2
