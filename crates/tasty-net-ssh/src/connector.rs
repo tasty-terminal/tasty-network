@@ -630,13 +630,14 @@ impl SshConnector {
     /// `target` (or for the launcher's program), and the resolver's diagnostics for `purpose`.
     /// It does not connect and runs no other program.
     pub fn inspect(&self, target: Option<&SshTarget>, purpose: SshPurpose) -> SshInspection {
+        // The count comes first; the settings are read for either answer after it.
+        let counted = target.map_or(Ok(()), crate::memory_key::count_limit);
         let settings = inspected_settings(&self.settings);
-        let none = SshTarget::default();
-        let chosen_for = target.unwrap_or(&none);
-        if let Err(e) = crate::memory_key::count_limit(chosen_for) {
+        if let Err(e) = counted {
             return self.counted_out(settings, e);
         }
-        let backend = self.decide(chosen_for, true);
+        let none = SshTarget::default();
+        let backend = self.decide(target.unwrap_or(&none), true);
         #[cfg(feature = "embedded-ssh")]
         {
             self.inspect_embedded(settings, backend, target, &purpose)
