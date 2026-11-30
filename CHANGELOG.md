@@ -1,0 +1,35 @@
+# Changelog
+
+One section per release tag. Each section has two parts: "Wire" lists changes to the wire format (handshake `proto`, capabilities in `caps`, ALPN and other protocol numbers), and "API" lists changes to the public API of the crates. When Tasty moves its `rev` to a new tag, these two parts are what it needs to read. The rules are in [Versions and compatibility](docs/design/versioning.md).
+
+All crates share one workspace version and are not published to crates.io. Consumers depend on them through git with `rev` pinned to the commit of a tag.
+
+## v0.1.0
+
+First release. Everything below is new.
+
+### Wire
+
+- Handshake `proto` 2 for both the SSH and the P2P path ([handshake v2](docs/design/handshake.md)). A peer on another `proto` does not connect ([compatibility table](docs/design/versioning.md#구버전-peer와의-호환-범위)). On the SSH path, an acceptor on v2 rejects a `proto` 1 peer (the current Tasty) with `legacy_protocol`, a dialer on v2 reports `PeerTooOld`, and a `proto` 3 or later peer gets the rejection `unsupported_protocol`. On the P2P path the ALPN differs, so the QUIC/TLS negotiation fails before any application stream opens: there is no rejection, and the dialer gets `P2pConnectError::AlpnMismatch`.
+- Frame format: the same as `proto` 1 (5-byte header, tag values, and frame limit). `tasty-net-frame` is the source of truth.
+- Capabilities in `caps`: `net.request` (request channel) and `net.topology` (topology query) ([capability](docs/design/handshake.md#capability)). Unknown names are ignored.
+- Topology messages: `net.topology.query`, `net.topology.result`, `net.topology.suppressed`, `net.topology.done` ([topology](docs/design/topology.md)). Edges carry a required `link_id`, and `transport` is one of three values.
+- P2P between devices: QUIC with raw public keys, ALPN `tasty-net/2`. The number follows the handshake `proto` ([P2P](docs/design/p2p.md)).
+- Rendezvous coordination protocol: `hello.proto` 1 over QUIC with ALPN `tasty-rendezvous/1`. The server accepts one version at a time and closes an unknown `proto` with `unsupported_proto` ([rendezvous](docs/design/rendezvous.md#메시지)).
+- Punch probe: STUN Binding with the attribute `TASTY-PUNCH` (type `0xC0A1`, a 16-byte token). It is tied to the rendezvous protocol number ([punch probe](docs/design/rendezvous.md#펀칭-프로브)).
+
+### API
+
+Crate names, paths, and dependency directions are in [Crates](docs/design/crates.md).
+
+- `tasty-net-frame`: frame codec (`write_frame`, `read_frame`, `StreamTag`, `StreamFrame`), read failure classes (`ReadFailure`), mesh chunking, and the bulk chunk and mux byte formats.
+- `tasty-net-identity`: device key and device ID, signing and verification, connection token (`ConnectionToken`), private secret files, and TOFU ([device key and token](docs/design/identity.md)).
+- `tasty-net-ssh`: SSH backends behind the features `system-ssh` (default) and `embedded-ssh` (not default) ([SSH backends](docs/design/ssh-backends.md)). It runs `-L` tunnels (`SshConnector`, `SshTunnel`), discovers the remote port, detects the remote shell (`detect_port_mode`), runs remote commands (`SshExec`), and provides cancellation (`SshCancel`) and backoff (`Backoff`).
+- `tasty-net-ssh-config`: `ssh_config` and known_hosts parsing ported from OpenSSH portable 10.6p2, and host key verdicts (`KnownHosts`, `HostKeyVerdict`). This crate has its own license terms ([license](docs/design/ssh-backends.md#openssh-해석-이식-크레이트)).
+- `tasty-net-transport`: transport traits and logical channels, handshake v2, roles (`Holder`, `Roles`), bulk grants (`BulkRegistry`), request channel, heartbeat (`HeartbeatPolicy`), and links (`Link`, `LinkTimeouts`). It provides the SSH forward and role-reversed transports, the memory transport (`MemoryTransport`), the P2P adapter (`P2pTransport`, `P2pListener`), and reconnection (`Redialer`). It also keeps a connection table across the three paths ([transport](docs/design/transport.md)). The features `system-ssh` (default) and `embedded-ssh` choose the SSH backend. With neither, the SSH transport is left out.
+- `tasty-net-p2p`: direct UDP P2P (`P2pEndpoint`, `P2pConfig`, `P2pConnection`, `P2pStream`). It covers NAT judgement (`judge`), hole punching through a rendezvous server, QUIC authenticated by device keys, the pairing list (`PairingList`, `PairingStore`), events and connection info (`P2pEvent`), and close reasons (`P2pCloseReason`) ([P2P](docs/design/p2p.md)).
+- `tasty-net-rendezvous`: coordination messages (`wire`), STUN subset codec, punch probe format, raw public key TLS (`tls`), and the server (`server`, `access`). It also builds the server program `tasty-rendezvous`. The image build files and configuration example are in `rendezvous/` ([rendezvous](docs/design/rendezvous.md)).
+- `tasty-net-topology`: node and edge model, query and result messages, and depth exploration ([topology](docs/design/topology.md)).
+- `tasty-net-ffi`: UniFFI bindings for Kotlin (package `uniffi.tasty_net`) and Swift (module `tasty_net`) ([mobile](docs/design/mobile.md#바인딩-층)).
+- Settings: seven crates have a public `settings` module. In `tasty-net-identity`, `tasty-net-ssh`, `tasty-net-transport`, `tasty-net-p2p`, `tasty-net-rendezvous`, and `tasty-net-topology`, timers, counts, and limits are settings, and the module reports the applied value and its source ([settings rule](docs/design/crates.md#설정값-규칙)). `tasty-net-ssh-config` has no settable values: its `settings::FIXED` reports the fixed values that keep the files read the same way as OpenSSH (the `Include` nesting limit and the base OpenSSH version) with the source `fixed`. Wire format values are not settings: the frame limit is the constant `MAX_FRAME_LEN` in `tasty-net-frame`. The bindings report the settings in effect through `TastyNet::settings()`.
+- Not for consumers: `tasty-net-demo` (examples and integration tests) and `tasty-net-ffi-link-test` (test-only cdylib).
