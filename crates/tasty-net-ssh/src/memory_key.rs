@@ -205,6 +205,11 @@ const MAX_KEY_BYTES: usize = 0x0800_0000;
 #[cfg(feature = "embedded-ssh")]
 const MAX_KDF_ROUNDS: u32 = 1 << 20;
 
+/// The bytes of a scrypt block for each unit of `r` (`scrypt` 0.12.0 `src/lib.rs:115`,
+/// `r128 = r * 128`): the work buffer of a cost `N` is `N * r * 128` bytes.
+#[cfg(feature = "embedded-ssh")]
+const SCRYPT_BLOCK_BYTES: u128 = 128;
+
 /// The PEM boundaries `russh` reads (`russh` `keys/format/mod.rs` `decode_secret_key`).
 #[cfg(feature = "embedded-ssh")]
 const OPENSSH_BEGIN: &str = "-----BEGIN OPENSSH PRIVATE KEY-----";
@@ -363,6 +368,7 @@ fn pkcs8_envelope(der: &[u8]) -> Result<(), MemoryKeyError> {
             // A power of two, so the log2 `pkcs5` takes is exact; then the limits of `scrypt`.
             if !scrypt.cost_parameter.is_power_of_two()
                 || pkcs8::pkcs5::scrypt::Params::try_from(scrypt).is_err()
+                || !scrypt_buffer_fits(scrypt)
             {
                 return Err(MemoryKeyError::Unreadable);
             }
@@ -370,6 +376,18 @@ fn pkcs8_envelope(der: &[u8]) -> Result<(), MemoryKeyError> {
         }
         _ => Ok(()),
     }
+}
+
+/// Whether the work buffer of `scrypt` (`N * r * 128` bytes, `scrypt` 0.12.0 `src/lib.rs:117`,
+/// made at `:133`) can be a `Vec`: `scrypt` checks only that its length fits `usize`
+/// (`src/params.rs:68`-`:83`), and a `Vec` of more than `isize::MAX` bytes panics before it
+/// allocates. Whether that much memory is there is not asked: the cost has no upper bound
+/// (docs/design/ssh-backends.md "메모리 키").
+#[cfg(feature = "embedded-ssh")]
+fn scrypt_buffer_fits(scrypt: &pkcs8::pkcs5::pbes2::ScryptParams) -> bool {
+    let n = u128::from(scrypt.cost_parameter);
+    let r = u128::from(scrypt.block_size);
+    u128::try_from(isize::MAX).is_ok_and(|max| n * r * SCRYPT_BLOCK_BYTES <= max)
 }
 
 #[cfg(test)]
@@ -553,8 +571,9 @@ mod tests {
         }
 
         /// The envelope of an encrypted PKCS#8 key is read before its passphrase is used: a
-        /// broken one, scrypt parameters that are not valid (a cost of 0 panics in `pkcs5`)
-        /// and an encryption not decrypted here end the same with a passphrase or without.
+        /// broken one, scrypt parameters that are not valid (a cost of 0 panics in `pkcs5`, a
+        /// work buffer over `isize::MAX` bytes panics in `scrypt`) and an encryption not
+        /// decrypted here end the same with a passphrase or without.
         #[test]
         fn an_encrypted_pkcs8_envelope_is_read_before_the_passphrase() {
             use pkcs8::pkcs5::pbes2::{Kdf, Pbkdf2Params, Pbkdf2Prf, Salt};
@@ -573,6 +592,11 @@ mod tests {
                 ),
                 (
                     encrypted_pkcs8_text(&envelope(scrypt_kdf(3))),
+                    MemoryKeyError::Unreadable,
+                ),
+                // `scrypt` takes it (2^63 bytes fit `usize`), but no `Vec` is that long.
+                (
+                    encrypted_pkcs8_text(&envelope(scrypt_kdf(1 << 53))),
                     MemoryKeyError::Unreadable,
                 ),
                 (

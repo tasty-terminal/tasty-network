@@ -462,6 +462,8 @@ allow	crates/tasty-net-ssh/src/system/sftp.rs	const READ_BUFFER: usize = 8192	�
 allow	crates/tasty-net-ssh/src/system/sftp.rs	nap * 2	자식의 끝을 보는 간격을 두 배씩 늘린다(discovery.poll_min에서 poll_max까지)
 allow	crates/tasty-net-ssh/src/memory_key.rs	const MAX_KEY_BYTES: usize = 0x0800_0000	OpenSSH sshbuf.h SSHBUF_SIZE_MAX 0x8000000(sshbuf_load_fd가 키 파일을 읽는 상한, 메모리 키 바이트 상한)
 allow	crates/tasty-net-ssh/src/memory_key.rs	const MAX_KDF_ROUNDS: u32 = 1 << 20	OpenSSH sshkey.c MAX_KDF_ROUNDS (1<<20)(암호 OpenSSH 키의 bcrypt 반복 상한)
+allow	crates/tasty-net-ssh/src/memory_key.rs	const SCRYPT_BLOCK_BYTES: u128 = 128	scrypt 0.12.0 src/lib.rs r128 = r * 128(scrypt 블록 하나의 바이트, 작업 버퍼 N·r·128이 isize::MAX를 넘는지 재는 데 쓴다)
+allow	crates/tasty-net-ssh/src/memory_key.rs	isize::MAX	Rust의 할당 상한: Vec 길이가 isize::MAX 바이트를 넘으면 할당 전에 패닉한다(scrypt 작업 버퍼 판정)
 allow	crates/tasty-net-ssh/src/memory_key.rs	vec![0;	푼 본문을 담을 버퍼를 0으로 채워 한 번에 만든다
 # tasty-net-p2p
 target	crates/tasty-net-p2p/src/
