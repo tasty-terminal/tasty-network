@@ -35,6 +35,7 @@ mod net;
 mod prompt;
 mod records;
 mod settings;
+mod sftp;
 mod ssh;
 mod ssh_error;
 mod store;
@@ -65,6 +66,9 @@ pub use records::{
     NetEvent, PunchModeKind, RedialRecord, ResolvedTargetRecord, SettingEntry,
     SshBackendKindRecord, SshEntryRecord, Transition, ValueSourceRecord,
 };
+pub use sftp::{
+    SftpEntryRecord, SftpFailure, SftpFileKindRecord, SftpMetadataRecord, SftpReader, SftpSession,
+};
 pub use ssh::{
     KeyFingerprintRecord, PortDiscoveryInput, PortModeKind, SshSettingInput, SshSettingValue,
     SshSetup, SshTargetFailure, SshTargetInput, SshTargetRecord,
@@ -78,6 +82,8 @@ pub use store::{PeerKeyStore, PeerStoreError, PinResult};
 mod exec_tests;
 #[cfg(test)]
 mod p2p_tests;
+#[cfg(test)]
+mod sftp_tests;
 #[cfg(test)]
 mod ssh_error_tests;
 #[cfg(test)]

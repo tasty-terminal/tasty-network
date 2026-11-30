@@ -21,6 +21,7 @@ use crate::exec::{ExecChannel, ExecFailure, ExecOptionsInput, deadline_of};
 use crate::prompt::SshPrompt;
 use crate::records::{ConnectionRecord, LinkHolder, NetEvent, SettingEntry};
 use crate::settings::{FfiSettings, show};
+use crate::sftp::{SftpFailure, SftpSession};
 use crate::ssh::{
     KeyFingerprintRecord, SshSetup, SshState, SshTargetFailure, SshTargetInput, SshTargetRecord,
     TargetEntry, settings_of,
@@ -543,6 +544,30 @@ impl TastyNet {
             .exec(&entry.target, &command, core)
             .map_err(|e| ExecFailure::from(&e))?;
         Ok(Arc::new(ExecChannel::new(exec)))
+    }
+
+    /// Opens an SFTP session to the SSH target registered as `alias` (no port discovery
+    /// needed). Blocks through resolution, connection, authentication and the SFTP version
+    /// exchange; the app's [`SshPrompt`] is asked on a library thread meanwhile. `cancel`
+    /// stops the opening only.
+    pub fn sftp(
+        &self,
+        alias: String,
+        cancel: Option<Arc<CancelHandle>>,
+    ) -> Result<Arc<SftpSession>, SftpFailure> {
+        let ssh = self.ssh.as_ref().ok_or(SftpFailure::NoSshSetup)?;
+        let entry = ssh
+            .entry(&alias)
+            .ok_or(SftpFailure::UnknownSshTarget { alias })?;
+        let own = AttemptCancel::new();
+        let cancel = cancel.as_ref().map_or(&own, |c| &c.inner);
+        let opened = {
+            // The SFTP open reads the calling thread's cancel.
+            let _scope = cancel.ssh_cancel().scope();
+            ssh.connector.sftp(&entry.target)
+        };
+        let client = opened.map_err(|e| SftpFailure::from(&e))?;
+        Ok(Arc::new(SftpSession::new(client)))
     }
 
     /// The user's re-registration of `peer` with `device_id` after a key change
