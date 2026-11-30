@@ -5,17 +5,26 @@
 //!
 //! - [`TastyNet`]: the entry object. It makes or reads the device key in a directory the app
 //!   gives, owns the connection table and the P2P endpoint, and opens attach links and
-//!   request channels.
+//!   request channels. [`TastyNet::new_with_ssh`] adds an SSH setup in the app's folder:
+//!   SSH targets by alias, attach and request over SSH, remote commands
+//!   ([`TastyNet::ssh_exec`]) and SFTP reads ([`TastyNet::sftp`]).
 //! - [`EventStream`]: the connection table's events, pulled with a blocking
-//!   [`EventStream::next`] on an app thread. The library never calls app code from its own
-//!   threads.
+//!   [`EventStream::next`] on an app thread.
 //! - [`AttachLink`], [`FrameChannel`], [`BulkChannel`], [`RequestChannel`]: the links and
 //!   channels after handshake v2. Frame payloads are the app's.
+//! - [`ExecChannel`], [`SftpSession`], [`SftpReader`]: a remote command and an SFTP session
+//!   over SSH. Their output and file contents are the app's.
 //! - [`PeerKeyStore`]: the app's trust store of peer device IDs (TOFU), called only inside a
 //!   connection attempt, on the attempt's thread.
+//! - [`SshPrompt`]: the app's answers to SSH questions (passphrase, password,
+//!   keyboard-interactive, unknown host key). It is called on a library thread while an
+//!   attempt the app started waits for the answer; an attempt that ends first (cancel or a
+//!   time limit) can leave a call running until the app returns, and a late answer is dropped.
 //!
-//! Every call that waits blocks the calling thread; call it off the UI thread. Connection
-//! tokens never cross this boundary: no record, error, event or `Debug` output carries one.
+//! No callback runs unless an attempt the app called started it. Every call that waits blocks
+//! the calling thread; call it off the UI thread. Connection tokens and the app's SSH answers
+//! never cross this boundary as diagnostics: no record, error, event or `Debug` output
+//! carries one.
 //!
 //! # Linking into an app's library
 //!
