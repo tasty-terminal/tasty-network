@@ -12,7 +12,7 @@ All crates share one workspace version and are not published to crates.io. Consu
 
 ### API
 
-Rust consumers that use only `tasty-net-transport` without P2P (Tasty included) have nothing to change for the first entry; the other entries change only `tasty-net-ffi`.
+Rust consumers of the crates other than `tasty-net-ffi` (Tasty included) change nothing, except that a consumer of `tasty-net-transport` that uses P2P turns on the `p2p` feature (the first entry).
 
 Breaking changes, each with what a consumer changes:
 
