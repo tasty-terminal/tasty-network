@@ -19,7 +19,8 @@ system-ssh = ["ssh", "tasty-net-ssh/system-ssh"]
 # done-criteria.md "내장 폴백 활성 기준"). With system-ssh too, auto falls back to it.
 embedded-ssh = ["ssh", "tasty-net-ssh/embedded-ssh"]
 # The P2P adapter and its dependency on tasty-net-p2p (quinn, rustls, tokio): not a default
-# feature, so a consumer without P2P gets none of them. Only the items that carry a
+# feature. Without it the build has no tasty-net-p2p, quinn or rustls and no tracing log feature
+# from them; tokio comes only with embedded-ssh, for the embedded backend. Only the items that carry a
 # tasty-net-p2p type are left out without it (docs/design/transport.md "feature `p2p`").
 p2p = ["dep:tasty-net-p2p"]
 
