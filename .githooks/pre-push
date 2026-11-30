@@ -23,7 +23,35 @@ SUMMARY="$LOG_DIR/summary.log"
 : > "$SUMMARY"
 printf 'push 전 검사를 시작합니다. 전체 로그: %s\n' "$LOG_DIR"
 
-# git이 넘기는 ref 목록(stdin)은 쓰지 않는다. 직접 실행할 때 stdin을 기다리지 않도록 읽지도 않는다.
+# 로컬 설정 tasty-net.remoteCheck가 있으면 cargo 단계(B.1·B.3·B.4·B.6·B.7)를 그 명령에 넘긴다.
+# 넘기는 커밋은 git이 stdin으로 주는 ref 줄의 local sha다(같은 sha는 한 번, 지우는 push의 0 sha는 넘기지 않는다).
+# git은 훅에 원격 이름과 주소 인자를 주므로, 인자 없이 직접 실행하면 stdin을 기다리지 않고 HEAD를 넘긴다.
+# 설정이 없으면 stdin을 읽지 않고 지금 작업 트리에서 모든 단계를 돌린다.
+# 설정과 판정: docs/dev-guide/git-hooks.md#원격-검사
+# shellcheck source=../scripts/lib/remote-check.sh
+. scripts/lib/remote-check.sh
+REMOTE_CHECK_RC=0
+REMOTE_CHECK="$(remote_check_command)" || REMOTE_CHECK_RC=$?
+if [ "$REMOTE_CHECK_RC" -ne 0 ]; then
+    red "push를 중단했습니다. 원격 검사 설정을 풀지 못해 판정하지 못했습니다. tasty-net.remoteCheck 설정을 확인해 주세요."
+    exit 1
+fi
+PUSH_SHAS=()
+if [ -n "$REMOTE_CHECK" ]; then
+    if [ "$#" -gt 0 ]; then
+        while read -r _local_ref local_sha _remote_ref _remote_sha; do
+            case "$local_sha" in
+                '' | *[!0-9a-f]*) continue ;;
+                *[!0]*) ;;
+                *) continue ;;
+            esac
+            case " ${PUSH_SHAS[*]-} " in *" $local_sha "*) continue ;; esac
+            PUSH_SHAS+=("$local_sha")
+        done
+    else
+        PUSH_SHAS=("$(git rev-parse --verify HEAD)")
+    fi
+fi
 
 # 명령의 종료 코드를 직접 확인한다. 출력은 검사별로 저장하고 실패하면 마지막 60줄을 보여 준다.
 run_check() {
@@ -49,13 +77,28 @@ run_check() {
 }
 
 # 앞 검사가 실패해도 뒤 검사를 모두 돌려 한 번에 보여 준다.
-run_check B.1 'cargo fmt --all --check' bash scripts/check.sh fmt
+# 원격이면 cargo 단계는 커밋마다 원격 호출 한 번으로 돈다(종료 코드 0 통과, 1 실패, 그 밖은 판정 불가로 실패).
+if [ -n "$REMOTE_CHECK" ]; then
+    if [ "${#PUSH_SHAS[@]}" -eq 0 ]; then
+        yellow "원격 cargo 단계: 보낼 커밋이 없습니다(지우는 push만 있다)."
+    fi
+    for sha in ${PUSH_SHAS[@]+"${PUSH_SHAS[@]}"}; do
+        run_check "remote-$sha" "원격 B.1·B.3·B.4·B.6·B.7 ($sha)" \
+            remote_check_run "$REMOTE_CHECK" "$sha" fmt no-tasty-deps p2p-isolation lint check
+    done
+else
+    run_check B.1 'cargo fmt --all --check' bash scripts/check.sh fmt
+fi
 run_check B.2 '셸 자산 shellcheck' bash scripts/check.sh shell
-run_check B.3 'tasty 의존 없음' bash scripts/check.sh no-tasty-deps
-run_check B.4 'P2P 크레이트 격리' bash scripts/check.sh p2p-isolation
+if [ -z "$REMOTE_CHECK" ]; then
+    run_check B.3 'tasty 의존 없음' bash scripts/check.sh no-tasty-deps
+    run_check B.4 'P2P 크레이트 격리' bash scripts/check.sh p2p-isolation
+fi
 run_check B.5 '숨은 동작값 없음' bash scripts/check.sh no-hidden-constants
-run_check B.6 'cargo clippy --workspace --all-targets -- -D warnings' bash scripts/check.sh lint
-run_check B.7 'cargo check --workspace --all-targets --locked' bash scripts/check.sh check
+if [ -z "$REMOTE_CHECK" ]; then
+    run_check B.6 'cargo clippy --workspace --all-targets -- -D warnings' bash scripts/check.sh lint
+    run_check B.7 'cargo check --workspace --all-targets --locked' bash scripts/check.sh check
+fi
 run_check B.8 '모바일 대상 코드의 다른 프로그램 실행 없음' bash scripts/check.sh no-process-spawn
 
 printf '\npush 전 검사 결과 (총 %s초)\n' "$((SECONDS - STARTED))"

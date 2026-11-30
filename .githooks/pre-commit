@@ -44,8 +44,33 @@ fail() { red "  ✘ $*"; FAIL=1; }
 
 # ─
 # A.2  cargo fmt --check (커밋 대상에 .rs가 있을 때)
+# 로컬 설정 tasty-net.remoteCheck가 있으면 커밋 대상 트리를 ref 없는 임시 커밋 객체로 만들어 그 sha를
+# 원격 검사 명령에 넘긴다. 설정과 판정: docs/dev-guide/git-hooks.md#원격-검사
 check_cargo_fmt() {
+    local remote sha rc
     if [ -z "$STAGED_RS" ]; then return; fi
+    # shellcheck source=../scripts/lib/remote-check.sh
+    . scripts/lib/remote-check.sh
+    rc=0
+    remote=$(remote_check_command) || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        fail "[A.2 cargo fmt] 원격 검사 설정을 풀지 못해 판정하지 못했습니다. tasty-net.remoteCheck 설정을 확인해 주세요."
+        return
+    fi
+    if [ -n "$remote" ]; then
+        if ! sha=$(remote_check_staged_commit); then
+            fail "[A.2 cargo fmt] 커밋 대상으로 임시 커밋 객체를 만들지 못했습니다."
+            return
+        fi
+        rc=0
+        remote_check_run "$remote" "$sha" fmt || rc=$?
+        case "$rc" in
+            0) ;;
+            1) fail "[A.2 cargo fmt] (원격) 코드 형식이 맞지 않습니다. \`cargo fmt --all\` 실행 후 다시 git add해 주세요." ;;
+            *) fail "[A.2 cargo fmt] 원격 검사로 판정하지 못했습니다. 위 출력과 tasty-net.remoteCheck 설정을 확인해 주세요." ;;
+        esac
+        return
+    fi
     if ! bash scripts/check.sh fmt; then
         fail "[A.2 cargo fmt] 코드 형식이 맞지 않습니다. \`cargo fmt --all\` 실행 후 다시 git add해 주세요."
     fi
