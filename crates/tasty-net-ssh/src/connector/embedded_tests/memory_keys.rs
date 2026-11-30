@@ -701,6 +701,33 @@ fn entries_past_the_door(connector: &SshConnector, over: &SshTarget) -> Vec<&'st
                 .and_then(|t| t.refusal)
                 .is_some_and(|r| r.origin.as_deref() == Some("target")),
     );
+    // The system backend's own entry points, on a launcher whose program is not there: the
+    // count ends them before the refusal of the system backend would.
+    #[cfg(feature = "system-ssh")]
+    {
+        let launcher = SshLauncher::new(std::env::temp_dir().join("tasty-net-ssh-no-ssh"));
+        check(
+            "SshTunnel::establish",
+            matches!(crate::SshTunnel::establish(&launcher, over, 4100),
+                Err(TunnelError::Backend(e)) if too_many(&e)),
+        );
+        check(
+            "system discover_remote_port",
+            crate::discover_remote_port(
+                &launcher,
+                over,
+                crate::PortMode::Auto,
+                &config,
+                crate::decode_port,
+            )
+            .is_err_and(|e| e.config_refused().is_some_and(too_many)),
+        );
+        check(
+            "system detect_port_mode",
+            crate::detect_port_mode(&launcher, over, &config, crate::decode_port)
+                .is_err_and(|e| e.config_refused().is_some_and(too_many)),
+        );
+    }
     past
 }
 
