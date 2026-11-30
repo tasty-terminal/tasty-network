@@ -12,10 +12,13 @@ All crates share one workspace version and are not published to crates.io. Consu
 
 ### API
 
-Rust consumers of the other crates (Tasty included) have nothing to change: only `tasty-net-ffi` changed.
+Rust consumers that use only `tasty-net-transport` without P2P (Tasty included) have nothing to change for the first entry; the other entries change only `tasty-net-ffi`.
 
 Breaking changes, each with what a consumer changes:
 
+- `tasty-net-transport`: the P2P adapter is behind the new feature `p2p`, off by default ([transport](docs/design/transport.md#feature-p2p)).
+  Before: every build of `tasty-net-transport` depended on `tasty-net-p2p`, so every consumer got quinn, rustls and tokio, and quinn's `log` feature turned on the `log` feature of `tracing` for the whole build. After: without `p2p` the build has no `tasty-net-p2p`, quinn or rustls, and tracing's `log` feature is not turned on by them; tokio stays only when `embedded-ssh` is on, which brings it for the embedded SSH backend. These items are left out: `P2pTransport`, `P2pListener`, `P2pListenerConfig`, `P2pInbound`, the re-export `P2pCloseReason`, `ConnectError::P2p`, `HandshakeError::Closed`, `Cause::P2pConnect`, `Cause::P2p`, `Cause::P2pClosed`, `Phase::P2p`, `Via::Rendezvous`, `SettingValue::P2p`, `SettingSource::P2p`, `ConnectionInfo::attempt`, `ChannelControl::close_reason`, `Link::close_reason`, and `From<&P2pError> for P2pFailureKind`. The enums and `ConnectionInfo` are `#[non_exhaustive]`, so a `match` without the P2P names compiles in every build. Outside the P2P adapter module, items that carry no `tasty-net-p2p` type stay in every build: `TransportKind::P2p`, `DialAuth::P2p`, `PathKind::P2pUdp`, `EdgeTransport::P2pUdp`, `HandshakeError::PeerMismatch`, `ConnectError::SelfAttach`, `Cause::P2pUnavailable`, `P2pFailureKind`, `ConnectionInfo::p2p_id`, `accept_p2p_handshake`, and the `p2p.accept_queue_limit` setting key.
+  Change: a consumer that uses P2P turns on `features = ["p2p"]` for `tasty-net-transport`. A consumer that uses only SSH, the memory transport or handshake v2 changes nothing.
 - `tasty-net-ffi`: `TastyNet::new_with_ssh` takes a fifth argument, `local_network_check: Option<Arc<dyn LocalNetworkCheck>>`.
   Before: `new_with_ssh(config, ssh, peer_store, ssh_prompt)`. After: `new_with_ssh(config, ssh, peer_store, ssh_prompt, local_network_check)`.
   Change: Rust callers add `None`, or the app's check. Kotlin and Swift: the argument defaults to `null` / `nil`, so existing calls compile unchanged. A Swift function reference written with the four labels `newWithSsh(config:ssh:peerStore:sshPrompt:)` needs the fifth label.
@@ -69,9 +72,6 @@ Breaking changes, each with what a consumer changes:
   Change (Kotlin and Swift apps): an exhaustive `when` or `switch` over these types needs the new cases; the generated code has no catch-all, so later versions can add cases the same way.
 - `tasty-net-ffi`: `ConnectionRecord` has the new field `ssh: SshEntryRecord?`.
   Before: the record had no SSH entry. After: code that builds a `ConnectionRecord` passes the new field; code that only reads it needs no change.
-- `tasty-net-transport`: the P2P adapter is behind the new feature `p2p`, off by default ([transport](docs/design/transport.md#feature-p2p)).
-  Before: every build of `tasty-net-transport` depended on `tasty-net-p2p`, so every consumer got quinn, rustls and tokio, and quinn's `log` feature turned on the `log` feature of `tracing` for the whole build. After: without `p2p` the build has no `tasty-net-p2p`, quinn or rustls, and tracing's `log` feature is not turned on by them; tokio stays only when `embedded-ssh` is on, which brings it for the embedded SSH backend. These items are left out: `P2pTransport`, `P2pListener`, `P2pListenerConfig`, `P2pInbound`, the re-export `P2pCloseReason`, `ConnectError::P2p`, `HandshakeError::Closed`, `Cause::P2pConnect`, `Cause::P2p`, `Cause::P2pClosed`, `Phase::P2p`, `Via::Rendezvous`, `SettingValue::P2p`, `SettingSource::P2p`, `ConnectionInfo::attempt`, `ChannelControl::close_reason`, `Link::close_reason`, and `From<&P2pError> for P2pFailureKind`. The enums and `ConnectionInfo` are `#[non_exhaustive]`, so a `match` without the P2P names compiles in every build. Outside the P2P adapter module, items that carry no `tasty-net-p2p` type stay in every build: `TransportKind::P2p`, `DialAuth::P2p`, `PathKind::P2pUdp`, `EdgeTransport::P2pUdp`, `HandshakeError::PeerMismatch`, `ConnectError::SelfAttach`, `Cause::P2pUnavailable`, `P2pFailureKind`, `ConnectionInfo::p2p_id`, `accept_p2p_handshake`, and the `p2p.accept_queue_limit` setting key.
-  Change: a consumer that uses P2P turns on `features = ["p2p"]` for `tasty-net-transport`. A consumer that uses only SSH, the memory transport or handshake v2 changes nothing.
 
 Additions:
 
