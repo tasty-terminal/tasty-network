@@ -60,7 +60,7 @@
 
 ```bash
 rev=<Cargo.toml의 tasty-network rev>
-curl -fsSL -o check-mobile-deps.sh "https://raw.githubusercontent.com/zilhak/tasty-network/$rev/scripts/check-mobile-deps.sh"
+curl -fsSL -o check-mobile-deps.sh "https://raw.githubusercontent.com/tasty-terminal/tasty-network/$rev/scripts/check-mobile-deps.sh"
 bash check-mobile-deps.sh --manifest-path <앱 작업 공간>/Cargo.toml --app \
     --target aarch64-linux-android --target x86_64-linux-android \
     -p <앱 cdylib 크레이트> -- <배포 빌드의 feature 인자>

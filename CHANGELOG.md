@@ -4,6 +4,10 @@ One section per release tag. Each section has two parts: "Wire" lists changes to
 
 All crates share one workspace version and are not published to crates.io. Consumers depend on them through git with `rev` pinned to the commit of a tag.
 
+## Unreleased
+
+- The repository moved to `https://github.com/tasty-terminal/tasty-network`. Consumers change the `git` address of the dependency and keep the same `rev`. GitHub redirects the old address, but do not rely on the redirect.
+
 ## v0.1.0
 
 First release. Everything below is new.

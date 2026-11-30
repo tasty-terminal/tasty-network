@@ -13,7 +13,7 @@ edition = "2024"
 # rust-toolchain.toml.
 rust-version = "1.89"
 license = "MIT"
-repository = "https://github.com/zilhak/tasty-network"
+repository = "https://github.com/tasty-terminal/tasty-network"
 
 [workspace.lints.rust]
 # Unsafe operations inside an unsafe fn still need an explicit unsafe block.

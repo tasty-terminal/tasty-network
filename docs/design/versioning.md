@@ -17,8 +17,8 @@
 
 ## tasty가 쓰는 방식
 
-- git 의존 + `rev` 고정: `tasty-net-transport = { git = "https://github.com/zilhak/tasty-network", rev = "<태그가 가리키는 커밋 sha>" }`. 태그 이름은 옮겨질 수 있으므로 `rev`로 고정하고 옆 주석에 태그 이름을 적는다.
-- 로컬 개발은 Cargo의 `[patch."https://github.com/zilhak/tasty-network"]`로 이 레포 checkout 경로를 연결한다. 이 패치는 커밋하지 않는다(개인 `.cargo/config.toml` 등에 둔다).
+- git 의존 + `rev` 고정: `tasty-net-transport = { git = "https://github.com/tasty-terminal/tasty-network", rev = "<태그가 가리키는 커밋 sha>" }`. 태그 이름은 옮겨질 수 있으므로 `rev`로 고정하고 옆 주석에 태그 이름을 적는다.
+- 로컬 개발은 Cargo의 `[patch."https://github.com/tasty-terminal/tasty-network"]`로 이 레포 checkout 경로를 연결한다. 이 패치는 커밋하지 않는다(개인 `.cargo/config.toml` 등에 둔다).
 - tasty가 여러 크레이트를 쓰면 모두 같은 `rev`를 쓴다.
 
 ## 와이어 버전과 크레이트 버전

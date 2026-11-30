@@ -1,6 +1,6 @@
 # tasty-network
 
-[Tasty](https://github.com/zilhak/tasty)의 네트워크 라이브러리 레포다. 공개 레포다.
+[Tasty](https://github.com/tasty-terminal/tasty)의 네트워크 라이브러리 레포다. 공개 레포다.
 
 ## 역할
 
@@ -43,7 +43,7 @@
 
 ## Git 규칙
 
-- 커밋 형식과 단위는 tasty의 [커밋 컨벤션](https://github.com/zilhak/tasty/blob/develop/docs/dev-guide/commit-convention.md)을 따른다.
+- 커밋 형식과 단위는 tasty의 [커밋 컨벤션](https://github.com/tasty-terminal/tasty/blob/develop/docs/dev-guide/commit-convention.md)을 따른다.
 - 브랜치는 git-flow(`develop`·`release`·`main`)다. [브랜치](docs/dev-guide/branching.md)를 본다.
 - 새 clone에서 `bash scripts/dev-setup.sh`를 한 번 실행해 훅을 켠다. 훅별 검사는 [Git 훅](docs/dev-guide/git-hooks.md), CI 잡은 [CI](docs/dev-guide/ci.md)에 있다.
 - `--no-verify`를 쓰지 않는다. `core.hooksPath`를 바꾸는 등 훅을 끄는 다른 방법도 같다. 훅이 막으면 우회하지 말고 고치거나 보고한다.

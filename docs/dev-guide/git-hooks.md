@@ -20,7 +20,7 @@
 
 ## merge 커밋 판정
 
-허용하는 방향은 tasty [브랜치 전략](https://github.com/zilhak/tasty/blob/develop/docs/dev-guide/branching.md)의 "merge 커밋을 허용하는 경우"다. 판정 조건의 정본은 `scripts/lib/merge-policy.sh`의 `merge_commit_allowed`다(tasty와 같은 파일). CI는 merge 커밋을 보지 않는다.
+허용하는 방향은 tasty [브랜치 전략](https://github.com/tasty-terminal/tasty/blob/develop/docs/dev-guide/branching.md)의 "merge 커밋을 허용하는 경우"다. 판정 조건의 정본은 `scripts/lib/merge-policy.sh`의 `merge_commit_allowed`다(tasty와 같은 파일). CI는 merge 커밋을 보지 않는다.
 
 ## pre-push
 

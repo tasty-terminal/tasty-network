@@ -4,7 +4,7 @@
 
 ## 표기
 
-- `tasty:<경로>`는 [tasty](https://github.com/zilhak/tasty) 레포 커밋 698aa49e03 기준 경로다. 줄 번호도 같은 커밋 기준이다.
+- `tasty:<경로>`는 [tasty](https://github.com/tasty-terminal/tasty) 레포 커밋 698aa49e03 기준 경로다. 줄 번호도 같은 커밋 기준이다.
 - quinn·rustls 사실은 2026-11-27에 확인한 quinn 0.11.12·rustls 0.23.46 기준이다. 구현 때 고정하는 판으로 다시 확인한다([P2P](p2p.md#외부-의존과-고정)).
 
 ## 문서

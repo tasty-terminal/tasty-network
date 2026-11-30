@@ -1,6 +1,6 @@
 # 브랜치
 
-이 레포는 tasty와 같은 git-flow(`develop`·`release`·`main`)를 쓴다. 브랜치의 뜻, 작업 브랜치 반영(`git merge --ff-only`), release 승격, main과 태그, hotfix, merge 커밋을 허용하는 경우, CI 트리거는 tasty의 [브랜치 전략](https://github.com/zilhak/tasty/blob/develop/docs/dev-guide/branching.md)이 정본이고 이 레포에도 그대로 적용한다. 이 문서는 이 레포에서 다른 점만 적는다.
+이 레포는 tasty와 같은 git-flow(`develop`·`release`·`main`)를 쓴다. 브랜치의 뜻, 작업 브랜치 반영(`git merge --ff-only`), release 승격, main과 태그, hotfix, merge 커밋을 허용하는 경우, CI 트리거는 tasty의 [브랜치 전략](https://github.com/tasty-terminal/tasty/blob/develop/docs/dev-guide/branching.md)이 정본이고 이 레포에도 그대로 적용한다. 이 문서는 이 레포에서 다른 점만 적는다.
 
 ## tasty와 다른 점
 
