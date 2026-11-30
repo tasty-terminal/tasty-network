@@ -921,17 +921,19 @@ mod tests {
         let log = Arc::new(Log::default());
         let mut exec = exec_logged(&state, &log);
         let stdin = exec.stdin_handle();
-        let reader = std::thread::spawn(move || exec.next_event(None));
+        // The reader hands the exec back, so its drop (which closes the channel) comes after the
+        // log is read.
+        let reader = std::thread::spawn(move || (exec.next_event(None), exec));
         std::thread::sleep(Duration::from_millis(20));
         stdin.write(b"a").expect("write");
         stdin.close_stdin().expect("eof");
         assert!(!reader.is_finished());
         state.push(ExecStream::Stdout, b"out");
-        assert_eq!(
-            reader.join().expect("reader"),
-            Ok(Some(ExecEvent::Stdout(b"out".to_vec())))
-        );
+        let (event, exec) = reader.join().expect("reader");
+        assert_eq!(event, Ok(Some(ExecEvent::Stdout(b"out".to_vec()))));
         assert_eq!(log.calls(), ["write a", "wrote a", "eof"]);
+        drop(exec);
+        assert_eq!(log.calls(), ["write a", "wrote a", "eof", "close"]);
     }
 
     #[test]
