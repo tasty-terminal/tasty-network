@@ -4,7 +4,7 @@ One section per release tag. Each section has two parts: "Wire" lists changes to
 
 All crates share one workspace version and are not published to crates.io. Consumers depend on them through git with `rev` pinned to the commit of a tag.
 
-## Unreleased
+## v0.3.0
 
 ### Wire
 
