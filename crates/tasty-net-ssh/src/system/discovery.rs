@@ -658,6 +658,8 @@ impl RemoteRun for SystemRun<'_> {
         what: &str,
         limits: Limits,
     ) -> Result<String, PortDiscoveryError> {
+        crate::backend::system_refusal(self.target)
+            .map_err(|e| PortDiscoveryError::refused(what, e))?;
         // The session type check comes out of the step's budget.
         let started = Instant::now();
         let forced = command_forced(self.launcher, budget, ForcedStdin::Null);
@@ -687,6 +689,7 @@ pub fn discover_remote_port<T, E>(
     config: &PortDiscoveryConfig,
     decode: impl Fn(&str) -> Result<T, E>,
 ) -> Result<T, PortDiscoveryError> {
+    crate::discovery::counted(target)?;
     let runner = SystemRun { launcher, target };
     let probe = Probe::new(&runner, launcher.settings(), target, config);
     crate::discovery::discover(&probe, mode, &decode)
@@ -703,6 +706,7 @@ pub fn detect_port_mode<T, E>(
     config: &PortDiscoveryConfig,
     decode: impl Fn(&str) -> Result<T, E>,
 ) -> Result<PortMode, PortDiscoveryError> {
+    crate::discovery::counted(target)?;
     let runner = SystemRun { launcher, target };
     let probe = Probe::new(&runner, launcher.settings(), target, config);
     crate::discovery::detect(&probe, &decode)

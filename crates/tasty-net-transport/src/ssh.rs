@@ -409,11 +409,8 @@ impl SshTransport {
         target: &SshTarget,
         entry: Option<&EntryRef>,
     ) -> Result<SelectedBackend, ConnectError> {
-        let chosen = self.connector.select(target);
-        let shown = match &chosen {
-            Ok(selected) => Some(selected.clone()),
-            Err(error) => error.selection(),
-        };
+        // A refused target still shows the backend and program the settings chose.
+        let (chosen, shown) = self.connector.select_shown(target);
         if let (Some(entry), Some(backend)) = (entry, shown) {
             entry.update(|info| {
                 info.ssh = Some(SshEntryInfo {

@@ -158,6 +158,7 @@ impl SshTunnel {
         remote_port: u16,
         sink: impl Fn() -> W + Send + Sync + 'static,
     ) -> Result<Self, TunnelError> {
+        crate::backend::system_refusal(target).map_err(TunnelError::Backend)?;
         let sink = Arc::new(sink);
         let first = {
             let sink = Arc::clone(&sink);

@@ -33,7 +33,8 @@
 //! | [`tunnel_drop_totals`] | hosts that measure the time spent releasing tunnels |
 //! | [`ListenerVerdict`] ([`SshTunnel::listener_verdict`]) · [`RemoteListenerAbsent`] · [`connection_closed_error`] · [`is_dropped_connection`] | consumers that classify a channel's failure behind a tunnel (one verdict per channel, taken before opening it) |
 //! | [`SshConnector`] · [`Discovered`] | consumers that let `ssh.backend` choose the backend of each attempt and open port discovery and tunnels over it |
-//! | [`SelectedBackend`] · [`SshBackendKind`] · [`BackendReason`] · [`SshBackendError`] · [`find_program`] · [`BackendChoice`] | consumers that show which backend an attempt used and why |
+//! | [`SelectedBackend`] · [`SshBackendKind`] · [`BackendReason`] · [`SshBackendError`] · [`UnavailableReason`] · [`find_program`] · [`BackendChoice`] | consumers that show which backend an attempt used and why |
+//! | [`MemoryKey`] · [`KeyFingerprint`] · [`MemoryKeyError`] ([`SshTarget::memory_keys`]) | applications that give a target its private keys as bytes (the embedded backend) |
 //! | [`EffectiveTarget`] · [`TunnelError::TargetMismatch`] | the check that port discovery and the tunnel reach the same target |
 //! | [`SshInspection`] ([`SshConnector::inspect`]) · [`SshPurpose`] · [`InspectedSetting`] · [`ResolverState`] · [`ConfigNote`] · [`ResolvedTarget`] · [`TargetInspection`] and their parts | the settings query |
 //! | [`SshConnector::resolve`] · [`SshTunnel::resolved`] · [`SshTunnel::config_notes`] | the connection info of the embedded backend (the resolution and the directives it did not apply) |
@@ -72,7 +73,7 @@ mod tunnel;
 
 pub use backend::{
     BackendReason, EffectiveTarget, HostKeyReason, HostKeyRefusal, SelectedBackend,
-    SshBackendError, SshBackendKind, find_program,
+    SshBackendError, SshBackendKind, UnavailableReason, find_program,
 };
 pub use backoff::Backoff;
 pub use cancel::{SshCancel, SshCancelScope};

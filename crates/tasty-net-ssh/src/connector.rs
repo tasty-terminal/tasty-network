@@ -70,14 +70,29 @@ impl fmt::Debug for SshConnector {
     }
 }
 
+/// [`SshConnector::select_shown`]'s answer.
+type Shown = (
+    Result<SelectedBackend, SshBackendError>,
+    Option<SelectedBackend>,
+);
+
 /// The settings query's answer when no resolver can say more.
+/// The choice to show beside `choice`: the chosen backend, or the one its refusal carries.
+fn shown(choice: &Result<SelectedBackend, SshBackendError>) -> Option<SelectedBackend> {
+    match choice {
+        Ok(selected) => Some(selected.clone()),
+        Err(e) => e.selection(),
+    }
+}
+
 fn empty_inspection(
     settings: Vec<InspectedSetting>,
-    backend: Result<SelectedBackend, SshBackendError>,
+    (backend, shown_backend): Shown,
 ) -> SshInspection {
     SshInspection {
         settings,
         backend,
+        shown_backend,
         resolver: ResolverState::NotBuilt,
         files: Vec::new(),
         file_notes: Vec::new(),
@@ -185,8 +200,54 @@ impl SshConnector {
     /// The backend an attempt for `target` would use now, and why. It looks at files only: no
     /// connection, no other program. Each attempt chooses once; its port discovery and its
     /// tunnel use that choice. `auto` falls back to the embedded backend only when the system
-    /// program file is not found, and only in a build that has both.
-    pub fn select(&self, _target: &SshTarget) -> Result<SelectedBackend, SshBackendError> {
+    /// program file is not found, and only in a build that has both. A target with memory keys
+    /// on the system backend ends with [`SshBackendError::BackendUnavailable`], without falling
+    /// back: `ssh.backend = system` refuses it before the program is looked for, `auto` once
+    /// the program is found. A target with more memory keys than `ssh` takes identities
+    /// ([`tasty_net_ssh_config::options::MAX_IDENTITY_FILES`]) ends here, before anything
+    /// else, with the refusal its resolution would give: every entry point that takes a
+    /// target counts its memory keys first, before a file is read, a backend is chosen or the
+    /// target is cloned (docs/design/ssh-backends.md "메모리 키").
+    pub fn select(&self, target: &SshTarget) -> Result<SelectedBackend, SshBackendError> {
+        crate::memory_key::count_limit(target)?;
+        self.decide(target, false).0
+    }
+
+    /// [`Self::select`], with the choice to show beside its result: the chosen backend, or,
+    /// when the target is refused, the backend and program (or the files looked at) the
+    /// settings choose without the target. The settings query
+    /// ([`SshInspection::shown_backend`]) and the connection list of `tasty-net-transport`
+    /// show it. The program is looked for once, so the choice shown is the one the refusal
+    /// was made at.
+    pub fn select_shown(&self, target: &SshTarget) -> Shown {
+        if let Err(e) = crate::memory_key::count_limit(target) {
+            return (Err(e), shown(&self.choice()));
+        }
+        self.decide(target, true)
+    }
+
+    /// The choice for `target`, whose memory keys were counted, and, with `show` (or whenever
+    /// the program is looked for), the choice to show. The refusal that needs no program comes
+    /// first: `select` alone does not look for it then.
+    fn decide(&self, target: &SshTarget, show: bool) -> Shown {
+        if self.settings.backend() == BackendChoice::System
+            && let Err(e) = crate::backend::system_refusal(target)
+        {
+            return (Err(e), if show { shown(&self.choice()) } else { None });
+        }
+        let choice = self.choice();
+        let to_show = shown(&choice);
+        let selected = choice.and_then(|selected| {
+            if selected.backend == Some(SshBackendKind::System) {
+                crate::backend::system_refusal(target)?;
+            }
+            Ok(selected)
+        });
+        (selected, to_show)
+    }
+
+    /// The backend the settings choose, whatever the target.
+    fn choice(&self) -> Result<SelectedBackend, SshBackendError> {
         match self.settings.backend() {
             BackendChoice::Auto => self.select_auto(),
             BackendChoice::System => self.select_system(BackendReason::Configured),
@@ -262,6 +323,7 @@ impl SshConnector {
         target: &SshTarget,
         purpose: &SshPurpose,
     ) -> Result<Option<(ResolvedTarget, Vec<ConfigNote>)>, SshBackendError> {
+        crate::memory_key::count_limit(target)?;
         #[cfg(feature = "embedded-ssh")]
         if selected.backend == Some(SshBackendKind::Embedded) {
             let ctx = self.embedded_ctx();
@@ -290,6 +352,7 @@ impl SshConnector {
         config: &PortDiscoveryConfig,
         decode: impl Fn(&str) -> Result<T, E>,
     ) -> Result<Discovered<T>, PortDiscoveryError> {
+        crate::discovery::counted(target)?;
         let run = |runner: &dyn crate::discovery::RemoteRun| {
             let recording = crate::discovery::Recording {
                 inner: runner,
@@ -334,6 +397,7 @@ impl SshConnector {
         config: &PortDiscoveryConfig,
         decode: impl Fn(&str) -> Result<T, E>,
     ) -> Result<PortMode, PortDiscoveryError> {
+        crate::discovery::counted(target)?;
         let run = |runner: &dyn crate::discovery::RemoteRun| {
             let probe = crate::discovery::Probe::new(runner, &self.settings, target, config);
             crate::discovery::detect(&probe, &decode)
@@ -366,10 +430,13 @@ impl SshConnector {
         target: &SshTarget,
         discovered: &Discovered<T>,
     ) -> Result<Option<EffectiveTarget>, SshBackendError> {
+        crate::memory_key::count_limit(target)?;
         #[cfg(feature = "system-ssh")]
         if let (Some(SshBackendKind::System), Some(program)) =
             (selected.backend, selected.program())
         {
+            // Before the options are made: asking the program's version starts an `ssh` too.
+            crate::backend::system_refusal(target)?;
             let launcher = self.launcher.with_program(program);
             let argv: Vec<&str> = discovered.remote_argv.iter().map(String::as_str).collect();
             // The discovery child's own options, its session type included.
@@ -411,6 +478,7 @@ impl SshConnector {
         remote_port: u16,
         expected: Option<&EffectiveTarget>,
     ) -> Result<SshTunnel, TunnelError> {
+        crate::memory_key::count_limit(target).map_err(TunnelError::Backend)?;
         match (selected.backend, selected.program()) {
             #[cfg(feature = "system-ssh")]
             (Some(SshBackendKind::System), Some(program)) => {
@@ -499,10 +567,11 @@ impl SshConnector {
         command: &str,
         options: ExecOptions,
     ) -> Result<SshExec, ExecError> {
+        crate::memory_key::count_limit(target)?;
         if command.is_empty() {
             return Err(ExecError::EmptyCommand);
         }
-        let selected = self.select(target)?;
+        let selected = self.decide(target, false).0?;
         match (selected.backend, selected.program()) {
             #[cfg(feature = "system-ssh")]
             (Some(SshBackendKind::System), Some(program)) => crate::system::exec::exec(
@@ -538,7 +607,8 @@ impl SshConnector {
     /// cancels it.
     #[cfg(feature = "embedded-ssh")]
     pub fn sftp(&self, target: &SshTarget) -> Result<crate::SftpClient, crate::SftpError> {
-        let selected = self.select(target)?;
+        crate::memory_key::count_limit(target)?;
+        let selected = self.decide(target, false).0?;
         match (selected.backend, selected.program()) {
             #[cfg(feature = "system-ssh")]
             (Some(SshBackendKind::System), Some(program)) => crate::system::sftp::sftp(
@@ -561,7 +631,12 @@ impl SshConnector {
     /// It does not connect and runs no other program.
     pub fn inspect(&self, target: Option<&SshTarget>, purpose: SshPurpose) -> SshInspection {
         let settings = inspected_settings(&self.settings);
-        let backend = self.select(&target.cloned().unwrap_or_default());
+        let none = SshTarget::default();
+        let chosen_for = target.unwrap_or(&none);
+        if let Err(e) = crate::memory_key::count_limit(chosen_for) {
+            return self.counted_out(settings, e);
+        }
+        let backend = self.decide(chosen_for, true);
         #[cfg(feature = "embedded-ssh")]
         {
             self.inspect_embedded(settings, backend, target, &purpose)
@@ -573,17 +648,40 @@ impl SshConnector {
         }
     }
 
+    /// The settings query of a target refused at the door of its memory keys: nothing is
+    /// resolved and no file is read.
+    fn counted_out(
+        &self,
+        settings: Vec<InspectedSetting>,
+        refused: SshBackendError,
+    ) -> SshInspection {
+        let mut inspection =
+            empty_inspection(settings, (Err(refused.clone()), shown(&self.choice())));
+        #[cfg(feature = "embedded-ssh")]
+        {
+            inspection.resolver = ResolverState::EmbeddedPreview;
+        }
+        if let SshBackendError::ConfigRefused { refusal, notes } = refused {
+            inspection.target = Some(crate::inspect::TargetInspection {
+                resolved: None,
+                notes,
+                refusal: Some(*refusal),
+            });
+        }
+        inspection
+    }
+
     #[cfg(feature = "embedded-ssh")]
     fn inspect_embedded(
         &self,
         settings: Vec<InspectedSetting>,
-        backend: Result<SelectedBackend, SshBackendError>,
+        backend: Shown,
         target: Option<&SshTarget>,
         purpose: &SshPurpose,
     ) -> SshInspection {
         use crate::embedded::resolve;
         use crate::inspect::{NoteClass, TargetInspection};
-        let resolver = match &backend {
+        let resolver = match &backend.0 {
             Ok(SelectedBackend {
                 backend: Some(SshBackendKind::Embedded),
                 ..
@@ -611,22 +709,7 @@ impl SshConnector {
             inspection.files = resolve::file_reports(&set, None);
             return inspection;
         };
-        let (keyless, keys) = match resolve::Keyless::split(target) {
-            Ok(split) => split,
-            Err(e) => {
-                let mut inspection = empty_inspection(settings, backend);
-                inspection.resolver = resolver;
-                inspection.files = resolve::file_reports(&set, None);
-                if let SshBackendError::ConfigRefused { refusal, notes } = e {
-                    inspection.target = Some(TargetInspection {
-                        resolved: None,
-                        notes,
-                        refusal: Some(*refusal),
-                    });
-                }
-                return inspection;
-            }
-        };
+        let (keyless, keys) = resolve::Keyless::split(target);
         let (dest, chain) = resolve::inspect(
             &set,
             &self.settings,
@@ -667,7 +750,8 @@ impl SshConnector {
             notes.into_iter().partition(file_level);
         SshInspection {
             settings,
-            backend,
+            backend: backend.0,
+            shown_backend: backend.1,
             resolver,
             files: resolve::file_reports(&set, dest.refusal.as_ref()),
             file_notes,

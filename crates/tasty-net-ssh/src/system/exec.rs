@@ -46,6 +46,7 @@ fn exec_with(
     options: ExecOptions,
     open_pipes: impl FnOnce(Duration) -> io::Result<OutputPipes>,
 ) -> Result<SshExec, ExecError> {
+    crate::backend::system_refusal(target)?;
     let ExecOptions {
         env,
         close_stdin,

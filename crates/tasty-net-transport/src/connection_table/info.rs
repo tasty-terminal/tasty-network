@@ -169,8 +169,9 @@ pub enum Cause {
     /// No SSH backend could be chosen (no OpenSSH client file, and no embedded backend that
     /// `auto` falls back to). The next attempt chooses again.
     SshBackendUnavailable,
-    /// The embedded backend's resolution of the target refused it, before anything reached
-    /// the network. The same configuration gives the same result.
+    /// The target was refused before anything reached the network: the embedded backend's
+    /// resolution refused it, or the chosen backend cannot serve it (a target with memory keys
+    /// on the system backend). The same configuration gives the same result.
     SshConfigRefused,
     /// Port discovery and the tunnel would reach different targets; no token was sent. The
     /// same configuration gives the same result.
@@ -361,7 +362,8 @@ impl Cause {
                 Self::SshBackendUnavailable
             }
             // The transport gives `Backend` only for the choice and the resolution before
-            // connecting: the other errors are a refused resolution or a missing user.
+            // connecting: the other errors are a refused resolution, a missing user or a
+            // backend that cannot serve the target.
             #[cfg(feature = "ssh")]
             ConnectError::Backend(_) => Self::SshConfigRefused,
             #[cfg(feature = "ssh")]

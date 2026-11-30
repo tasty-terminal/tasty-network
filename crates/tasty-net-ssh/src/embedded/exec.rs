@@ -56,7 +56,7 @@ pub(crate) fn exec(
     // The configuration files are read on a blocking thread under the deadline and the
     // cancel: a file that does not answer stops neither, and holds no runtime worker.
     // The memory keys stay here: the blocking read gets their number only.
-    let (dest, keys) = Keyless::split(target)?;
+    let (dest, keys) = Keyless::split(target);
     let runtime = ctx.shared.runtime(ctx.settings)?;
     let (settings, verify, line) = (ctx.settings.clone(), ctx.verify, command.to_string());
     let watch = cancel.clone();

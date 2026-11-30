@@ -129,6 +129,7 @@ impl SshTunnel {
         target: &SshTarget,
         remote_port: u16,
     ) -> Result<Self, TunnelError> {
+        crate::memory_key::count_limit(target).map_err(TunnelError::Backend)?;
         let tunnel = crate::system::tunnel::SshTunnel::establish(launcher, target, remote_port)?;
         Ok(Self::system(
             tunnel,

@@ -147,6 +147,8 @@ fn sftp_with(
     backend: SelectedBackend,
     open_pipes: impl FnOnce(Duration) -> io::Result<OutputPipes>,
 ) -> Result<SftpClient, SftpError> {
+    // Before the session type check, which starts an `ssh` too (as `exec_with`).
+    crate::backend::system_refusal(target)?;
     let cancel = current_cancel();
     let cancelled =
         |cancel: &Option<SshCancel>| cancel.as_ref().is_some_and(SshCancel::is_cancelled);

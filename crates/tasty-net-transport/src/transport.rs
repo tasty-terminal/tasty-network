@@ -205,7 +205,8 @@ pub enum ConnectError {
     /// The SSH tunnel did not come up.
     #[cfg(feature = "ssh")]
     Tunnel(TunnelError),
-    /// No SSH backend was chosen ([`SshBackendError::NotFound`]), or the embedded backend's
+    /// No SSH backend was chosen ([`SshBackendError::NotFound`]), the chosen one cannot serve
+    /// the target ([`SshBackendError::BackendUnavailable`]), or the embedded backend's
     /// resolution refused the target ([`SshBackendError::ConfigRefused`]); nothing reached the
     /// network.
     #[cfg(feature = "ssh")]
@@ -243,8 +244,8 @@ impl ConnectError {
             #[cfg(feature = "ssh")]
             Self::TargetMismatch { .. } => false,
             // Only a backend not found may change: OpenSSH may be installed before the next
-            // attempt, which chooses again. A refused resolution or a missing user stays until
-            // the configuration changes.
+            // attempt, which chooses again. A refused resolution, a missing user or a backend
+            // that cannot serve the target stays until the configuration changes.
             #[cfg(feature = "ssh")]
             Self::Backend(error) => matches!(error, SshBackendError::NotFound { .. }),
             Self::P2p(error) => match error {

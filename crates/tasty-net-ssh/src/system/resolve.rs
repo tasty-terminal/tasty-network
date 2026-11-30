@@ -17,6 +17,8 @@ pub(crate) fn effective_target(
     cmd: Command,
     purpose: &'static str,
 ) -> Result<EffectiveTarget, SshBackendError> {
+    // `ssh -G` cannot see memory keys either: refuse before the child starts.
+    crate::backend::system_refusal(target)?;
     let settings = launcher.settings();
     let limits = Limits::new(settings, target);
     let what = format!("ssh -G ({purpose})");

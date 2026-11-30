@@ -290,19 +290,19 @@ pub(crate) struct Keyless {
 }
 
 impl Keyless {
-    /// Takes the memory keys out of `target`, after the door of their number
-    /// ([`crate::memory_key::count_limit`]).
-    pub(crate) fn split(target: &SshTarget) -> Result<(Self, Vec<MemoryKey>), SshBackendError> {
-        crate::memory_key::count_limit(target)?;
+    /// Takes the memory keys out of `target`. Their number passed the door of the entry point
+    /// already ([`crate::memory_key::count_limit`]); the resolution counts them again with the
+    /// identity files.
+    pub(crate) fn split(target: &SshTarget) -> (Self, Vec<MemoryKey>) {
         let mut keyless = target.clone();
         let keys = std::mem::take(&mut keyless.memory_keys);
-        Ok((
+        (
             Self {
                 target: keyless,
                 memory_identities: keys.len(),
             },
             keys,
-        ))
+        )
     }
 }
 
@@ -322,7 +322,7 @@ pub(crate) fn resolve_chain(
     purpose: Purpose<'_>,
     verify: bool,
 ) -> Result<Chain, SshBackendError> {
-    let (keyless, keys) = Keyless::split(target)?;
+    let (keyless, keys) = Keyless::split(target);
     resolve_keyless(set, settings, &keyless, purpose, verify).map(|chain| chain.with_keys(keys))
 }
 

@@ -292,6 +292,11 @@ pub struct SshInspection {
     pub settings: Vec<InspectedSetting>,
     /// The backend choice for the target (or, without one, for the launcher's program).
     pub backend: Result<SelectedBackend, SshBackendError>,
+    /// The choice to show ([`crate::SshConnector::select_shown`]): the chosen backend, or
+    /// for a refused target the one the settings choose without it (a target with memory
+    /// keys refused by the system backend shows that backend and its program), or the files
+    /// looked at when no program was found.
+    pub shown_backend: Option<SelectedBackend>,
     /// Which resolver the diagnostics below come from.
     pub resolver: ResolverState,
     /// The configuration files read (empty without a resolver).

@@ -163,8 +163,9 @@ impl fmt::Debug for MemoryKey {
 /// The door of a target's memory keys, before they are resolved, cloned or shown: more
 /// than `ssh` takes identities (`SSH_MAX_IDENTITY_FILES`, a memory key counts as a `-i`
 /// file) end here with the refusal the resolution gives for the same target
-/// (`tasty-net-ssh-config` `CommandLine::MemoryIdentity`).
-#[cfg(feature = "embedded-ssh")]
+/// (`tasty-net-ssh-config` `CommandLine::MemoryIdentity`). Each public entry point that takes
+/// a target passes it once, as its first step: before a configuration file is read, a backend
+/// is chosen or the target is cloned.
 pub(crate) fn count_limit(target: &crate::SshTarget) -> Result<(), crate::SshBackendError> {
     let max = tasty_net_ssh_config::options::MAX_IDENTITY_FILES;
     if target.memory_keys.len() <= max {

@@ -277,6 +277,13 @@ pub struct PortDiscoveryError {
     pub(crate) refusal: Option<Box<SshBackendError>>,
 }
 
+/// The door of the memory keys ([`crate::memory_key::count_limit`]) for the port discovery
+/// entry points: a refusal is the discovery's, and stops it as a refused resolution does.
+pub(crate) fn counted(target: &SshTarget) -> Result<(), PortDiscoveryError> {
+    crate::memory_key::count_limit(target)
+        .map_err(|e| PortDiscoveryError::refused("port discovery", e))
+}
+
 impl PortDiscoveryError {
     pub(crate) fn new(kind: PortDiscoveryFailureKind, detail: impl Into<String>) -> Self {
         let detail = detail.into();
@@ -289,10 +296,10 @@ impl PortDiscoveryError {
         }
     }
 
-    /// The error of a lookup whose configuration resolution refused the target: `refusal` is
-    /// the [`SshBackendError::ConfigRefused`]. Its kind is a failed connection, and no other
-    /// step or mode runs after it (the same configuration refuses them too).
-    #[cfg(feature = "embedded-ssh")]
+    /// The error of a lookup whose configuration resolution refused the target, or whose
+    /// backend cannot serve it: `refusal` is the [`SshBackendError::ConfigRefused`] or
+    /// [`SshBackendError::BackendUnavailable`]. Its kind is a failed connection, and no other
+    /// step or mode runs after it (the same configuration and backend refuse them too).
     pub(crate) fn refused(what: &str, refusal: SshBackendError) -> Self {
         let mut error = Self::new(
             PortDiscoveryFailureKind::SshConnectionFailed,
@@ -324,8 +331,9 @@ impl PortDiscoveryError {
     /// The configuration refusal that ended the lookup before it reached the network: the
     /// embedded backend's resolution for port discovery (`Match command`, `Match sessiontype`
     /// included) refused the target ([`SshBackendError::ConfigRefused`], with the refused
-    /// directive and the notes). The same configuration refuses again, so a caller does not
-    /// retry it.
+    /// directive and the notes), or the chosen backend cannot serve the target
+    /// ([`SshBackendError::BackendUnavailable`]). The same configuration refuses again, so a
+    /// caller does not retry it.
     pub fn config_refused(&self) -> Option<&SshBackendError> {
         self.refusal.as_deref()
     }

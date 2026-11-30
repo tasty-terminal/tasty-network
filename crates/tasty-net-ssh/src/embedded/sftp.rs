@@ -48,7 +48,7 @@ pub(crate) fn sftp(
     let poll = ctx.settings.poll_max();
     // The configuration files are read on a blocking thread under the cancel, as for exec.
     // The memory keys stay here: the blocking read gets their number only.
-    let (dest, keys) = Keyless::split(target)?;
+    let (dest, keys) = Keyless::split(target);
     let runtime = ctx.shared.runtime(ctx.settings)?;
     let (settings, verify) = (ctx.settings.clone(), ctx.verify);
     let watch = cancel.clone();

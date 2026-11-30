@@ -91,7 +91,7 @@ impl RemoteRun for EmbeddedRun<'_> {
         // The configuration files are read on a blocking thread under the budget and the
         // cancel: a file that does not answer stops neither, and holds no runtime worker.
         // The memory keys stay here: the blocking read gets their number only.
-        let (target, keys) = Keyless::split(self.target).map_err(failed)?;
+        let (target, keys) = Keyless::split(self.target);
         let runtime = self.ctx.shared.runtime(self.ctx.settings).map_err(failed)?;
         let (settings, verify) = (self.ctx.settings.clone(), self.ctx.verify);
         let line = command.clone();

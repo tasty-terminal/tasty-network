@@ -131,6 +131,45 @@ impl SelectedBackend {
     }
 }
 
+/// Why the chosen backend cannot serve a target
+/// ([`SshBackendError::BackendUnavailable`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum UnavailableReason {
+    /// The target has memory keys ([`crate::SshTarget::memory_keys`]). The system backend
+    /// would have to write them to a file for `ssh`, which it does not do.
+    MemoryKey,
+}
+
+impl UnavailableReason {
+    /// `memory_key`.
+    pub fn name(self) -> &'static str {
+        match self {
+            UnavailableReason::MemoryKey => "memory_key",
+        }
+    }
+}
+
+impl fmt::Display for UnavailableReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// The rule of the system backend for a target, checked before it runs anything for the
+/// target: a target with memory keys is refused, and nothing falls back to another backend
+/// (docs/design/ssh-backends.md "android 요구의 자리" #2).
+pub(crate) fn system_refusal(target: &crate::SshTarget) -> Result<(), SshBackendError> {
+    if target.memory_keys.is_empty() {
+        Ok(())
+    } else {
+        Err(SshBackendError::BackendUnavailable {
+            backend: SshBackendKind::System,
+            reason: UnavailableReason::MemoryKey,
+        })
+    }
+}
+
 /// Why an SSH operation did not reach the network through a backend.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -140,6 +179,15 @@ pub enum SshBackendError {
     NotFound {
         /// The files looked at, in order.
         searched: Vec<PathBuf>,
+    },
+    /// The backend chosen for the target cannot serve it, so nothing started: the system
+    /// backend and a target with memory keys ([`UnavailableReason::MemoryKey`]). `auto` does not
+    /// switch to the other backend for it; the consumer chooses `ssh.backend = embedded`.
+    BackendUnavailable {
+        /// The backend that was chosen.
+        backend: SshBackendKind,
+        /// Why it cannot serve the target.
+        reason: UnavailableReason,
     },
     /// The effective target of one purpose could not be read (the system backend's `ssh -G`
     /// failed), so the port discovery and the tunnel cannot be compared. The attempt stops
@@ -318,6 +366,12 @@ impl fmt::Display for SshBackendError {
                 }
                 f.write_str(".")
             }
+            SshBackendError::BackendUnavailable { backend, reason } => match reason {
+                UnavailableReason::MemoryKey => write!(
+                    f,
+                    "The {backend} SSH backend cannot use the memory keys of this target; the embedded backend can."
+                ),
+            },
             SshBackendError::TargetUnresolved { purpose, detail } => write!(
                 f,
                 "Could not read the effective SSH target of the {purpose}: {detail}"
