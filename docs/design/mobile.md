@@ -361,7 +361,7 @@ director 추천(2856)은 바인딩 크레이트를 이 레포 안 `tasty-net-ffi
 - 메모리 키의 지우기: Rust가 받은 값(키 텍스트와 passphrase, 최상위 `String`이라 전달 버퍼를 복사 없이 넘겨받는다)은 코어가 곧바로 지운다. Kotlin 쪽 원래 값, 문자열 인코딩의 임시 버퍼, 의존 안의 사본([SSH 백엔드](ssh-backends.md#공개-api-tasty-net-ssh)의 메모리 키 한계)은 지우지 못한다. 풀린 키의 수명은 넷이다: (1) 앱이 쥔 `SshKey` 핸들(Kotlin `close()`가 놓는다. 키 목록이 든 `SshTargetInput`을 `destroy()`·`use {}`로 닫으면 목록 안의 `SshKey`도 닫히므로, 같은 키를 다른 곳에서 쓰려면 그 레코드를 닫지 않는다), (2) 등록이 쥔 참조(`remove_ssh_target`·같은 별명의 `set_ssh_target`·`shutdown`이 놓는다), (3) 진행 중인 인증(호출이 끝나면 놓는다. 취소된 인증은 russh 세션 작업이 연결을 정리할 때까지 쥘 수 있다), (4) 인증을 마친 세션은 키를 쥐지 않는다. 셋이 모두 놓으면 코어가 키를 지운다. 비밀이 지나가는 FFI 타입의 `Debug`는 손으로 쓴다.
 - 연결 토큰과 bulk 자격은 코어가 정확히 가리는 경로를 거친 진단만 싣는다. 성공 데이터(프레임 payload, request의 성공 결과, exec 출력, SFTP로 읽은 내용)와 원격이 보낸 진단 글(`stderr_tail`, SFTP 상태 메시지)은 그대로 넘긴다.
 - 앱이 준 글(`ssh.overrides`, 글 설정, 설정 파일 내용이 실리는 `ConfigRefused.refusal.message`)은 준 그대로 보인다. 그 안에 비밀을 넣지 않는 것은 앱의 몫이다.
-- FFI는 로그를 찍지 않는다. 끝까지 가는 시험은 `tracing`과 `log`를 TRACE로 잡고 표시 문자열이 기록에 없는지 함께 본다(`the_app_answers_a_password_and_keyboard_interactive_rounds`, `attach_and_request_run_over_ssh_with_each_alias_discovery`).
+- FFI는 로그를 찍지 않는다. 끝까지 가는 시험은 `tracing`과 `log`를 TRACE로 잡고 표시 문자열이 기록에 없는지 함께 본다(`the_app_answers_a_password_and_keyboard_interactive_rounds`, `attach_and_request_run_over_ssh_with_each_alias_discovery`). attach 시험은 연결 토큰(과 틀린 토큰)의 hex와 바이트 글을 찾는다. bulk 자격은 상대 `demo-server`가 만든 무작위 값이고 어느 API도 시험에 주지 않아 끝까지 가는 시험이 찾지 못한다. 알려진 자격을 쓰는 FFI 단위 시험(`a_secret_the_peer_names_as_a_capability_is_not_in_the_link_debug`)이 링크 `Debug`에서 본다.
 
 ### FFI 설정값
 

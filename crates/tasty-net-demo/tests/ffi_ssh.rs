@@ -676,10 +676,13 @@ fn token_of(record: &Path) -> String {
     value["token"].as_str().expect("the token").to_string()
 }
 
-/// E5, E6, E7, S3: attach and request over SSH to the scene's `demo-server`, each alias with
-/// its own discovery; exec and the tunnel share one session; the token shows nowhere.
+/// E5, E6, E7, S3, S4: attach and request over SSH to the scene's `demo-server`, each alias
+/// with its own discovery; exec and the tunnel share one session; the token shows nowhere, the
+/// TRACE log included. The bulk credential is the `demo-server`'s random value and no API gives
+/// it to the test, so this test cannot look for it.
 #[test]
 fn attach_and_request_run_over_ssh_with_each_alias_discovery() {
+    let _logs = logs();
     let _one = one_at_a_time();
     let mut scene = Scene::new();
     let (server, ready) = scene.start_server();
@@ -793,11 +796,29 @@ fn attach_and_request_run_over_ssh_with_each_alias_discovery() {
     let all = shown(&net, &[format!("{refused}\n{refused:?}")]);
     assert!(!all.contains(&token), "the token shows");
     assert!(!all.contains(&flipped), "the wrong token shows");
+    // Nor in the TRACE log (S4).
+    let logged = logs().lock().unwrap().clone();
+    assert!(!logged.is_empty(), "nothing was logged at TRACE");
+    assert!(!logged.contains(&token), "the token is logged");
+    assert!(!logged.contains(&flipped), "the wrong token is logged");
+    for bytes in [bytes_of(&token), bytes_of(&flipped)] {
+        assert!(!all.contains(&bytes), "a token's bytes show");
+        assert!(!logged.contains(&bytes), "a token's bytes are logged");
+    }
 
     drop((held, link, bulk, channel, request, ordered));
     ssh.stop();
     Scene::stop_server(server);
     scene.finish();
+}
+
+/// The `Debug` text of the bytes a hex string stands for (`[171, 205, ..]`).
+fn bytes_of(hex: &str) -> String {
+    let bytes: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).expect("a hex token"))
+        .collect();
+    format!("{bytes:?}")
 }
 
 fn attach_options() -> AttachOptions {
