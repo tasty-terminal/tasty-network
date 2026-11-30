@@ -42,6 +42,9 @@ tracing = "0.1"
 # (docs/design/transport.md "순서 계약과 채널", docs/design/crates.md "시험의 자리").
 tasty-net-rendezvous = { path = "../tasty-net-rendezvous" }
 tokio = { version = "1", features = ["rt-multi-thread"] }
+# The memory keys of the tunnel key test are made from test keys of russh, the version
+# tasty-net-ssh locks.
+russh = { version = "0.65", default-features = false, features = ["ring"] }
 
 [target.'cfg(windows)'.dependencies]
 # Cancels a socket read blocked in another thread (docs/design/transport.md "시도 취소, 닫기, 회수").

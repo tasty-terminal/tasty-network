@@ -45,13 +45,16 @@ use crate::transport::{
 /// channels. A new choice gives a new key too, so an attempt that chose another backend (or
 /// found another `ssh` on `PATH`) does not run over a tunnel of the old choice, and the
 /// connection table's backend is the one of the tunnel the channel uses
-/// (docs/design/ssh-backends.md "선택 규칙").
+/// (docs/design/ssh-backends.md "선택 규칙"). The target's memory keys are in it by their
+/// public keys: a target that differs only in them does not run over a tunnel another key got
+/// in with.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct TunnelKey {
     destination: String,
     ssh_port: Option<u16>,
     identity_file: Option<String>,
     extra_options: Vec<String>,
+    memory_keys: Vec<tasty_net_ssh::KeyFingerprint>,
     remote_port: u16,
     instance_id: String,
     backend: Option<SshBackendKind>,
@@ -65,6 +68,11 @@ impl TunnelKey {
             ssh_port: target.ssh_port,
             identity_file: target.identity_file.clone(),
             extra_options: target.extra_options.clone(),
+            memory_keys: target
+                .memory_keys
+                .iter()
+                .map(|k| k.fingerprint().clone())
+                .collect(),
             remote_port: record.port,
             instance_id: record.instance_id.clone(),
             backend: selected.backend,
@@ -1412,6 +1420,37 @@ mod tunnel_key_tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("mode");
         }
         path
+    }
+
+    /// Two targets that differ only in their memory keys do not share a tunnel; the same key,
+    /// made again from the same bytes, does.
+    #[cfg(feature = "embedded-ssh")]
+    #[test]
+    fn targets_with_other_memory_keys_get_other_tunnels() {
+        use russh::keys::ssh_key::LineEnding;
+        use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData};
+        let mut settings = SshSettings::new();
+        settings
+            .set_text("ssh.backend", "embedded")
+            .expect("backend");
+        let connector = SshConnector::new(settings);
+        let key = |seed: Option<u8>| {
+            let mut target = SshTarget::parse("h.example");
+            if let Some(seed) = seed {
+                let pair = Ed25519Keypair::from_seed(&[seed; 32]);
+                let text = russh::keys::PrivateKey::new(KeypairData::Ed25519(pair), "test")
+                    .expect("key")
+                    .to_openssh(LineEnding::LF)
+                    .expect("encode");
+                let memory = tasty_net_ssh::MemoryKey::new(text.as_bytes().to_vec(), None);
+                target.memory_keys.push(memory.expect("memory key"));
+            }
+            let selected = connector.select(&target).expect("embedded");
+            TunnelKey::new(&target, &record(), &selected)
+        };
+        assert_ne!(key(Some(1)), key(Some(2)));
+        assert_ne!(key(Some(1)), key(None));
+        assert_eq!(key(Some(1)), key(Some(1)));
     }
 
     /// The address a channel's socket is bound to before it connects is the one the tunnel

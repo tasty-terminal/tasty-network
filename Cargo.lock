@@ -2262,6 +2262,7 @@ name = "tasty-net-transport"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.4.3",
+ "russh",
  "serde_json",
  "sha2",
  "socket2",
