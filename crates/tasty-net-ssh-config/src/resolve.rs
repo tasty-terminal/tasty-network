@@ -195,6 +195,13 @@ pub enum CommandLine {
     Port(String),
     /// `-i <file>`. Like `ssh`, a file that does not exist is skipped.
     Identity(String),
+    /// A private key the caller holds in memory, given at the place of `-i`
+    /// (docs/design/ssh-backends.md "android 요구의 자리" #2, #13). It names no file and adds
+    /// no [`Resolution::identity_files`] entry, but it is an identity: it counts toward the
+    /// identity limit and, as an `-i` file does, keeps the default key files out
+    /// (`fill_default_options`, `readconf.c:2930`-`:2941`); [`Options::memory_identities`]
+    /// counts them.
+    MemoryIdentity,
     /// `-l <user>`.
     User(String),
     /// `-N`: no command (`SessionType none`).
@@ -500,6 +507,14 @@ impl ConfigSet {
                         }
                         push_source(r, Op::IdentityFile, &p, &origin);
                     }
+                }
+                CommandLine::MemoryIdentity => {
+                    r.o.add_memory_identity().map_err(|e| {
+                        config_error(
+                            Some(&origin),
+                            format!("Too many identity files specified (max {})", e.max),
+                        )
+                    })?;
                 }
                 CommandLine::NoCommand => {
                     if r.o.session_type.is_some_and(|t| t != SessionType::None) {

@@ -588,6 +588,7 @@ allow	crates/tasty-net-ssh-config/src/options.rs	const KEYSTROKE_DEFAULT_INTERVA
 allow	crates/tasty-net-ssh-config/src/options.rs	const META: u8 = 0x80	vis(3) 메타 비트 0x80
 allow	crates/tasty-net-ssh-config/src/options.rs	const DEL: u8 = 0x7f	ASCII DEL 0x7f(vis(3))
 allow	crates/tasty-net-ssh-config/src/options.rs	0	C 값 0(끔·없음)
+allow	crates/tasty-net-ssh-config/src/options.rs	+= 1	세기: 메모리 identity 하나
 allow	crates/tasty-net-ssh-config/src/readconf.rs	const DEFAULT_SSH_PORT: u16 = 22	SSH 기본 포트 22(readconf.c default_ssh_port)
 allow	crates/tasty-net-ssh-config/src/readconf.rs	const MAX_HOSTS_FILES: usize = 32	OpenSSH readconf.h SSH_MAX_HOSTS_FILES 32
 allow	crates/tasty-net-ssh-config/src/readconf.rs	u128::MAX	Match localnetwork 마스크 길이 0: 주소 전체가 호스트 부분(addr.c addr_hostmask, 128비트 이동은 넘친다)

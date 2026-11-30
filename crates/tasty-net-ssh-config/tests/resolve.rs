@@ -870,6 +870,82 @@ fn identity_file_duplicates_by_origin() {
     );
 }
 
+/// A memory identity is an `-i` without a file: the resolution is the one of `-i` with an
+/// existing file, without that file's entry.
+#[test]
+fn a_memory_identity_keeps_the_default_key_files_out_like_dash_i() {
+    let memory = CommandLineValue {
+        value: CommandLine::MemoryIdentity,
+        label: "target".to_string(),
+    };
+    // Without an identity the default key files are added.
+    let plain = resolve("", "web");
+    assert_eq!(plain.options.memory_identities, 0);
+    assert!(
+        !plain.identity_files.is_empty()
+            && plain
+                .identity_files
+                .iter()
+                .all(|k| k.origin == Origin::Default),
+        "{:?}",
+        plain.identity_files
+    );
+    let m = resolve_with("", "web", vec![memory.clone()]);
+    assert_eq!(refusal_kind(&m), None);
+    assert_eq!(m.options.memory_identities, 1);
+    assert!(m.options.identity_files.is_empty());
+    assert!(m.identity_files.is_empty());
+    let dir = folder();
+    let key = write(&dir, "key", "").display().to_string();
+    let mut i = resolve_with(
+        "",
+        "web",
+        vec![CommandLineValue {
+            value: CommandLine::Identity(key.clone()),
+            label: "target".to_string(),
+        }],
+    );
+    assert_eq!(
+        i.options.identity_files,
+        vec![(key, ProvidedBy::IdentityOption)]
+    );
+    i.options.identity_files.clear();
+    i.options.memory_identities = 1;
+    assert_eq!(i.options, m.options);
+
+    // The `IdentityFile` of the configuration still comes after it, `IdentitiesOnly` or not.
+    let c = resolve_with(
+        "IdentityFile /k\nIdentitiesOnly yes\n",
+        "web",
+        vec![memory.clone()],
+    );
+    assert_eq!(
+        c.options.identity_files,
+        vec![("/k".to_string(), ProvidedBy::UserConfig)]
+    );
+    assert_eq!(c.options.memory_identities, 1);
+    assert_eq!(c.identity_files.len(), 1);
+
+    // Memory identities and files share the limit (SSH_MAX_IDENTITY_FILES).
+    let mut config: String = (0..99).map(|i| format!("IdentityFile /k{i}\n")).collect();
+    let full = resolve_with(&config, "web", vec![memory.clone()]);
+    assert_eq!(refusal_kind(&full), None);
+    assert_eq!(full.options.identity_files.len(), 99);
+    config.push_str("IdentityFile /k99\n");
+    let over = resolve_with(&config, "web", vec![memory.clone()]);
+    assert_eq!(refusal_kind(&over), Some(RefusalKind::ConfigError));
+    let full = resolve_with("", "web", vec![memory.clone(); 100]);
+    assert_eq!(refusal_kind(&full), None);
+    let many = resolve_with("", "web", vec![memory; 101]);
+    let f = many.refusal.expect("a refusal");
+    assert_eq!(f.kind, RefusalKind::ConfigError);
+    assert!(
+        f.message.contains("Too many identity files"),
+        "{}",
+        f.message
+    );
+}
+
 #[test]
 fn no_command_sets_request_tty() {
     use tasty_net_ssh_config::options::{RequestTty, YesNoAsk};

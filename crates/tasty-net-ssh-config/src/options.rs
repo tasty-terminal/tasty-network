@@ -392,6 +392,11 @@ pub struct Options {
     pub verify_host_key_dns: Option<YesNoAsk>,
     /// Paths and who gave them (`identity_file_userprovided`).
     pub identity_files: Vec<(String, ProvidedBy)>,
+    /// Identities the caller holds in memory and gives at the place of `-i`
+    /// ([`crate::CommandLine::MemoryIdentity`]). They name no file, so `ssh -G` does not print
+    /// them, but like `-i` files they count toward `SSH_MAX_IDENTITY_FILES` and keep
+    /// `fill_default_options` from adding the default key files.
+    pub memory_identities: usize,
     /// Paths and who gave them (`certificate_file_userprovided`).
     pub certificate_files: Vec<(String, ProvidedBy)>,
     /// The mode and the lifespan in seconds (`0` unlimited).
@@ -466,8 +471,9 @@ pub enum ProvidedBy {
     UserConfig,
 }
 
-/// `SSH_MAX_IDENTITY_FILES` (`ssh.h`).
-pub(crate) const MAX_IDENTITY_FILES: usize = 100;
+/// `SSH_MAX_IDENTITY_FILES` (`ssh.h`): the most identities (files and memory identities
+/// together) a resolution takes.
+pub const MAX_IDENTITY_FILES: usize = 100;
 /// `SSH_MAX_CERTIFICATE_FILES` (`ssh.h`).
 pub(crate) const MAX_CERTIFICATE_FILES: usize = 100;
 
@@ -590,7 +596,7 @@ impl Options {
             &mut self.add_keys_to_agent,
             (AddKeys::No, Default::default()),
         );
-        if self.identity_files.is_empty() {
+        if self.identity_files.is_empty() && self.memory_identities == 0 {
             for f in DEFAULT_IDENTITY_FILES {
                 // The list is empty here, so the limit is not reached.
                 if self
@@ -719,12 +725,28 @@ impl Options {
         path: String,
         userprovided: ProvidedBy,
     ) -> Result<(), TooManyFiles> {
+        if self.identity_files.len() + self.memory_identities >= MAX_IDENTITY_FILES {
+            return Err(TooManyFiles {
+                max: MAX_IDENTITY_FILES,
+            });
+        }
         add_file(
             &mut self.identity_files,
             path,
             userprovided,
             MAX_IDENTITY_FILES,
         )
+    }
+
+    /// One identity of [`Self::memory_identities`], under the limit of `add_identity_file`.
+    pub(crate) fn add_memory_identity(&mut self) -> Result<(), TooManyFiles> {
+        if self.identity_files.len() + self.memory_identities >= MAX_IDENTITY_FILES {
+            return Err(TooManyFiles {
+                max: MAX_IDENTITY_FILES,
+            });
+        }
+        self.memory_identities += 1;
+        Ok(())
     }
 
     /// `add_certificate_file`, the same way.
