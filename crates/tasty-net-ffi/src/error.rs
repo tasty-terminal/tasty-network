@@ -1007,6 +1007,19 @@ pub enum SetupFailure {
     InvalidInstanceId,
     /// A capability name is not valid.
     InvalidCapabilities,
+    /// An SSH setting was refused: unknown key, wrong type, out of range, or a key the
+    /// bindings set themselves.
+    InvalidSshSetting {
+        /// The key.
+        key: String,
+        /// Why (the core's sentence).
+        detail: String,
+    },
+    /// The SSH home is empty or not an absolute path.
+    InvalidSshHome {
+        /// Why.
+        detail: String,
+    },
 }
 
 impl From<&IdentityError> for SetupFailure {
@@ -1053,6 +1066,10 @@ impl fmt::Display for SetupFailure {
             Self::InvalidSetting { detail } => write!(f, "the setting was refused: {detail}"),
             Self::InvalidInstanceId => f.write_str("the instance ID is empty"),
             Self::InvalidCapabilities => f.write_str("a capability name is not valid"),
+            Self::InvalidSshSetting { detail, .. } => {
+                write!(f, "the SSH setting was refused: {detail}")
+            }
+            Self::InvalidSshHome { detail } => f.write_str(detail),
         }
     }
 }

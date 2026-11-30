@@ -1801,7 +1801,7 @@ impl Drop for TempDir {
     }
 }
 
-fn config(dir: &TempDir) -> TastyNetConfig {
+pub(crate) fn config(dir: &TempDir) -> TastyNetConfig {
     TastyNetConfig {
         key_dir: dir.0.join("keys").to_string_lossy().into_owned(),
         instance_id: "phone-1".into(),

@@ -34,6 +34,7 @@ mod net;
 mod prompt;
 mod records;
 mod settings;
+mod ssh;
 mod ssh_error;
 mod store;
 
@@ -58,6 +59,7 @@ pub use records::{
     LinkDirection, LinkHolder, LinkRecord, LocalSide, NatMappingKind, NatRecord, NetEvent,
     PunchModeKind, RedialRecord, SettingEntry, Transition,
 };
+pub use ssh::{SshSettingInput, SshSettingValue, SshSetup};
 pub use ssh_error::{
     ConfigNoteRecord, DiscoveryFailureKind, EffectiveTargetRecord, HostKeyReasonKind,
     RefusalRecord, SshFailure, TunnelFailure,
@@ -67,5 +69,7 @@ pub use store::{PeerKeyStore, PeerStoreError, PinResult};
 mod p2p_tests;
 #[cfg(test)]
 mod ssh_error_tests;
+#[cfg(test)]
+mod ssh_tests;
 #[cfg(test)]
 mod tests;

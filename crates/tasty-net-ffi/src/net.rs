@@ -16,8 +16,10 @@ use tasty_net_transport::{
 
 use crate::channel::{AttachLink, CancelHandle, RequestChannel};
 use crate::error::{HandshakeFailure, SetupFailure};
+use crate::prompt::SshPrompt;
 use crate::records::{ConnectionRecord, LinkHolder, NetEvent, SettingEntry};
 use crate::settings::{FfiSettings, show};
+use crate::ssh::{SshSetup, SshState, settings_of};
 use crate::store::{AppStore, PeerKeyStore, PeerStoreError, reregister_with};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -227,6 +229,7 @@ pub struct TastyNet {
     p2p: Option<P2pTransport>,
     events: Arc<EventStream>,
     settings: FfiSettings,
+    ssh: Option<SshState>,
 }
 
 impl std::fmt::Debug for TastyNet {
@@ -234,6 +237,7 @@ impl std::fmt::Debug for TastyNet {
         f.debug_struct("TastyNet")
             .field("device_id", &self.device_id)
             .field("p2p", &self.p2p.is_some())
+            .field("ssh", &self.ssh.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -265,21 +269,12 @@ fn bind_p2p(
 }
 
 impl TastyNet {
-    fn p2p_target(&self, peer: &str) -> Result<(&P2pTransport, DeviceId), HandshakeFailure> {
-        let transport = self.p2p.as_ref().ok_or(HandshakeFailure::NoPath)?;
-        let id = device_id(peer).map_err(|detail| HandshakeFailure::InvalidDeviceId { detail })?;
-        Ok((transport, id))
-    }
-}
-
-#[uniffi::export]
-impl TastyNet {
-    /// Makes or reads the device key in `config.key_dir`, opens the P2P endpoint when
-    /// `config.p2p` is given, and takes the app's trust store (none: no TOFU check). Blocks.
-    #[uniffi::constructor]
-    pub fn new(
+    /// [`TastyNet::new`] with an SSH side when `ssh` is given. Every setting is checked before
+    /// the device key is made, so a refused setup makes no key.
+    fn build(
         config: TastyNetConfig,
         peer_store: Option<Arc<dyn PeerKeyStore>>,
+        ssh: Option<SshState>,
     ) -> Result<Arc<Self>, SetupFailure> {
         let mut settings = FfiSettings::default();
         for s in &config.settings {
@@ -319,7 +314,46 @@ impl TastyNet {
             p2p,
             events,
             settings,
+            ssh,
         }))
+    }
+
+    fn p2p_target(&self, peer: &str) -> Result<(&P2pTransport, DeviceId), HandshakeFailure> {
+        let transport = self.p2p.as_ref().ok_or(HandshakeFailure::NoPath)?;
+        let id = device_id(peer).map_err(|detail| HandshakeFailure::InvalidDeviceId { detail })?;
+        Ok((transport, id))
+    }
+}
+
+#[uniffi::export]
+impl TastyNet {
+    /// Makes or reads the device key in `config.key_dir`, opens the P2P endpoint when
+    /// `config.p2p` is given, and takes the app's trust store (none: no TOFU check). Blocks.
+    #[uniffi::constructor]
+    pub fn new(
+        config: TastyNetConfig,
+        peer_store: Option<Arc<dyn PeerKeyStore>>,
+    ) -> Result<Arc<Self>, SetupFailure> {
+        Self::build(config, peer_store, None)
+    }
+
+    /// [`TastyNet::new`] with the embedded SSH backend set up in the app's folder `ssh.home`.
+    /// The app answers SSH questions (passphrases, passwords, keyboard-interactive rounds,
+    /// unknown host keys) through `ssh_prompt`; with none, every question gets no answer.
+    /// Opens no SSH connection and starts no runtime. Blocks like [`TastyNet::new`].
+    #[uniffi::constructor]
+    pub fn new_with_ssh(
+        config: TastyNetConfig,
+        ssh: SshSetup,
+        peer_store: Option<Arc<dyn PeerKeyStore>>,
+        ssh_prompt: Option<Arc<dyn SshPrompt>>,
+    ) -> Result<Arc<Self>, SetupFailure> {
+        let settings = settings_of(&ssh)?;
+        Self::build(
+            config,
+            peer_store,
+            Some(SshState::new(settings, ssh_prompt)),
+        )
     }
 
     /// This device's ID. The secret key never leaves the library.
@@ -351,8 +385,8 @@ impl TastyNet {
         Arc::clone(&self.events)
     }
 
-    /// Every setting in effect with its source: this crate's, the connection table's and the
-    /// P2P endpoint's.
+    /// Every setting in effect with its source: this crate's, the connection table's, the
+    /// P2P endpoint's and the SSH side's (with [`TastyNet::new_with_ssh`]).
     pub fn settings(&self) -> Vec<SettingEntry> {
         let own = self
             .settings
@@ -373,8 +407,10 @@ impl TastyNet {
                 value: entry.value.to_string(),
                 source: entry.source.to_string(),
             });
+        let ssh = self.ssh.iter().flat_map(SshState::settings);
         own.chain(table.iter().map(SettingEntry::from))
             .chain(p2p)
+            .chain(ssh)
             .collect()
     }
 
