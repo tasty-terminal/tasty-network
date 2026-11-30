@@ -6,10 +6,11 @@
 #   - 두 네임스페이스(tasty_net, tasty_link_test)의 Kotlin 파일과 Swift 파일이 모두 생긴다
 #   - tasty_net의 Kotlin 패키지는 crates/tasty-net-ffi/uniffi.toml의 값(uniffi/tasty_net 폴더)이다
 #   - 두 Kotlin 파일이 모두 입력 라이브러리 이름(tasty_net_ffi_link_test)을 싣는다(cdylib_name 없음)
+#   - tasty_net의 Kotlin 파일이 앱이 구현하는 SSH 콜백 SshPrompt를 선언한다(선언 줄 하나)
 #   - 라이브러리의 동적 심벌 표에 두 크레이트의 export가 정의되어 있다. nm으로 정의된 동적 심벌만 읽고
 #     (Linux nm -D --defined-only, macOS nm -gU), 이름이 접두(uniffi_tasty_net_ffi_fn_,
 #     uniffi_tasty_net_ffi_link_test_fn_)와 소문자·숫자·밑줄로만 된 함수 심벌(T)을 센다. 이름 일부만 맞는 줄과
-#     미정의 참조(U)는 세지 않는다. 두 크레이트에서 정해 둔 심벌 하나씩(TastyNet 생성자, 시험 cdylib의
+#     미정의 참조(U)는 세지 않는다. 정해 둔 심벌(TastyNet의 두 생성자, SSH 입구 메서드, 시험 cdylib의
 #     함수)이 꼭 있어야 한다. nm이 없거나 이 OS의 심벌 표를 읽을 줄 모르면 실패한다(건너뛰지 않는다)
 #
 # 사용: bash scripts/check-ffi-bindgen.sh               빌드·생성·판정
@@ -53,13 +54,23 @@ verdict() {
         echo "${TAG} 실패: ${NET_KT}의 package 줄이 uniffi.tasty_net이 아니다" >&2
         failed=1
     fi
+    if [[ -s "$out/$NET_KT" ]] && ! grep -q '^public interface SshPrompt {$' "$out/$NET_KT"; then
+        echo "${TAG} 실패: ${NET_KT}에 SshPrompt 콜백 선언(public interface SshPrompt {)이 없다" >&2
+        failed=1
+    fi
     return "$failed"
 }
 
 NET_PREFIX=uniffi_tasty_net_ffi_fn_
 APP_PREFIX=uniffi_tasty_net_ffi_link_test_fn_
-# 두 크레이트에 꼭 있어야 하는 export 하나씩.
-NET_REQUIRED=${NET_PREFIX}constructor_tastynet_new
+# 꼭 있어야 하는 export: tasty_net_ffi는 TastyNet의 두 생성자와 SSH 입구 메서드, 시험 cdylib은 함수 하나.
+NET_REQUIRED=(
+    "${NET_PREFIX}constructor_tastynet_new"
+    "${NET_PREFIX}constructor_tastynet_new_with_ssh"
+    "${NET_PREFIX}method_tastynet_open_ssh_attach"
+    "${NET_PREFIX}method_tastynet_ssh_exec"
+    "${NET_PREFIX}method_tastynet_sftp"
+)
 APP_REQUIRED=${APP_PREFIX}func_link_test_device_id_len
 
 # 정의된 동적 심벌 목록(nm 출력) 파일 $1에서 접두 $2의 함수 export 이름을 한 줄씩 찍는다. $3은 심벌 이름
@@ -73,15 +84,17 @@ exports_of() {
 
 # nm 출력 파일 $1의 판정. 통과 0, 실패 1. 실패 줄과 센 수를 stderr에 찍는다.
 symbols_verdict() {
-    local file=$1 lead=$2 net app failed=0
+    local file=$1 lead=$2 net app failed=0 want
     net=$(exports_of "$file" "$NET_PREFIX" "$lead")
     app=$(exports_of "$file" "$APP_PREFIX" "$lead")
     echo "${TAG} 정의된 export: tasty_net_ffi $(grep -c . <<<"$net" || true)개," \
         "tasty_net_ffi_link_test $(grep -c . <<<"$app" || true)개" >&2
-    if ! grep -qx "$NET_REQUIRED" <<<"$net"; then
-        echo "${TAG} 실패: 정의된 export에 ${NET_REQUIRED}가 없다" >&2
-        failed=1
-    fi
+    for want in "${NET_REQUIRED[@]}"; do
+        if ! grep -qx "$want" <<<"$net"; then
+            echo "${TAG} 실패: 정의된 export에 ${want}가 없다" >&2
+            failed=1
+        fi
+    done
     if ! grep -qx "$APP_REQUIRED" <<<"$app"; then
         echo "${TAG} 실패: 정의된 export에 ${APP_REQUIRED}가 없다" >&2
         failed=1
@@ -120,9 +133,12 @@ self_test() {
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/ffi-bindgen-test.XXXXXX")
     # 이름|기대(0 통과, 1 실패)|만들 파일(;로 나눈다, 파일:내용)
     local good_net="package uniffi.tasty_net
+public interface SshPrompt {
 return \"${LIB_NAME}\""
     local cases=(
         "모두 있다|0|net;app;swift;swift2"
+        "SshPrompt 선언이 없다|1|netnoprompt;app;swift;swift2"
+        "SshPrompt가 다른 선언 안의 이름뿐|1|netnested;app;swift;swift2"
         "앱 Kotlin이 없다|1|net;swift;swift2"
         "Swift가 없다|1|net;app"
         "다른 라이브러리 이름|1|netother;app;swift;swift2"
@@ -138,8 +154,19 @@ return \"${LIB_NAME}\""
         for part in "${parts[@]}"; do
             case "$part" in
                 net) printf '%s\n' "$good_net" >"$dir/$NET_KT" ;;
-                netother) printf 'package uniffi.tasty_net\nreturn "uniffi_tasty_net"\n' >"$dir/$NET_KT" ;;
-                netpkg) printf 'package com.example\nreturn "%s"\n' "$LIB_NAME" >"$dir/$NET_KT" ;;
+                netnoprompt) printf 'package uniffi.tasty_net\nreturn "%s"\n' "$LIB_NAME" >"$dir/$NET_KT" ;;
+                netnested)
+                    printf 'package uniffi.tasty_net\nclass SshPromptImpl : SshPrompt {\nreturn "%s"\n' \
+                        "$LIB_NAME" >"$dir/$NET_KT"
+                    ;;
+                netother)
+                    printf 'package uniffi.tasty_net\npublic interface SshPrompt {\nreturn "uniffi_tasty_net"\n' \
+                        >"$dir/$NET_KT"
+                    ;;
+                netpkg)
+                    printf 'package com.example\npublic interface SshPrompt {\nreturn "%s"\n' "$LIB_NAME" \
+                        >"$dir/$NET_KT"
+                    ;;
                 app) printf 'package uniffi.tasty_link_test\nreturn "%s"\n' "$LIB_NAME" >"$dir/$APP_KT" ;;
                 swift) echo "// swift" >"$dir/tasty_net.swift" ;;
                 swift2) echo "// swift" >"$dir/tasty_link_test.swift" ;;
@@ -155,15 +182,21 @@ return \"${LIB_NAME}\""
         fi
     done
     # 심벌 판정: 이름|기대|lead|nm 줄(;로 나눈다)
-    local net_ok="0000000000001000 T ${NET_REQUIRED}"
+    local net_ok="" net_mach="" net_no_ssh="" sym
+    for sym in "${NET_REQUIRED[@]}"; do
+        net_ok+="0000000000001000 T ${sym};"
+        net_mach+="0000000000001000 T _${sym};"
+        [[ "$sym" == *new_with_ssh ]] || net_no_ssh+="0000000000001000 T ${sym};"
+    done
     local app_ok="0000000000002000 T ${APP_REQUIRED}"
     local sym_cases=(
-        "두 export가 정의되어 있다|0||${net_ok};${app_ok}"
-        "Mach-O 이름 앞 밑줄|0|_|0000000000001000 T _${NET_REQUIRED};0000000000002000 T _${APP_REQUIRED}"
-        "시험 cdylib export가 미정의 참조뿐|1||${net_ok};                 U ${APP_REQUIRED}"
-        "이름 일부만 맞는다|1||${net_ok};0000000000002000 T x${APP_REQUIRED}"
-        "뒤에 다른 글자가 붙는다|1||${net_ok};0000000000002000 T ${APP_REQUIRED}.cold"
-        "지역 심벌(t)|1||${net_ok};0000000000002000 t ${APP_REQUIRED}"
+        "정해 둔 export가 모두 정의되어 있다|0||${net_ok}${app_ok}"
+        "Mach-O 이름 앞 밑줄|0|_|${net_mach}0000000000002000 T _${APP_REQUIRED}"
+        "SSH 생성자가 없다|1||${net_no_ssh}${app_ok}"
+        "시험 cdylib export가 미정의 참조뿐|1||${net_ok}                 U ${APP_REQUIRED}"
+        "이름 일부만 맞는다|1||${net_ok}0000000000002000 T x${APP_REQUIRED}"
+        "뒤에 다른 글자가 붙는다|1||${net_ok}0000000000002000 T ${APP_REQUIRED}.cold"
+        "지역 심벌(t)|1||${net_ok}0000000000002000 t ${APP_REQUIRED}"
         "정해 둔 심벌 없이 다른 export만|1||0000000000001000 T ${NET_PREFIX}func_other;${app_ok}"
     )
     local lead lines
