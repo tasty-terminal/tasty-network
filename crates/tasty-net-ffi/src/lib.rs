@@ -31,6 +31,7 @@ uniffi::setup_scaffolding!("tasty_net");
 mod channel;
 mod error;
 mod net;
+mod prompt;
 mod records;
 mod settings;
 mod ssh_error;
@@ -47,6 +48,9 @@ pub use error::{
 };
 pub use net::{
     AttachOptions, DurationSetting, EventStream, P2pSetup, RequestOptions, TastyNet, TastyNetConfig,
+};
+pub use prompt::{
+    HostKeyQuestionRecord, KeyboardInteractiveRecord, PromptLine, SshPrompt, SshPromptError,
 };
 pub use records::{
     AddressSegment, AttemptRecord, CandidateRecord, CauseKind, ChannelTransport, ConnectionCause,
