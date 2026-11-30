@@ -90,7 +90,10 @@ pub use discovery::{
 };
 #[cfg(feature = "embedded-ssh")]
 pub use embedded::{SessionControl, SessionHook};
-pub use exec::{ExecError, ExecEvent, ExecOptions, ExecOutput, ExecStream, ExitStatus, SshExec};
+pub use exec::{
+    ExecCloser, ExecError, ExecEvent, ExecOptions, ExecOutput, ExecStdinHandle, ExecStream,
+    ExitStatus, SshExec,
+};
 pub use inspect::{
     ConfigFileReport, ConfigFileState, ConfigNote, InspectedSetting, JumpHop, NoteAction,
     NoteClass, RefusalNote, ResolvedTarget, ResolverState, SshInspection, SshPurpose,

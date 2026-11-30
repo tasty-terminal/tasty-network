@@ -12,7 +12,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::io;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::backend::{SshBackendError, SshBackendKind};
@@ -405,6 +405,96 @@ pub struct SshExec {
     stderr: ExecReader,
 }
 
+/// The input side of an exec, shared by [`SshExec::stdin`], [`SshExec::close_stdin`] and every
+/// [`ExecStdinHandle`]: one lock puts their writes and the `EOF` in one order, as `&mut self`
+/// does for the first two alone. Reading the output does not take it.
+struct ExecInput {
+    control: Arc<dyn ExecControl>,
+    state: Arc<ExecState>,
+    order: Mutex<()>,
+}
+
+impl ExecInput {
+    fn order(&self) -> MutexGuard<'_, ()> {
+        self.order.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self, data: &[u8]) -> io::Result<()> {
+        let _order = self.order();
+        if self.state.ended() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "the remote command ended",
+            ));
+        }
+        self.control.write(data)
+    }
+
+    fn close_stdin(&self) -> io::Result<()> {
+        let _order = self.order();
+        self.control.close_stdin()
+    }
+}
+
+/// Ends the exec with [`ExecError::Cancelled`] and closes its channel, unless it ended already.
+fn cancel(state: &ExecState, control: &dyn ExecControl) {
+    if state.fail(ExecError::Cancelled) {
+        control.close();
+    }
+}
+
+/// The stdin of an [`SshExec`] for another thread ([`SshExec::stdin_handle`]): it writes and
+/// ends the input while the exec's owner waits for output. Writes and the `EOF` through it,
+/// through other handles and through the exec itself keep the order they were made in. It
+/// holds the exec's session while it lives.
+#[derive(Clone)]
+pub struct ExecStdinHandle {
+    input: Arc<ExecInput>,
+}
+
+impl fmt::Debug for ExecStdinHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExecStdinHandle").finish_non_exhaustive()
+    }
+}
+
+impl ExecStdinHandle {
+    /// Sends all of `data` to the command's stdin, as a write to [`SshExec::stdin`]: it blocks
+    /// until the channel takes the data, and fails with `BrokenPipe` once the exec ended (or
+    /// its stdin was closed).
+    pub fn write(&self, data: &[u8]) -> io::Result<()> {
+        self.input.write(data)
+    }
+
+    /// Ends the command's stdin, as [`SshExec::close_stdin`].
+    pub fn close_stdin(&self) -> io::Result<()> {
+        self.input.close_stdin()
+    }
+}
+
+/// Ends an [`SshExec`] from another thread ([`SshExec::closer`]), as [`SshExec::cancel`]
+/// does: a wait of the exec's owner ([`SshExec::wait_with_output`] included) wakes. An exec
+/// that ended already keeps its end. It holds the exec's session while it lives.
+#[derive(Clone)]
+pub struct ExecCloser {
+    state: Arc<ExecState>,
+    control: Arc<dyn ExecControl>,
+}
+
+impl fmt::Debug for ExecCloser {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExecCloser").finish_non_exhaustive()
+    }
+}
+
+impl ExecCloser {
+    /// Ends the exec with [`ExecError::Cancelled`] and closes the channel, unless it ended
+    /// already.
+    pub fn cancel(&self) {
+        cancel(&self.state, self.control.as_ref());
+    }
+}
+
 impl fmt::Debug for SshExec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SshExec")
@@ -421,8 +511,11 @@ impl SshExec {
     ) -> Self {
         Self {
             stdin: ExecStdin {
-                control: Arc::clone(&control),
-                state: Arc::clone(&state),
+                input: Arc::new(ExecInput {
+                    control: Arc::clone(&control),
+                    state: Arc::clone(&state),
+                    order: Mutex::new(()),
+                }),
             },
             stdout: ExecReader {
                 state: Arc::clone(&state),
@@ -459,7 +552,23 @@ impl SshExec {
     /// Ends the command's stdin (`EOF`); later writes fail. A call that failed sent no `EOF`
     /// and can be made again.
     pub fn close_stdin(&mut self) -> io::Result<()> {
-        self.control.close_stdin()
+        self.stdin.input.close_stdin()
+    }
+
+    /// A handle that writes and ends the command's stdin from another thread, in one order with
+    /// [`Self::stdin`] and [`Self::close_stdin`].
+    pub fn stdin_handle(&self) -> ExecStdinHandle {
+        ExecStdinHandle {
+            input: Arc::clone(&self.stdin.input),
+        }
+    }
+
+    /// A handle that ends the exec from another thread, as [`Self::cancel`].
+    pub fn closer(&self) -> ExecCloser {
+        ExecCloser {
+            state: Arc::clone(&self.state),
+            control: Arc::clone(&self.control),
+        }
     }
 
     /// The command's stdout. A read gives the bytes that came and blocks until more come; it
@@ -532,9 +641,7 @@ impl SshExec {
     /// Ends the exec with [`ExecError::Cancelled`] and closes the channel, unless it ended
     /// already.
     pub fn cancel(&self) {
-        if self.state.fail(ExecError::Cancelled) {
-            self.control.close();
-        }
+        cancel(&self.state, self.control.as_ref());
     }
 }
 
@@ -548,19 +655,12 @@ impl Drop for SshExec {
 
 /// [`SshExec::stdin`].
 struct ExecStdin {
-    control: Arc<dyn ExecControl>,
-    state: Arc<ExecState>,
+    input: Arc<ExecInput>,
 }
 
 impl io::Write for ExecStdin {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.state.ended() {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "the remote command ended",
-            ));
-        }
-        self.control.write(buf)?;
+        self.input.write(buf)?;
         Ok(buf.len())
     }
 
@@ -774,6 +874,123 @@ mod tests {
         assert!(!state.ended());
         state.lost();
         assert_eq!(exec.wait(None), Ok(Some(ExitStatus::SessionLost)));
+    }
+
+    /// A control that logs each call; a write waits `write_pause` between its start and its end.
+    #[derive(Default)]
+    struct Log {
+        calls: Mutex<Vec<String>>,
+        write_pause: Duration,
+    }
+
+    impl Log {
+        fn push(&self, call: String) {
+            self.calls.lock().unwrap().push(call);
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl ExecControl for Log {
+        fn write(&self, data: &[u8]) -> io::Result<()> {
+            let data = String::from_utf8_lossy(data);
+            self.push(format!("write {data}"));
+            std::thread::sleep(self.write_pause);
+            self.push(format!("wrote {data}"));
+            Ok(())
+        }
+        fn close_stdin(&self) -> io::Result<()> {
+            self.push("eof".to_string());
+            Ok(())
+        }
+        fn close(&self) {
+            self.push("close".to_string());
+        }
+    }
+
+    fn exec_logged(state: &Arc<ExecState>, log: &Arc<Log>) -> SshExec {
+        let control: Arc<dyn ExecControl> = log.clone();
+        SshExec::new(Arc::clone(state), control, SshBackendKind::Embedded)
+    }
+
+    #[test]
+    fn a_handle_writes_while_another_thread_waits_for_output() {
+        let state = ExecState::new(16);
+        let log = Arc::new(Log::default());
+        let mut exec = exec_logged(&state, &log);
+        let stdin = exec.stdin_handle();
+        let reader = std::thread::spawn(move || exec.next_event(None));
+        std::thread::sleep(Duration::from_millis(20));
+        stdin.write(b"a").expect("write");
+        stdin.close_stdin().expect("eof");
+        assert!(!reader.is_finished());
+        state.push(ExecStream::Stdout, b"out");
+        assert_eq!(
+            reader.join().expect("reader"),
+            Ok(Some(ExecEvent::Stdout(b"out".to_vec())))
+        );
+        assert_eq!(log.calls(), ["write a", "wrote a", "eof"]);
+    }
+
+    #[test]
+    fn writes_and_the_eof_of_handles_and_the_exec_keep_one_order() {
+        let state = ExecState::new(16);
+        let log = Arc::new(Log {
+            write_pause: Duration::from_millis(50),
+            ..Log::default()
+        });
+        let mut exec = exec_logged(&state, &log);
+        let first = exec.stdin_handle();
+        let writer = std::thread::spawn(move || first.write(b"a"));
+        std::thread::sleep(Duration::from_millis(10));
+        // The write of `a` is under way: the EOF waits for it.
+        exec.stdin_handle().close_stdin().expect("eof");
+        writer.join().expect("writer").expect("write");
+        assert_eq!(log.calls(), ["write a", "wrote a", "eof"]);
+
+        let second = exec.stdin_handle();
+        let writer = std::thread::spawn(move || second.write(b"b"));
+        std::thread::sleep(Duration::from_millis(10));
+        exec.close_stdin().expect("eof");
+        writer.join().expect("writer").expect("write");
+        io::Write::write_all(exec.stdin(), b"c").expect("write");
+        assert_eq!(
+            log.calls()[3..],
+            ["write b", "wrote b", "eof", "write c", "wrote c"]
+        );
+    }
+
+    #[test]
+    fn the_closer_wakes_a_wait_for_the_whole_output() {
+        let state = ExecState::new(16);
+        let log = Arc::new(Log::default());
+        let exec = exec_logged(&state, &log);
+        let closer = exec.closer();
+        let waiter = std::thread::spawn(move || exec.wait_with_output(None));
+        std::thread::sleep(Duration::from_millis(20));
+        closer.cancel();
+        assert_eq!(waiter.join().expect("waiter"), Err(ExecError::Cancelled));
+        assert_eq!(log.calls(), ["close"]);
+        assert!(
+            exec_logged(&state, &log)
+                .stdin_handle()
+                .write(b"x")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn the_closer_leaves_an_ended_exec_as_it_ended() {
+        let state = ExecState::new(16);
+        let log = Arc::new(Log::default());
+        let mut exec = exec_logged(&state, &log);
+        state.status(ExitStatus::Code(0));
+        state.closed();
+        exec.closer().cancel();
+        assert!(log.calls().is_empty());
+        assert_eq!(exec.wait(None), Ok(Some(ExitStatus::Code(0))));
     }
 
     #[test]
