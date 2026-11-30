@@ -176,6 +176,7 @@ fn target(discovery: Option<PortDiscoveryInput>) -> SshTargetInput {
         identity_file: None,
         options: vec![],
         discovery,
+        keys: vec![],
     }
 }
 
@@ -903,6 +904,7 @@ fn sftp_reads_and_ends_at_force_close() {
             identity_file: Some(sshd.identity.display().to_string()),
             options,
             discovery: None,
+            keys: vec![],
         },
     )
     .expect("target");

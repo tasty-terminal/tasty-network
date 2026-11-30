@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use tasty_net_ssh::settings::Value;
 use tasty_net_ssh::{
-    JumpHop, PortDiscoveryConfig, PortMode, ResolvedTarget, SelectedBackend,
-    SshPrompt as CorePrompt, SshPurpose, SshTarget, ValueSource,
+    JumpHop, KeyFingerprint, MemoryKeyError, PortDiscoveryConfig, PortMode, ResolvedTarget,
+    SelectedBackend, SshPrompt as CorePrompt, SshPurpose, SshTarget, ValueSource,
 };
 
 use crate::error::{HandshakeFailure, SetupFailure};
@@ -18,8 +18,9 @@ use crate::records::{
     backend_of,
 };
 use crate::ssh::{
-    AppPrompt, PortDiscoveryInput, PortModeKind, SshSettingInput, SshSettingValue, SshSetup,
-    SshTargetFailure, SshTargetInput, TargetEntry, settings_of,
+    AppPrompt, KeyFingerprintRecord, MemoryKeyFailure, PortDiscoveryInput, PortModeKind, SshKey,
+    SshSettingInput, SshSettingValue, SshSetup, SshTargetFailure, SshTargetInput, TargetEntry,
+    settings_of,
 };
 use crate::tests::{TempDir, config};
 
@@ -319,6 +320,7 @@ fn target(destination: &str, discovery: Option<PortDiscoveryInput>) -> SshTarget
         identity_file: Some("/app/keys/id".to_string()),
         options: vec!["ConnectTimeout=5".to_string()],
         discovery,
+        keys: vec![],
     }
 }
 
@@ -547,7 +549,10 @@ fn the_ssh_entry_carries_the_backend_and_the_resolution() {
             value: "b".to_string(),
             source: "file:/app/home/.ssh/config:2".to_string(),
         }],
-        memory_keys: vec![],
+        memory_keys: vec![KeyFingerprint {
+            key_type: "ssh-ed25519".to_string(),
+            fingerprint: "SHA256:k".to_string(),
+        }],
     };
     assert_eq!(
         ResolvedTargetRecord::from(&resolved),
@@ -566,6 +571,45 @@ fn the_ssh_entry_carries_the_backend_and_the_resolution() {
                 value: "b".to_string(),
                 source: "file:/app/home/.ssh/config:2".to_string(),
             }],
+            memory_keys: vec![KeyFingerprintRecord {
+                key_type: "ssh-ed25519".to_string(),
+                fingerprint: "SHA256:k".to_string(),
+            }],
         }
     );
+}
+
+/// Every core `MemoryKeyError` has its own variant and the core's sentence. A key that does
+/// not read gives no part of its text or its passphrase back (S2 for the paths a unit test
+/// reaches; a valid key is in the demo tests, which can make one).
+#[test]
+fn a_memory_key_failure_keeps_the_core_kind_and_no_part_of_the_key() {
+    for e in [
+        MemoryKeyError::NotText,
+        MemoryKeyError::Unreadable,
+        MemoryKeyError::Unsupported,
+        MemoryKeyError::PassphraseRequired,
+        MemoryKeyError::WrongPassphrase,
+    ] {
+        let ffi = MemoryKeyFailure::from(e);
+        assert!(!matches!(ffi, MemoryKeyFailure::Other { .. }), "{e:?}");
+        assert_eq!(ffi.to_string(), e.to_string(), "{e:?}");
+    }
+
+    let text = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3Blbn-key-marker-71\n-----END OPENSSH PRIVATE KEY-----\n";
+    let passphrase = "passphrase-marker-72";
+    for result in [
+        SshKey::new(text.to_string()),
+        SshKey::new_encrypted(text.to_string(), passphrase.to_string()),
+    ] {
+        let failure = result.expect_err("not a key");
+        assert!(
+            !matches!(failure, MemoryKeyFailure::Other { .. }),
+            "{failure:?}"
+        );
+        for shown in [failure.to_string(), format!("{failure:?}")] {
+            assert!(!shown.contains("key-marker-71"), "{shown}");
+            assert!(!shown.contains("passphrase-marker-72"), "{shown}");
+        }
+    }
 }

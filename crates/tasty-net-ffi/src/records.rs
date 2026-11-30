@@ -17,6 +17,7 @@ use tasty_net_ssh::{JumpHop, ResolvedTarget, SelectedBackend, SshBackendKind, Va
 use tasty_net_transport::SshEntryInfo;
 
 use crate::error::{P2pClose, P2pConnectFailure, P2pFailureKind, Rejection};
+use crate::ssh::KeyFingerprintRecord;
 use crate::ssh_error::{self, ConfigNoteRecord, DiscoveryFailureKind};
 
 /// The wire name of a value the rendezvous protocol names in snake case (`NatMapping`,
@@ -738,6 +739,15 @@ pub enum SshBackendKindRecord {
     System,
 }
 
+impl From<SshBackendKindRecord> for SshBackendKind {
+    fn from(kind: SshBackendKindRecord) -> Self {
+        match kind {
+            SshBackendKindRecord::Embedded => Self::Embedded,
+            SshBackendKindRecord::System => Self::System,
+        }
+    }
+}
+
 impl From<SshBackendKind> for SshBackendKindRecord {
     fn from(kind: SshBackendKind) -> Self {
         match kind {
@@ -804,6 +814,8 @@ pub struct ResolvedTargetRecord {
     pub proxy_jump: Vec<JumpHopRecord>,
     /// The values that choose where the connection goes, with their sources, in order.
     pub sources: Vec<ValueSourceRecord>,
+    /// The fingerprints of the target's memory keys offered first (the jump hosts get none).
+    pub memory_keys: Vec<KeyFingerprintRecord>,
 }
 
 impl From<&ResolvedTarget> for ResolvedTargetRecord {
@@ -819,6 +831,11 @@ impl From<&ResolvedTarget> for ResolvedTargetRecord {
                 .collect(),
             proxy_jump: target.proxy_jump.iter().map(JumpHopRecord::from).collect(),
             sources: target.sources.iter().map(ValueSourceRecord::from).collect(),
+            memory_keys: target
+                .memory_keys
+                .iter()
+                .map(KeyFingerprintRecord::from)
+                .collect(),
         }
     }
 }

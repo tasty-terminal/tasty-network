@@ -79,12 +79,12 @@ pub use sftp::{
     SftpEntryRecord, SftpFailure, SftpFileKindRecord, SftpMetadataRecord, SftpReader, SftpSession,
 };
 pub use ssh::{
-    KeyFingerprintRecord, PortDiscoveryInput, PortModeKind, SshSettingInput, SshSettingValue,
-    SshSetup, SshTargetFailure, SshTargetInput, SshTargetRecord,
+    KeyFingerprintRecord, MemoryKeyFailure, PortDiscoveryInput, PortModeKind, SshKey,
+    SshSettingInput, SshSettingValue, SshSetup, SshTargetFailure, SshTargetInput, SshTargetRecord,
 };
 pub use ssh_error::{
     ConfigNoteRecord, DiscoveryFailureKind, EffectiveTargetRecord, HostKeyReasonKind,
-    RefusalRecord, SshFailure, TunnelFailure,
+    RefusalRecord, SshFailure, TunnelFailure, UnavailableReasonKind,
 };
 pub use store::{PeerKeyStore, PeerStoreError, PinResult};
 #[cfg(test)]

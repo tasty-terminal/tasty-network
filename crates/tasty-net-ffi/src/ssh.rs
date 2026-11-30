@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use tasty_net_ssh::settings::Value;
 use tasty_net_ssh::{
-    HostKeyQuestion, KeyboardInteractiveRequest, PortDiscoveryConfig, PortMode, SshConnector,
-    SshPrompt as CorePrompt, SshSettings, SshTarget,
+    HostKeyQuestion, KeyFingerprint, KeyboardInteractiveRequest, MemoryKey, MemoryKeyError,
+    PortDiscoveryConfig, PortMode, SshConnector, SshPrompt as CorePrompt, SshSettings, SshTarget,
 };
 use tasty_net_transport::{ConnectionTable, SshTransport};
 
@@ -237,6 +237,12 @@ pub struct SshTargetInput {
     /// The port discovery; needed by `open_ssh_attach` and `open_ssh_request`, not by exec or
     /// SFTP.
     pub discovery: Option<PortDiscoveryInput>,
+    /// Private keys in memory, offered first, in order, at the place of `-i`. The registration
+    /// holds its own reference to each key, so the app can close its `SshKey` handles. Closing
+    /// this record (Kotlin `destroy()` or `use {}`) also closes the `SshKey` objects in it: keep
+    /// the record open while the app uses those keys elsewhere. A target with more than 100 keys
+    /// is registered, but every call that opens it ends with `ConfigRefused`.
+    pub keys: Vec<Arc<SshKey>>,
 }
 
 /// The fingerprint of a private key held in memory.
@@ -247,6 +253,124 @@ pub struct KeyFingerprintRecord {
     /// The fingerprint (`SHA256:...`).
     pub fingerprint: String,
 }
+
+impl From<&KeyFingerprint> for KeyFingerprintRecord {
+    fn from(fingerprint: &KeyFingerprint) -> Self {
+        Self {
+            key_type: fingerprint.key_type.clone(),
+            fingerprint: fingerprint.fingerprint.clone(),
+        }
+    }
+}
+
+/// A private key held in memory for SSH targets ([`SshTargetInput::keys`]). It is made from
+/// the text of a key file (OpenSSH or PEM); the format rules and limits are the core's
+/// (docs/design/ssh-backends.md, memory keys). The constructors hand the text and the
+/// passphrase to the core, which reads the key and wipes both values before it returns; the
+/// object holds the read key only. Nothing gives the key or the passphrase back: the object
+/// shows its fingerprint, and its `Debug` shows nothing else. The key is wiped when the app's
+/// handles, every registration that holds it and every attempt in progress let it go.
+#[derive(uniffi::Object)]
+pub struct SshKey {
+    key: MemoryKey,
+}
+
+impl fmt::Debug for SshKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SshKey")
+            .field("fingerprint", &self.key.fingerprint().to_string())
+            .finish()
+    }
+}
+
+impl PartialEq for SshKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+
+impl Eq for SshKey {}
+
+#[uniffi::export]
+impl SshKey {
+    /// A key without a passphrase, from the text of its key file. The app decodes the file's
+    /// bytes to this text.
+    #[uniffi::constructor]
+    pub fn new(key_text: String) -> Result<Arc<Self>, MemoryKeyFailure> {
+        let key = MemoryKey::new(key_text.into_bytes(), None)?;
+        Ok(Arc::new(Self { key }))
+    }
+
+    /// An encrypted key, from the text of its key file and its passphrase.
+    #[uniffi::constructor]
+    pub fn new_encrypted(
+        key_text: String,
+        passphrase: String,
+    ) -> Result<Arc<Self>, MemoryKeyFailure> {
+        let key = MemoryKey::new(key_text.into_bytes(), Some(passphrase))?;
+        Ok(Arc::new(Self { key }))
+    }
+
+    /// The key's fingerprint.
+    pub fn fingerprint(&self) -> KeyFingerprintRecord {
+        KeyFingerprintRecord::from(self.key.fingerprint())
+    }
+}
+
+/// Why a key in memory could not be read (`MemoryKeyError`). No variant carries the key or the
+/// passphrase.
+#[uniffi::export(Display)]
+#[derive(Debug, uniffi::Error)]
+#[non_exhaustive]
+pub enum MemoryKeyFailure {
+    /// The bytes are not text. The two constructors take a string, so they do not give it.
+    NotText,
+    /// The text is not a key the core can read, or it is past the core's limits.
+    Unreadable,
+    /// A key format or kind the core does not take (PuTTY, security keys, an encrypted PKCS#8
+    /// it does not open).
+    Unsupported,
+    /// The key is encrypted and no passphrase was given.
+    PassphraseRequired,
+    /// The passphrase does not open the key.
+    WrongPassphrase,
+    /// A failure this version does not know.
+    Other {
+        /// The core sentence.
+        detail: String,
+    },
+}
+
+impl From<MemoryKeyError> for MemoryKeyFailure {
+    fn from(error: MemoryKeyError) -> Self {
+        match error {
+            MemoryKeyError::NotText => Self::NotText,
+            MemoryKeyError::Unreadable => Self::Unreadable,
+            MemoryKeyError::Unsupported => Self::Unsupported,
+            MemoryKeyError::PassphraseRequired => Self::PassphraseRequired,
+            MemoryKeyError::WrongPassphrase => Self::WrongPassphrase,
+            other => Self::Other {
+                detail: other.to_string(),
+            },
+        }
+    }
+}
+
+impl fmt::Display for MemoryKeyFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let core = match self {
+            Self::NotText => MemoryKeyError::NotText,
+            Self::Unreadable => MemoryKeyError::Unreadable,
+            Self::Unsupported => MemoryKeyError::Unsupported,
+            Self::PassphraseRequired => MemoryKeyError::PassphraseRequired,
+            Self::WrongPassphrase => MemoryKeyError::WrongPassphrase,
+            Self::Other { detail } => return f.write_str(detail),
+        };
+        write!(f, "{core}")
+    }
+}
+
+impl std::error::Error for MemoryKeyFailure {}
 
 /// A registered SSH target, as [`TastyNet::ssh_targets`](crate::TastyNet::ssh_targets) shows
 /// it.
@@ -340,6 +464,7 @@ impl fmt::Debug for TargetEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TargetEntry")
             .field("discovery", &self.discovery.is_some())
+            .field("memory_keys", &self.target.memory_keys.len())
             .finish_non_exhaustive()
     }
 }
@@ -357,6 +482,7 @@ impl TargetEntry {
         target.ssh_port = input.port;
         target.identity_file = input.identity_file;
         target.extra_options = input.options;
+        target.memory_keys = input.keys.iter().map(|k| k.key.clone()).collect();
         let discovery = input.discovery.map(|d| {
             let config = PortDiscoveryConfig {
                 remote_program: d.remote_program,
@@ -406,8 +532,17 @@ impl TargetEntry {
                     port_file: config.port_file.clone(),
                     explicit_port_file: config.explicit_port_file.clone(),
                 }),
-            keys: Vec::new(),
+            keys: self.fingerprints(),
         }
+    }
+
+    /// The fingerprints of the target's memory keys, in order.
+    fn fingerprints(&self) -> Vec<KeyFingerprintRecord> {
+        self.target
+            .memory_keys
+            .iter()
+            .map(|k| KeyFingerprintRecord::from(k.fingerprint()))
+            .collect()
     }
 }
 
@@ -450,8 +585,9 @@ impl SshState {
             return Err(SshTargetFailure::EmptyAlias);
         }
         let entry = Arc::new(TargetEntry::new(input)?);
+        let fingerprints = entry.fingerprints();
         self.table().insert(alias, entry);
-        Ok(Vec::new())
+        Ok(fingerprints)
     }
 
     /// The registered targets, by alias.

@@ -10,7 +10,7 @@
 #   - 라이브러리의 동적 심벌 표에 두 크레이트의 export가 정의되어 있다. nm으로 정의된 동적 심벌만 읽고
 #     (Linux nm -D --defined-only, macOS nm -gU), 이름이 접두(uniffi_tasty_net_ffi_fn_,
 #     uniffi_tasty_net_ffi_link_test_fn_)와 소문자·숫자·밑줄로만 된 함수 심벌(T)을 센다. 이름 일부만 맞는 줄과
-#     미정의 참조(U)는 세지 않는다. 정해 둔 심벌(TastyNet의 두 생성자, SSH 입구 메서드, 시험 cdylib의
+#     미정의 참조(U)는 세지 않는다. 정해 둔 심벌(TastyNet의 두 생성자, SSH 입구 메서드, SshKey 생성자, 시험 cdylib의
 #     함수)이 꼭 있어야 한다. nm이 없거나 이 OS의 심벌 표를 읽을 줄 모르면 실패한다(건너뛰지 않는다)
 #
 # 사용: bash scripts/check-ffi-bindgen.sh               빌드·생성·판정
@@ -63,13 +63,16 @@ verdict() {
 
 NET_PREFIX=uniffi_tasty_net_ffi_fn_
 APP_PREFIX=uniffi_tasty_net_ffi_link_test_fn_
-# 꼭 있어야 하는 export: tasty_net_ffi는 TastyNet의 두 생성자와 SSH 입구 메서드, 시험 cdylib은 함수 하나.
+# 꼭 있어야 하는 export: tasty_net_ffi는 TastyNet의 두 생성자와 SSH 입구 메서드, 메모리 키 SshKey의 두
+# 생성자, 시험 cdylib은 함수 하나.
 NET_REQUIRED=(
     "${NET_PREFIX}constructor_tastynet_new"
     "${NET_PREFIX}constructor_tastynet_new_with_ssh"
     "${NET_PREFIX}method_tastynet_open_ssh_attach"
     "${NET_PREFIX}method_tastynet_ssh_exec"
     "${NET_PREFIX}method_tastynet_sftp"
+    "${NET_PREFIX}constructor_sshkey_new"
+    "${NET_PREFIX}constructor_sshkey_new_encrypted"
 )
 APP_REQUIRED=${APP_PREFIX}func_link_test_device_id_len
 

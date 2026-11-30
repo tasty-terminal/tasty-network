@@ -7,14 +7,16 @@ use std::time::Duration;
 
 use tasty_net_ssh::{
     ChannelOpenRefused, ConfigNote, HostKeyReason, HostKeyRefusal, NoteAction, NoteClass,
-    PortDiscoveryFailureKind, RefusalNote, RemoteListenerAbsent, SshBackendError, TunnelError,
+    PortDiscoveryFailureKind, RefusalNote, RemoteListenerAbsent, SshBackendError, SshBackendKind,
+    TunnelError, UnavailableReason,
 };
 use tasty_net_transport::{Cause, ConnectError, HandshakeError};
 
 use crate::error::HandshakeFailure;
-use crate::records::{CauseKind, ConnectionCause};
+use crate::records::{CauseKind, ConnectionCause, SshBackendKindRecord};
 use crate::ssh_error::{
     DiscoveryFailureKind, EffectiveTargetRecord, HostKeyReasonKind, SshFailure, TunnelFailure,
+    UnavailableReasonKind,
 };
 
 fn note(keyword: &str, class: NoteClass) -> ConfigNote {
@@ -115,7 +117,33 @@ fn every_backend_error() -> Vec<SshBackendError> {
         SshBackendError::Session {
             detail: "the channel closed".to_string(),
         },
+        SshBackendError::BackendUnavailable {
+            backend: SshBackendKind::System,
+            reason: UnavailableReason::MemoryKey,
+        },
+        SshBackendError::BackendUnavailable {
+            backend: SshBackendKind::Embedded,
+            reason: UnavailableReason::MemoryKey,
+        },
     ]
+}
+
+#[test]
+fn a_backend_that_cannot_serve_the_target_keeps_the_backend_and_the_reason() {
+    let core = SshBackendError::BackendUnavailable {
+        backend: SshBackendKind::System,
+        reason: UnavailableReason::MemoryKey,
+    };
+    assert_eq!(
+        SshFailure::from(&core),
+        SshFailure::BackendUnavailable {
+            backend: SshBackendKindRecord::System,
+            reason: UnavailableReasonKind::MemoryKey,
+        }
+    );
+    for kind in [SshBackendKindRecord::Embedded, SshBackendKindRecord::System] {
+        assert_eq!(SshBackendKindRecord::from(SshBackendKind::from(kind)), kind);
+    }
 }
 
 #[test]

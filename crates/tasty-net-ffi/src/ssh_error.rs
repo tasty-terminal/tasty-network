@@ -10,8 +10,34 @@ use std::time::Duration;
 
 use tasty_net_ssh::{
     ConfigNote, EffectiveTarget, HostKeyReason, HostKeyRefusal, PortDiscoveryFailureKind,
-    RefusalNote, SshBackendError, TunnelError,
+    RefusalNote, SshBackendError, SshBackendKind, TunnelError, UnavailableReason,
 };
+
+use crate::records::SshBackendKindRecord;
+
+/// Why the chosen backend cannot serve a target (`UnavailableReason`).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+#[non_exhaustive]
+pub enum UnavailableReasonKind {
+    /// The target has memory keys; the system backend does not write them to a file for `ssh`.
+    MemoryKey,
+    /// A reason this version does not know.
+    Other {
+        /// The core's name of the reason.
+        name: String,
+    },
+}
+
+impl From<UnavailableReason> for UnavailableReasonKind {
+    fn from(reason: UnavailableReason) -> Self {
+        match reason {
+            UnavailableReason::MemoryKey => Self::MemoryKey,
+            other => Self::Other {
+                name: other.name().to_string(),
+            },
+        }
+    }
+}
 
 /// Why the embedded backend's resolution refused a target (`RefusalNote`).
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -146,6 +172,16 @@ pub enum SshFailure {
         /// The files looked at, in order.
         searched: Vec<String>,
     },
+    /// The backend chosen for the target cannot serve it, so nothing started: the system
+    /// backend and a target with memory keys. Nothing falls back to the other backend. The
+    /// bindings choose the embedded backend, so this comes only from a build that also has the
+    /// system one.
+    BackendUnavailable {
+        /// The backend that was chosen.
+        backend: SshBackendKindRecord,
+        /// Why it cannot serve the target.
+        reason: UnavailableReasonKind,
+    },
     /// The effective target of one purpose could not be read.
     TargetUnresolved {
         /// `tunnel` or `discovery`.
@@ -221,6 +257,10 @@ impl From<&SshBackendError> for SshFailure {
             SshBackendError::NotFound { searched } => Self::NotFound {
                 searched: searched.iter().map(|p| p.display().to_string()).collect(),
             },
+            SshBackendError::BackendUnavailable { backend, reason } => Self::BackendUnavailable {
+                backend: SshBackendKindRecord::from(*backend),
+                reason: UnavailableReasonKind::from(*reason),
+            },
             SshBackendError::TargetUnresolved { purpose, detail } => Self::TargetUnresolved {
                 purpose: (*purpose).to_string(),
                 detail: detail.clone(),
@@ -278,6 +318,21 @@ impl fmt::Display for SshFailure {
                     }
                 }
                 f.write_str(".")
+            }
+            Self::BackendUnavailable { backend, reason } => {
+                let backend = SshBackendKind::from(*backend);
+                match reason {
+                    UnavailableReasonKind::MemoryKey => write!(
+                        f,
+                        "The {backend} SSH backend cannot use the memory keys of this target; the embedded backend can."
+                    ),
+                    UnavailableReasonKind::Other { name } => {
+                        write!(
+                            f,
+                            "The {backend} SSH backend cannot serve this target ({name})."
+                        )
+                    }
+                }
             }
             Self::TargetUnresolved { purpose, detail } => write!(
                 f,
