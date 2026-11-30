@@ -54,6 +54,87 @@ pub(crate) struct Conn {
     pub(crate) handle: Arc<Handle<Client>>,
     rt: tokio::runtime::Handle,
     _jump: Option<Arc<Conn>>,
+    /// The end of the connection's session loop, for the session list.
+    end: Arc<ConnEnd>,
+}
+
+/// The end of one connection's session loop (its russh handler goes when the loop ends, with
+/// the reason [`Client`] heard last), as the session list needs it: the entry of the session
+/// over the connection closes as lost at that end ([`ConnEnd::attach`]).
+#[derive(Default)]
+pub(crate) struct ConnEnd {
+    state: Mutex<EndState>,
+}
+
+#[derive(Default)]
+struct EndState {
+    ended: bool,
+    detail: Option<String>,
+    record: Option<std::sync::Weak<Record>>,
+}
+
+impl ConnEnd {
+    fn state(&self) -> std::sync::MutexGuard<'_, EndState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Why the connection is ending, as the session loop told its handler; the first one is
+    /// kept.
+    pub(crate) fn reason(&self, detail: String) {
+        let mut state = self.state();
+        if state.detail.is_none() {
+            state.detail = Some(detail);
+        }
+    }
+
+    /// The loss of the connection, with its reason.
+    fn lost(&self) -> SshSessionCause {
+        SshSessionCause::Lost {
+            detail: self
+                .state()
+                .detail
+                .clone()
+                .unwrap_or_else(|| "the SSH connection ended".into()),
+        }
+    }
+
+    /// The session loop ended: the attached entry closes as lost (an entry let go here first
+    /// keeps its close).
+    fn ended(&self) {
+        let record = {
+            let mut state = self.state();
+            state.ended = true;
+            state.record.take()
+        };
+        if let Some(record) = record.and_then(|r| r.upgrade()) {
+            record.close(self.lost());
+        }
+    }
+
+    /// Closes `record` as lost when the loop ends, or now when it already ended.
+    fn attach(&self, record: &Arc<Record>) {
+        let ended = {
+            let mut state = self.state();
+            if !state.ended {
+                state.record = Some(Arc::downgrade(record));
+            }
+            state.ended
+        };
+        if ended {
+            record.close(self.lost());
+        }
+    }
+}
+
+/// Held by the russh handler of a connection: its drop is the end of the session loop.
+pub(crate) struct EndGuard(pub(crate) Arc<ConnEnd>);
+
+impl Drop for EndGuard {
+    fn drop(&mut self) {
+        self.0.ended();
+    }
 }
 
 impl Conn {
@@ -99,9 +180,7 @@ impl Drop for Session {
     /// already ended.
     fn drop(&mut self) {
         let cause = if self.conn.is_closed() {
-            SshSessionCause::Lost {
-                detail: "the SSH connection had ended".into(),
-            }
+            self.conn.end.lost()
         } else {
             SshSessionCause::Released
         };
@@ -306,6 +385,7 @@ pub(crate) fn open_within(
         used: Arc::new(LastUsed::now()),
         record,
     });
+    session.conn.end.attach(&session.record);
     {
         let mut pool = ctx.shared.pool();
         pool.retain(|_, s| s.strong_count() > 0);
@@ -551,8 +631,9 @@ async fn connect_chain(
 ) -> Result<Arc<Conn>, SshBackendError> {
     let mut parent: Option<(Arc<Conn>, Vec<String>)> = None;
     for plan in plans {
+        let end = Arc::new(ConnEnd::default());
         let (mut handle, login) = match &parent {
-            None => connect_direct(&plan).await?,
+            None => connect_direct(&plan, &end).await?,
             Some((jump, jump_timeouts)) => {
                 let started = Instant::now();
                 let opened = open_channel(
@@ -596,6 +677,7 @@ async fn connect_chain(
                     Watched::closing(channel.into_stream(), timer),
                     None,
                     Instant::now() + plan.connect_timeout,
+                    &end,
                 )
                 .await?
             }
@@ -624,6 +706,7 @@ async fn connect_chain(
             handle: Arc::new(handle),
             rt: rt.clone(),
             _jump: parent.take().map(|(jump, _)| jump),
+            end,
         });
         parent = Some((conn, plan.channel_timeouts));
     }
@@ -635,7 +718,10 @@ async fn connect_chain(
 }
 
 /// The TCP connection to the first host: its addresses in order, `ConnectionAttempts` rounds.
-async fn connect_direct(plan: &HostPlan) -> Result<(Handle<Client>, Login), SshBackendError> {
+async fn connect_direct(
+    plan: &HostPlan,
+    end: &Arc<ConnEnd>,
+) -> Result<(Handle<Client>, Login), SshBackendError> {
     let fail = |detail: String| SshBackendError::Connect {
         host: plan.host.clone(),
         port: plan.port,
@@ -683,7 +769,7 @@ async fn connect_direct(plan: &HostPlan) -> Result<(Handle<Client>, Login), SshB
                     // russh sets `TCP_NODELAY` only for its own connect.
                     stream.set_nodelay(true).unwrap_or_default();
                     let banner = tried + plan.connect_timeout;
-                    return handshake(plan, stream, Some(addr.ip().to_string()), banner).await;
+                    return handshake(plan, stream, Some(addr.ip().to_string()), banner, end).await;
                 }
                 Ok(Err(e)) => last = format!("{addr}: {e}"),
                 Err(_) => last = format!("{addr}: timed out after {:?}", plan.connect_timeout),
@@ -835,6 +921,7 @@ async fn handshake<S>(
     stream: S,
     address: Option<String>,
     banner_deadline: Instant,
+    end: &Arc<ConnEnd>,
 ) -> Result<(Handle<Client>, Login), SshBackendError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -849,6 +936,7 @@ where
         address,
         refusal: Arc::clone(&refusal),
         given_up,
+        end: EndGuard(Arc::clone(end)),
     };
     let (seen, banner) = tokio::sync::oneshot::channel();
     let stream = BannerWatch::new(stream, seen);

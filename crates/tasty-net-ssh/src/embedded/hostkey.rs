@@ -624,10 +624,32 @@ pub(crate) struct Client {
     pub(crate) refusal: Arc<Mutex<Option<HostKeyRefusal>>>,
     /// The wait on this connection's handshake.
     pub(crate) given_up: GivenUp,
+    /// The end of the connection's session loop: the handler goes when the loop ends.
+    pub(crate) end: super::session::EndGuard,
 }
 
 impl russh::client::Handler for Client {
     type Error = russh::Error;
+
+    /// Keeps why the connection ends for the session list, and ends as russh's default does.
+    async fn disconnected(
+        &mut self,
+        reason: russh::client::DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        match reason {
+            russh::client::DisconnectReason::ReceivedDisconnect(info) => {
+                self.end.0.reason(format!(
+                    "the server ended the connection ({:?}): {}",
+                    info.reason_code, info.message
+                ));
+                Ok(())
+            }
+            russh::client::DisconnectReason::Error(e) => {
+                self.end.0.reason(format!("the SSH connection failed: {e}"));
+                Err(e)
+            }
+        }
+    }
 
     async fn check_server_key(
         &mut self,
