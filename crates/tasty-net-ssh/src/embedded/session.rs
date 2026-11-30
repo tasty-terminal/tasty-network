@@ -935,12 +935,14 @@ async fn connect_direct(
         .iter()
         .map(SocketAddr::ip)
         .find(|ip| crate::local_network::is_local_address(*ip));
-    // A test server on loopback stands for a local network host where a test marks its port.
+    // A test server on loopback stands for a local network host where a test marks its port
+    // or its connector's check.
     #[cfg(test)]
     let first_local = first_local.or_else(|| {
+        let marked = local.is_some_and(|l| local_for_test::has_check(&l.check));
         addrs
             .iter()
-            .find(|a| local_for_test::has(a.port()))
+            .find(|a| marked || local_for_test::has(a.port()))
             .map(SocketAddr::ip)
     });
     if let (Some(local), Some(ip), false) = (local, first_local, mdns)
@@ -1001,12 +1003,50 @@ async fn connect_direct(
 /// Ports whose loopback addresses the local network check is asked about, as a local network
 /// address would be (a test server stands for a host on the local network). A port is marked
 /// while the [`local_for_test::Marked`] guard lives, so an OS port given to another test
-/// afterwards is loopback again.
+/// afterwards is loopback again. A check can be marked instead: then every loopback address of
+/// the connector that asks it is asked about, and no other connector's.
 #[cfg(test)]
 pub(crate) mod local_for_test {
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     static PORTS: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+    static CHECKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+    /// The mark of one check (its address), taken away when it is dropped: the guard goes
+    /// before the check, so no later check at that address is marked.
+    pub(crate) struct MarkedCheck(usize);
+
+    impl Drop for MarkedCheck {
+        fn drop(&mut self) {
+            let mut checks = CHECKS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(at) = checks.iter().position(|c| *c == self.0) {
+                checks.swap_remove(at);
+            }
+        }
+    }
+
+    fn address<T: ?Sized>(check: &Arc<T>) -> usize {
+        Arc::as_ptr(check).cast::<()>().addr()
+    }
+
+    #[must_use = "the check is marked while the guard lives"]
+    pub(crate) fn mark_check<T: ?Sized>(check: &Arc<T>) -> MarkedCheck {
+        let at = address(check);
+        CHECKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(at);
+        MarkedCheck(at)
+    }
+
+    pub(crate) fn has_check(check: &Arc<dyn crate::LocalNetworkCheck>) -> bool {
+        CHECKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&address(check))
+    }
 
     /// The mark of one port, taken away when it is dropped.
     pub(crate) struct Marked(u16);
