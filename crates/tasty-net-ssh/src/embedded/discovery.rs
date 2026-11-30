@@ -96,7 +96,7 @@ impl RemoteRun for EmbeddedRun<'_> {
                 elapsed(),
                 limits.connect_timeout,
             );
-            PortDiscoveryError::new(kind, format!("{what}: {e}"))
+            PortDiscoveryError::connection_failed(kind, what, e)
         };
         // A refused resolution (this purpose and command only, such as `Match command`) keeps
         // its structure, so the caller sees the refused directive and does not retry. So does

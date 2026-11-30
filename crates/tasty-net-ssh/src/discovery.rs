@@ -277,6 +277,10 @@ pub struct PortDiscoveryError {
     /// connection was refused by the local network check or blocked by Android
     /// ([`SshBackendError::LocalNetworkDenied`], [`SshBackendError::LocalNetworkBlocked`]).
     pub(crate) refusal: Option<Box<SshBackendError>>,
+    /// The embedded backend's failure to connect, check the host key or authenticate. Unlike
+    /// `refusal` it does not stop the lookup: the kind, the fallback and the choice of the
+    /// representative failure stay those of a failed connection.
+    pub(crate) cause: Option<Box<SshBackendError>>,
 }
 
 /// The door of the memory keys ([`crate::memory_key::count_limit`]) for the port discovery
@@ -295,6 +299,7 @@ impl PortDiscoveryError {
             detail,
             exit_code: None,
             refusal: None,
+            cause: None,
         }
     }
 
@@ -309,6 +314,19 @@ impl PortDiscoveryError {
             format!("{what}: {refusal}"),
         );
         error.refusal = Some(Box::new(refusal));
+        error
+    }
+
+    /// The error of a lookup whose SSH connection failed with `cause` (not a configuration
+    /// refusal): a failure of kind `kind` that also keeps `cause` for [`Self::ssh_error`].
+    #[cfg(feature = "embedded-ssh")]
+    pub(crate) fn connection_failed(
+        kind: PortDiscoveryFailureKind,
+        what: &str,
+        cause: SshBackendError,
+    ) -> Self {
+        let mut error = Self::new(kind, format!("{what}: {cause}"));
+        error.cause = Some(Box::new(cause));
         error
     }
 
@@ -358,6 +376,16 @@ impl PortDiscoveryError {
                     | SshBackendError::LocalNetworkBlocked { .. }
             )
         })
+    }
+
+    /// The SSH backend error the lookup ended with: the refusal of [`Self::config_refused`] or
+    /// [`Self::local_network`], or the embedded backend's failure to connect, check the host
+    /// key or authenticate. None
+    /// when the lookup ended otherwise (the remote command, the system backend's `ssh`, the
+    /// budget, a cancel). When several modes failed, it is the error of the representative
+    /// failure this error is. It changes neither the kind nor whether the lookup stopped.
+    pub fn ssh_error(&self) -> Option<&SshBackendError> {
+        self.refusal.as_deref().or(self.cause.as_deref())
     }
 }
 
@@ -974,5 +1002,71 @@ mod local_wait_tests {
         // A shorter wait gives back about itself.
         let left = next_budget(step / 2);
         assert!(left > step / 4 && left <= step / 2, "{left:?}");
+    }
+}
+
+#[cfg(all(test, feature = "embedded-ssh"))]
+mod cause_tests {
+    use super::*;
+
+    fn auth_failed() -> SshBackendError {
+        SshBackendError::AuthFailed {
+            user: "u".to_string(),
+            host: "h".to_string(),
+            tried: vec!["publickey".to_string()],
+            notes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_connection_failure_keeps_its_backend_error_without_stopping_the_lookup() {
+        let error = PortDiscoveryError::connection_failed(
+            PortDiscoveryFailureKind::SshConnectionFailed,
+            "subcommand",
+            auth_failed(),
+        );
+        assert_eq!(error.kind(), PortDiscoveryFailureKind::SshConnectionFailed);
+        assert_eq!(error.ssh_error(), Some(&auth_failed()));
+        assert!(error.config_refused().is_none());
+        assert!(!error.stops());
+        assert_eq!(
+            error.to_string(),
+            PortDiscoveryFailureKind::SshConnectionFailed.to_string()
+        );
+        assert_eq!(error.detail(), format!("subcommand: {}", auth_failed()));
+    }
+
+    #[test]
+    fn auto_falls_back_past_a_failure_with_a_backend_error_and_picks_as_before() {
+        let mut tried = Vec::new();
+        let picked = auto_chain::<(), _>(|m| {
+            tried.push(m);
+            Err(match m {
+                PortMode::Subcommand => PortDiscoveryError::connection_failed(
+                    PortDiscoveryFailureKind::SshConnectionFailed,
+                    "subcommand",
+                    auth_failed(),
+                ),
+                _ => PortDiscoveryError::new(PortDiscoveryFailureKind::TimedOut, "file"),
+            })
+        })
+        .unwrap_err();
+        assert_eq!(tried, AUTO_FALLBACK_CHAIN.to_vec());
+        assert_eq!(picked.kind(), PortDiscoveryFailureKind::TimedOut);
+        assert!(picked.ssh_error().is_none());
+    }
+
+    #[test]
+    fn the_representative_failure_carries_its_own_backend_error() {
+        let picked = pick_most_informative(vec![
+            PortDiscoveryError::new(PortDiscoveryFailureKind::PortParseFailed, "a"),
+            PortDiscoveryError::connection_failed(
+                PortDiscoveryFailureKind::SshConnectionFailed,
+                "b",
+                auth_failed(),
+            ),
+        ]);
+        assert_eq!(picked.kind(), PortDiscoveryFailureKind::SshConnectionFailed);
+        assert_eq!(picked.ssh_error(), Some(&auth_failed()));
     }
 }
