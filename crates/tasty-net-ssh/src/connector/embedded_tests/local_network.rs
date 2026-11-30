@@ -458,9 +458,12 @@ fn the_wait_for_the_check_is_not_counted_against_the_discovery_budget() {
 #[test]
 fn a_connection_that_fails_at_once_after_a_long_check_is_no_time_out_of_port_discovery() {
     let dir = Dir::new("lan-discovery-class");
-    // A loopback port nothing listens on: the connection is refused at once.
-    let (held, port) = own_port();
-    drop(held);
+    // A loopback port the test holds bound and never listens on: the connection is refused
+    // at once, and no other test gets the port while it is marked (the mark goes first).
+    let held = tokio::net::TcpSocket::new_v4().expect("a socket");
+    held.bind("127.0.0.1:0".parse().expect("an address"))
+        .expect("a port");
+    let port = held.local_addr().expect("its address").port();
     let _marked = local_for_test::mark(port);
     // The wait is longer than the connect timeout the failure is compared with. The timeout
     // leaves room for a refusal that is not at once (Windows tries a refused loopback port

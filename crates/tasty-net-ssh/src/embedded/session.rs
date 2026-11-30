@@ -2785,8 +2785,8 @@ mod attempt_life_tests {
     }
 
     /// A check of `check` with `timeout`, `cancel`, and the connector's places `waiting`.
-    fn local(
-        check: &Arc<Counting>,
+    fn local<C: crate::LocalNetworkCheck + 'static>(
+        check: &Arc<C>,
         timeout: Duration,
         cancel: Option<SshCancel>,
         waiting: &Arc<AtomicUsize>,
@@ -2848,13 +2848,17 @@ mod attempt_life_tests {
         let cancelled = local(&check, Duration::from_secs(5), Some(cancel), &waiting);
         let mut past = local(&check, Duration::from_secs(5), None, &waiting);
         past.deadline = Some(Instant::now());
-        for ended in [cancelled, past] {
+        // Cancelled while every place of the connector is taken: still no denial for the
+        // full places, and the places stay as they were.
+        let full = crate::settings::LOCAL_NETWORK_CHECKS_MAX;
+        for (ended, taken) in [(cancelled, full), (past, 0)] {
+            waiting.store(taken, Ordering::SeqCst);
             let answer = rt.block_on(async {
                 tokio::time::timeout(Duration::from_millis(200), ended.allows("h", None)).await
             });
             // Pending: the bound around the open ends it as cancelled or out of time.
-            assert!(answer.is_err());
-            assert_eq!((calls(&check), places(&waiting)), (0, 0));
+            assert!(answer.is_err(), "{answer:?}");
+            assert_eq!((calls(&check), places(&waiting)), (0, taken));
         }
     }
 
@@ -2898,26 +2902,68 @@ mod attempt_life_tests {
         drop(rt2);
     }
 
+    /// A check that tells when its callback started, allows once the gate opens, and counts
+    /// its calls.
+    struct Gated {
+        started: Mutex<mpsc::Sender<()>>,
+        gate: Mutex<mpsc::Receiver<()>>,
+        calls: AtomicUsize,
+    }
+
+    impl crate::LocalNetworkCheck for Gated {
+        fn allow(&self, _host: &str, _addr: Option<IpAddr>) -> bool {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let _told = self.started.lock().expect("started").send(()).is_ok();
+            // Opened by a send or by the drop of the sender.
+            let _opened = self.gate.lock().expect("gate").recv().is_ok();
+            true
+        }
+    }
+
+    /// A waker that records that it was woken.
+    struct Woken(AtomicBool);
+
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
     #[test]
     fn an_allow_that_returns_after_the_check_deadline_is_no_allow_when_both_are_ready() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .expect("runtime");
+        let _entered = rt.enter();
         let waiting = Arc::new(AtomicUsize::new(0));
-        let check = counting(true, Duration::from_millis(300));
-        let late = local(&check, Duration::from_millis(100), None, &waiting);
-        let allowed = rt.block_on(async {
-            let mut asking = std::pin::pin!(late.allows("h", None));
-            let first = std::future::poll_fn(|cx| Poll::Ready(asking.as_mut().poll(cx))).await;
-            assert!(first.is_pending());
-            // The runtime's only thread is held past the deadline and the answer: both are
-            // ready when the wait is polled again.
-            std::thread::sleep(Duration::from_millis(600));
-            asking.await
+        let (started, start) = mpsc::channel();
+        let (open, gate) = mpsc::channel();
+        let check = Arc::new(Gated {
+            started: Mutex::new(started),
+            gate: Mutex::new(gate),
+            calls: AtomicUsize::new(0),
         });
-        assert!(!allowed);
-        assert_eq!((calls(&check), places(&waiting)), (1, 0));
+        let timeout = Duration::from_secs(5);
+        let late = local(&check, timeout, None, &waiting);
+        // Polled by hand and never by the runtime, which does not run its timers meanwhile:
+        // only the end of the job wakes the waker.
+        let woken = Arc::new(Woken(AtomicBool::new(false)));
+        let waker = std::task::Waker::from(Arc::clone(&woken));
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut asking = std::pin::pin!(late.allows("h", None));
+        assert!(asking.as_mut().poll(&mut cx).is_pending());
+        let polled = Instant::now();
+        start
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the callback started");
+        // The check's deadline passes while the callback runs; it allows after it.
+        wait_until(|| Instant::now() > polled + timeout);
+        open.send(()).expect("the gate");
+        // The job's answer is ready (its end woke the wait) when the wait is polled again.
+        wait_until(|| woken.0.load(Ordering::SeqCst) && places(&waiting) == 0);
+        assert_eq!(asking.as_mut().poll(&mut cx), Poll::Ready(false));
+        assert_eq!(check.calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
