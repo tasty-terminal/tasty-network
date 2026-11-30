@@ -669,6 +669,63 @@ fn a_cancel_ends_an_open_that_waits_for_the_app() {
     server.stop();
 }
 
+/// E8: a cancel ends an attach whose port discovery waits for the app's password; a later
+/// call with the same handle is cancelled at once. The record is never read.
+#[test]
+fn a_cancel_ends_a_port_discovery_that_waits_for_the_app() {
+    let app = App::new("ffi-cancel-discovery");
+    let server = served(
+        &app,
+        Secrets {
+            password: Some("pw".to_string()),
+            rounds: vec![],
+        },
+        ACCEPT_NEW,
+    );
+    let (asked_tx, asked_rx) = mpsc::channel();
+    let (hold_tx, hold_rx) = mpsc::channel::<()>();
+    let answers = Arc::new(Answers {
+        password: Some("pw".to_string()),
+        hold: Mutex::new(Some(hold_rx)),
+        asked: Mutex::new(Some(asked_tx)),
+        ..Answers::default()
+    });
+    let net = app.net(vec![], prompt_of(&answers));
+    let mut t = target(Some(explicit(&app.dir.path().join("no-record.json"))));
+    t.options = vec![
+        "PreferredAuthentications=password".to_string(),
+        "PubkeyAuthentication=no".to_string(),
+    ];
+    net.set_ssh_target("h".to_string(), t).expect("target");
+    let cancel = CancelHandle::new();
+    let opening = {
+        let (net, cancel) = (Arc::clone(&net), Arc::clone(&cancel));
+        std::thread::spawn(move || {
+            net.open_ssh_attach("h".to_string(), attach_options(), Some(cancel))
+                .map(|_| ())
+        })
+    };
+    asked_rx.recv_timeout(STEP).expect("the password question");
+    cancel.cancel();
+    match opening.join().expect("opening") {
+        Err(HandshakeFailure::Cancelled) => {}
+        Err(other) => panic!("{other}"),
+        Ok(()) => panic!("a cancelled discovery attached"),
+    }
+    let calls = answers.calls();
+    assert!(
+        calls.len() == 1 && calls[0].starts_with("password u@"),
+        "{calls:?}"
+    );
+    // The question outlives the cancelled call until the app returns.
+    drop(hold_tx);
+    assert!(matches!(
+        net.open_ssh_attach("h".to_string(), attach_options(), Some(cancel)),
+        Err(HandshakeFailure::Cancelled)
+    ));
+    server.stop();
+}
+
 /// The record of the scene's `demo-server`, with its token.
 fn token_of(record: &Path) -> String {
     let text = std::fs::read_to_string(record).expect("the record");

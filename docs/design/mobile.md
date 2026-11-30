@@ -353,7 +353,7 @@ director 추천(2856)은 바인딩 크레이트를 이 레포 안 `tasty-net-ffi
 | SFTP 열기 | 듣는다 |
 | SFTP 연 뒤 | 듣지 않는다. `force_close()`로 끝낸다 |
 
-한 손잡이는 한 시도용이다. exec·SFTP에 같은 손잡이를 둘 이상 주면 `cancel()`이 함께 취소한다. 시험은 `a_cancel_ends_an_open_that_waits_for_the_app`이다.
+한 손잡이는 한 시도용이다. exec·SFTP에 같은 손잡이를 둘 이상 주면 `cancel()`이 함께 취소한다. 시험은 `a_cancel_ends_a_port_discovery_that_waits_for_the_app`(포트 발견의 인증 질문 대기)와 `a_cancel_ends_an_open_that_waits_for_the_app`(exec 열기의 질문 대기, 미리 취소된 exec·SFTP 열기)이다. 터널 단계 취소의 FFI 시험은 아직 없다(코어 시험이 본다).
 
 비밀:
 
