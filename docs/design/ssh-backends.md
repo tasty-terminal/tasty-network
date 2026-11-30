@@ -26,7 +26,7 @@
 
 ## feature 계약
 
-[크레이트 구성](crates.md#의존-방향)의 "feature로 기능을 켜고 끄지 않는다"의 예외는 이 계약 하나다. 후속 작업 순서에 따라 두 단계로 들어간다.
+[크레이트 구성](crates.md#의존-방향)의 "feature로 기능을 켜고 끄지 않는다"의 SSH 예외는 이 계약이다(다른 예외인 transport의 `p2p`는 [전송 추상화](transport.md#feature-p2p)). 후속 작업 순서에 따라 두 단계로 들어간다.
 
 ### 1단계: transport ssh feature 분리 (내장 백엔드 전)
 
@@ -77,7 +77,7 @@
 - 세 enum이 모두 `#[non_exhaustive]`라서 소비자의 `match`는 어느 조합에서도 `_` 갈래를 이미 갖는다. 변형이 사라져도 소비자 코드는 그대로 컴파일된다.
 - 원인 코드 문자열 `discovery_failed`(`info.rs:197`)는 `ssh`가 꺼진 빌드에서 나오지 않을 뿐 다른 뜻으로 다시 쓰지 않는다. 연결 목록 타입에는 serde 직렬화가 없다(transport의 `connection_table`에 `Serialize` 0건). 외부 표현은 `Cause::as_str()`의 코드뿐이다.
 - FFI 모양: `tasty-net-ffi`는 늘 `embedded-ssh`로 빌드하므로([모바일 바인딩 층](mobile.md#바인딩-층)) FFI에 보이는 변형은 조합에 따라 달라지지 않는다. SSH 없는 transport는 Rust 소비자만 쓰는 조합이다.
-- 남는 공개 항목: `Transport`·`Listener`·`RawChannel`·`Link`, handshake v2, 메모리 전송, P2P 어댑터, `ConnectionTable`과 그 설정값, `Redialer`, `Phase`의 `PortDiscovery`·`Tunnel`, `PathKind`의 `ssh_forward`·`ssh_role_reversed`·`ssh_inbound`, `Cause::TunnelFailed`·`TunnelExited`·`RemoteListenerAbsent`(SSH 타입을 싣지 않는 unit·문자열 변형), `Via::Ssh{target, remote_port}`. 받는 쪽 `ssh_inbound`는 꺼진 빌드에서도 생긴다(상대가 SSH로 연 연결을 루프백 listener로 받는다).
+- 남는 공개 항목: `Transport`·`Listener`·`RawChannel`·`Link`, handshake v2, 메모리 전송, P2P 어댑터(feature `p2p`일 때), `ConnectionTable`과 그 설정값, `Redialer`, `Phase`의 `PortDiscovery`·`Tunnel`, `PathKind`의 `ssh_forward`·`ssh_role_reversed`·`ssh_inbound`, `Cause::TunnelFailed`·`TunnelExited`·`RemoteListenerAbsent`(SSH 타입을 싣지 않는 unit·문자열 변형), `Via::Ssh{target, remote_port}`. 받는 쪽 `ssh_inbound`는 꺼진 빌드에서도 생긴다(상대가 SSH로 연 연결을 루프백 listener로 받는다).
 - 2단계에서 더하는 unit 원인 `Cause::SshBackendUnavailable`(`ssh_backend_unavailable`)과 `Cause::SshConfigRefused`(`ssh_config_refused`)도 SSH 타입을 싣지 않으므로 조합과 관계없이 남는다.
 
 내부 항목의 처리:

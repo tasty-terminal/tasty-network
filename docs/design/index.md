@@ -33,7 +33,7 @@
 | tasty-ssh 의존 | i18n → 오류 enum + 영어 `Display`(a), utils → 이 레포에서 자체 구현, reaper → 자식 생성 훅 주입(b), remote-profiles → 값 타입만 두고 프로필 함수는 tasty에(c). 남는 tasty 의존 0 | [레포 경계](repo-boundary.md#tasty-ssh-역방향-의존-끊기) |
 | 크레이트 | `tasty-net-{frame, ssh, identity, transport, p2p, rendezvous, topology}` + 시험·예제 `tasty-net-demo` + `rendezvous/`(서버 배포 패키지) | [크레이트 구성](crates.md) |
 | P2P 구조 | iroh를 쓰지 않는다. rendezvous 서버(반사·펀칭 조정만, 중계 코드 경로 없음) + 펀칭된 UDP 위 quinn QUIC. 인증은 기기 키 raw public key(RFC 7250) | [P2P](p2p.md), [rendezvous](rendezvous.md) |
-| P2P 격리 | p2p·rendezvous는 identity만 쓴다(p2p → rendezvous). transport가 p2p를 어댑터로 쓰고 `P2pCloseReason`은 p2p가 정의한다 | [크레이트 구성](crates.md#p2p-크레이트-격리) |
+| P2P 격리 | p2p·rendezvous는 identity만 쓴다(p2p → rendezvous). transport가 p2p를 어댑터로 쓰고(feature `p2p`, 기본 꺼짐) `P2pCloseReason`은 p2p가 정의한다 | [크레이트 구성](crates.md#p2p-크레이트-격리) |
 | P2P 정책 | 기본 꺼짐, 켰을 때만 서버 연결, 거는 쪽도 켜야 함, 같은 서버의 기기끼리만(비교 로직 없음), 전역 discovery 없음, 펀칭 실패 = 연결 실패(중계 없음). Q3 보류는 중계 경로가 없어 저절로 충족 | [P2P](p2p.md#정책) |
 | 연결 상태 | P2P는 상태 기계와 원인 포함 이벤트. 세 경로를 모은 연결 목록은 transport | [P2P](p2p.md#상태-기계), [전송 추상화](transport.md#연결-목록) |
 | 설정값 | 모든 타이머·횟수·상한은 설정 가능하고 적용값·출처를 조회할 수 있다. 새 P2P 크레이트부터 적용, 기존 크레이트 identity·topology·ssh·transport·frame도 맞춤(크레이트마다의 범위는 표) | [크레이트 구성](crates.md#설정값-규칙) |

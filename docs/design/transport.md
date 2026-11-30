@@ -56,6 +56,36 @@ dialer는 메시지 1에 연결 토큰(SSH 경로)을, bulk 채널의 메시지 
 - 요청 결과 값(`result`)과 프레임 내용은 소비자 데이터라 바꾸지 않는다.
 - 받는 쪽도 같은 방식으로 가린다. 받는 쪽이 기대하는 토큰(`AcceptConfig`의 토큰)과, bulk 채널에서는 메시지 1이 보인 bulk 자격이 그 끝의 비밀이다. 그 값을 아는 dialer가 자기 `instance_id`·capability 이름·`ext`에 넣어 오면, 받는 쪽이 이 끝 밖으로 내보내는 값(받는 쪽 `PeerInfo`의 표시형과 `Debug`, 받는 쪽 `Link::shown_ext`·`BulkChannel::shown_ext`, 그것을 복제하는 연결 목록 `ssh_inbound`·P2P 항목의 `peer.instance_id`, 이벤트, `Link`·`BulkChannel`·`RequestServer`의 `Debug`, 도메인 콜백 입력의 `shown_ext`와 `Debug`)에서 가린다. 도메인 콜백 입력(`AttachRequest`·`BulkRequest`의 peer·`ext`, `accept_request`의 peer)과 `PeerInfo::instance_id`·`caps`, 받는 쪽 `Link::ext`·`BulkChannel::ext`는 위 "원값을 쓰는 판정"이라 받은 그대로다. 받는 쪽 오류는 고정 사유만 싣고 상대 글을 싣지 않는다. 다만 handshake의 I/O 오류 글(`HandshakeError::Io`, 그것에서 나온 연결 목록의 `Cause::ConnectFailed`와 이벤트)은 전송이 준 글을 옮기고, 종료 문구를 I/O 오류 글에 싣는 전송에서는 상대의 글이 들어갈 수 있다. 그래서 그 글도 기대 토큰과, bulk 채널에서는 메시지 1이 보인 bulk 자격으로 가린다. attach의 성공 ACK가 보낸 bulk 자격도 그 뒤 실패의 글에서 가린다(ACK 쓰기와 flush의 실패, 그 뒤 프레이밍 설정의 실패 등 링크를 넘기기 전의 모든 실패). 그 ACK가 상대에게 닿은 뒤에는 상대가 그 자격을 종료 문구에 실어 돌려보낼 수 있기 때문이다. P2P 스트림에서 이 끝이 첫 줄(메시지 1)을 읽다 실패했을 때도 같다. 이때는 시도 취소와 상대의 종료 코드를 먼저 가른 뒤 남은 I/O 오류를 기대 토큰으로 가린다(아직 메시지 1을 읽지 못해 bulk 자격은 모른다). TCP 경로는 소비자가 첫 줄을 읽어 넘기므로 이 라이브러리가 읽지 않는다. 성립한 링크·bulk 채널의 읽기·쓰기 오류 글도 dialer 쪽과 같이 기대 토큰과 그 링크의 bulk 자격으로 가린다. 로그는 위 "로그"를 따른다. 요청 채널의 요청 `params`는 소비자 데이터라 바꾸지 않는다.
 
+## feature `p2p`
+
+transport의 P2P 어댑터와 `tasty-net-p2p` 의존은 feature `p2p` 뒤에 있다(`p2p = ["dep:tasty-net-p2p"]`). 기본값은 `default = ["system-ssh"]`이고 `p2p`는 들지 않는다. director 요청(2026-12-01, 기본 꺼짐 원칙)에 따라, P2P를 쓰지 않는 소비자에게 quinn·rustls·tokio와 tracing의 `log` feature를 들이지 않는다. P2P를 쓰는 소비자는 transport에 `features = ["p2p"]`를 켠다. workspace 안에서는 `tasty-net-ffi`(`["embedded-ssh", "p2p"]`)와 `tasty-net-demo`(`["p2p"]`)다. [크레이트 구성](crates.md#의존-방향)의 "feature로 기능을 켜고 끄지 않는다"의 예외이고, [SSH 백엔드 feature](ssh-backends.md#feature-계약)와 같은 규칙을 쓴다.
+
+- cfg 경계: `tasty-net-p2p`의 타입을 싣는 항목만 `#[cfg(feature = "p2p")]`로 뺀다. P2P를 뜻하지만 그 크레이트의 타입을 싣지 않는 항목은 조합과 관계없이 남는다.
+- 빠지는 enum 변형은 모두 `#[non_exhaustive]` enum에 있다. 그래서 feature 통합으로 변형이 생기거나 사라져도 소비자의 `match`는 이미 `_` 갈래를 가진다. `#[non_exhaustive]`가 아닌 enum에서는 변형을 빼지 않는다.
+- 꺼진 빌드에서 부르는 곳이 없어지는 내부 도우미는 cfg로 빼거나, SSH도 쓰는 것은 `ssh`·`p2p`가 모두 꺼진 빌드에서만 `dead_code`를 허용한다(workspace의 `dead_code = "deny"`).
+- workspace 빌드에서는 ffi·demo가 켠 `p2p`가 feature 통합으로 transport에 늘 켜진다. 꺼진 조합은 transport 단독으로만 보인다.
+
+### `p2p`가 꺼진 transport에서 사라지는 것
+
+| 항목 | 지금 자리 | 비고 |
+|---|---|---|
+| `P2pTransport`, `P2pListener`, `P2pListenerConfig`, `P2pInbound` | `src/p2p/`, `src/lib.rs` 다시 내보내기 | 모듈 `p2p`째 빠진다 |
+| `P2pCloseReason` 다시 내보내기 | `src/reject.rs`, `src/lib.rs` | 정의는 `tasty-net-p2p`에 있다 |
+| `ConnectError::P2p(P2pError)` | `src/transport.rs` | `ConnectError`는 `#[non_exhaustive]` |
+| `HandshakeError::Closed(P2pCloseReason)` | `src/reject.rs` | `HandshakeError`는 `#[non_exhaustive]` |
+| 연결 목록 `Cause::P2pConnect`·`Cause::P2p`·`Cause::P2pClosed`, `Phase::P2p`, `Via::Rendezvous` | `src/connection_table/info.rs` | 셋 모두 `#[non_exhaustive]` |
+| `ConnectionInfo.attempt` 필드 | 같다 | `ConnectionInfo`는 `#[non_exhaustive]` |
+| `From<&P2pError> for P2pFailureKind` | 같다 | `P2pFailureKind` 자체는 남는다 |
+| `settings::SettingValue::P2p`, `settings::SettingSource::P2p` | `src/settings.rs` | 둘 다 `#[non_exhaustive]` |
+| `ChannelControl::close_reason`(기본 구현이 있는 trait 메서드), `Link::close_reason` | `src/channel.rs`, `src/link.rs` | 반환 타입이 `P2pCloseReason`이다 |
+
+- 원인 코드 문자열 `p2p_connect_failed`·`p2p_closed`와 `tasty-net-p2p`의 원인 이름은 꺼진 빌드에서 나오지 않을 뿐 다른 뜻으로 다시 쓰지 않는다.
+- 남는 공개 항목: `TransportKind::P2p`, `DialAuth::P2p`, `PathKind::P2pUdp`, `EdgeTransport::P2pUdp`, `HandshakeError::PeerMismatch`, `ConnectError::SelfAttach`, `Cause::P2pUnavailable`, `P2pFailureKind`, `ConnectionInfo.p2p_id`, `accept_p2p_handshake`, `settings::P2P_ACCEPT_QUEUE_LIMIT`과 `DEFAULTS`의 `p2p.accept_queue_limit` 행. 설정 조회에는 P2P 받는 쪽이 없으므로 그 행이 보이지 않는다(`ssh_transport.*` 행과 같다).
+- 꺼진 빌드의 `ConnectError::SelfAttach`는 연결 목록에서 `Cause::HandshakeFailed`(재시도 안 함)로 분류한다. `ConnectError::is_retryable`의 `SelfAttach`가 false인 것과 같다. 꺼진 빌드에서 그 변형을 내는 곳은 없다(만드는 곳은 P2P 어댑터뿐이다).
+- 꺼진 빌드에서 handshake의 실패 분류는 QUIC 종료 코드를 보지 않는다. 채널이 종료 코드를 주지 않는 지금의 SSH·메모리 채널 순서와 같다.
+- 의존 그래프: 기본·`--no-default-features` 빌드의 일반 의존에 `tasty-net-p2p`·`tasty-net-rendezvous`·quinn·rustls·tokio가 없고, tracing의 `log` feature가 켜지지 않는다. `--no-default-features --features embedded-ssh` 빌드에는 P2P 묶음이 없다(tokio는 내장 SSH가 들인다). 시험 전용 dev 의존 rendezvous는 P2P 시험만 쓴다.
+- 확인: 검사 단계 `scripts/check.sh transport-no-p2p`([CI](../dev-guide/ci.md))가 의존 그래프를 `--features p2p` 그래프와 대조해 판정하고, 기본 조합의 clippy·시험·문서와 `--no-default-features --features p2p`의 clippy·문서를 돌린다. 판정 조건은 그 스크립트가 정본이다.
+
 ## 채널 대응
 
 | 채널 | SSH(정방향·역할 반전) | P2P | 메모리(시험) |
@@ -117,7 +147,7 @@ tasty attach writer의 종료 순서(`tasty:crates/tasty-remote/src/transport.rs
 
 ### P2P의 닫기 범위
 
-P2P에서 두 endpoint 사이의 QUIC 연결 하나를 그 위의 모든 링크와 채널이 함께 쓴다. 아래 규칙은 transport의 P2P 어댑터가 지킨다. `tasty-net-p2p`는 스트림·연결·종료 코드의 수단만 준다([P2P](p2p.md#스트림과-연결-어댑터와의-경계)). 한 연결 위에 attach 링크 여럿과 요청 채널이 있을 수 있다.
+P2P에서 두 endpoint 사이의 QUIC 연결 하나를 그 위의 모든 링크와 채널이 함께 쓴다. 아래 규칙은 transport의 P2P 어댑터([feature `p2p`](#feature-p2p))가 지킨다. `tasty-net-p2p`는 스트림·연결·종료 코드의 수단만 준다([P2P](p2p.md#스트림과-연결-어댑터와의-경계)). 한 연결 위에 attach 링크 여럿과 요청 채널이 있을 수 있다.
 
 | 일어난 일 | 닫히는 것 | 닫는 방식 | 남는 것 |
 |---|---|---|---|

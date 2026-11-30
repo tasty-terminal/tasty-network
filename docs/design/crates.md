@@ -10,7 +10,7 @@
 | `tasty-net-ssh` | `crates/tasty-net-ssh` | 가안 그대로 | 시스템 `ssh` 실행, `-L` 터널, 원격 포트 발견, 셸 감지, 취소, backoff, 리스너 판정, 자식 생성 훅. 후속 작업으로 내장(russh) 백엔드, 백엔드 선택, exec, SFTP가 더해진다(SFTP 읽기는 conductor M4 2단계 step S4에서 `sftp.rs`·`embedded/sftp.rs`·`system/sftp.rs`로 들어갔다, [SSH 백엔드](ssh-backends.md)) | ssh-config(시스템 전용 빌드는 지시어 목록만 쓴다) |
 | `tasty-net-ssh-config` | `crates/tasty-net-ssh-config` | 새로 정함(2026-11-27). OpenSSH 해석 이식 1단계가 `ssh_config` 해석으로 만들었고 2단계가 known_hosts 해석과 호스트 키 판정, `IdentityFile`·`CertificateFile` 펼침을 더했다 | OpenSSH 10.6p2의 `ssh_config` 해석과 known_hosts 해석을 옮긴 코드, 지시어 분류, 호스트 키 판정. 라이선스가 다른 유일한 크레이트다(아래 "라이선스", [SSH 백엔드](ssh-backends.md#openssh-해석-이식-크레이트)) | 없음 |
 | `tasty-net-identity` | `crates/tasty-net-identity` | 가안 그대로 | 기기 키·기기 ID, 서명·검증, 연결 토큰, 권한 걸린 비밀 파일, TOFU 판정 | 없음 |
-| `tasty-net-transport` | `crates/tasty-net-transport` | 가안 그대로 | 전송 trait, 논리 채널, handshake v2, 역할, bulk 자격, 요청 채널, heartbeat 송수신, SSH 정방향·역할 반전 전송, 메모리 전송, P2P 어댑터(`tasty-net-p2p`의 스트림 → `RawChannel`, 연결 공유), 세 경로를 모은 연결 목록([전송 추상화](transport.md#연결-목록)). `P2pCloseReason`은 p2p의 것을 다시 내보낸다 | frame, ssh(내부 feature `ssh`가 켜질 때만. `ssh`는 백엔드 feature `system-ssh`(기본)·`embedded-ssh`가 켠다, [SSH 백엔드](ssh-backends.md#feature-계약)), identity, p2p |
+| `tasty-net-transport` | `crates/tasty-net-transport` | 가안 그대로 | 전송 trait, 논리 채널, handshake v2, 역할, bulk 자격, 요청 채널, heartbeat 송수신, SSH 정방향·역할 반전 전송, 메모리 전송, P2P 어댑터(`tasty-net-p2p`의 스트림 → `RawChannel`, 연결 공유), 세 경로를 모은 연결 목록([전송 추상화](transport.md#연결-목록)). `P2pCloseReason`은 p2p의 것을 다시 내보낸다 | frame, ssh(내부 feature `ssh`가 켜질 때만. `ssh`는 백엔드 feature `system-ssh`(기본)·`embedded-ssh`가 켠다, [SSH 백엔드](ssh-backends.md#feature-계약)), identity, p2p(feature `p2p`가 켜질 때만, 기본 꺼짐, [전송 추상화](transport.md#feature-p2p)) |
 | `tasty-net-p2p` | `crates/tasty-net-p2p` | 다시 정함(2026-11-27, iroh 제거) | P2P 소켓과 패킷 나누기, NAT 판별, 펀칭, quinn 연결과 스트림, 기기 키 인증, 페어링 허용 목록, 상태 기계·연결 정보·설정값 조회, `P2pCloseReason`과 QUIC 종료 코드 표, 소유 런타임과 동기 API | identity, rendezvous |
 | `tasty-net-rendezvous` | `crates/tasty-net-rendezvous` | 새로 정함(2026-11-27) | 라이브러리: 조정 메시지 형식, STUN 부분 집합 코덱, 펀칭 프로브 형식, raw public key TLS 설정, 서버 본체(상태·상한·접근 정책). 실행 파일 `tasty-rendezvous` | identity |
 | `tasty-net-topology` | `crates/tasty-net-topology` | 가안 그대로 | 노드·엣지 모델, 질의·결과 메시지, 탐색 상태 기계 | frame, identity |
@@ -38,7 +38,7 @@
 화살표는 의존하는 크레이트에서 의존 대상으로 간다(위 표의 "이 레포 안 의존"과 같다).
 
 ```
-transport  ─> frame, ssh, identity, p2p
+transport  ─> frame, ssh, identity, p2p   (ssh는 feature `ssh`, p2p는 feature `p2p`가 켜질 때만)
 p2p        ─> rendezvous, identity
 rendezvous ─> identity
 topology   ─> frame, identity
@@ -51,7 +51,7 @@ frame, ssh-config, identity ─> (없음)
 시험 전용(dev) 의존은 위 그림과 따로 둔다. 일반 의존 방향은 위 그림 그대로다.
 
 ```
-transport  ─dev─> rendezvous   (tests/p2p_adapter.rs가 프로세스 안 서버를 띄운다. tokio도 시험 전용)
+transport  ─dev─> rendezvous   (tests/p2p_adapter.rs가 프로세스 안 서버를 띄운다. `p2p` 시험만 쓴다. tokio도 시험 전용)
 demo       ─dev─> rendezvous   (tests/p2p_attach.rs가 프로세스 안 서버를 띄운다. p2p-link 바이너리는 서버 주소·공개키만 받는다)
 demo       ─dev─> ffi          (tests/ffi_ssh.rs가 바인딩의 SSH 입구를 공개 `TastyNet`으로 끝까지 돌린다)
 ffi        ─dev─> rendezvous   (src/p2p_tests.rs가 공개 TastyNet의 P2P 시험에 프로세스 안 서버를 띄운다. tokio도 시험 전용)
@@ -61,8 +61,9 @@ ffi-link-test ─> ffi           (시험 전용 cdylib. 일반 의존이지만 �
 - 이 그림에 없는 의존은 만들지 않는다(위 시험 전용 의존은 예외로 적어 둔 것만 둔다). 특히 화살표를 거꾸로 가는 의존(의존 대상이 의존하는 크레이트에 의존)은 순환이라 만들 수 없고, 만들지 않는다. p2p와 rendezvous는 transport에 의존하지 않는다(아래 "P2P 크레이트 격리"). topology는 transport에 의존하지 않는다. 탐색은 "이웃에게 질의를 보내는 함수"를 주입받는 순수 상태 기계라서 전송을 몰라도 된다([토폴로지](topology.md)).
 - tasty 레포의 크레이트에는 경로·git 어느 방식으로도 의존하지 않는다. 확인 방법은 [동작 수준 기준](done-criteria.md)의 D7이다. `cargo metadata`에서 path 의존과 workspace 멤버는 둘 다 `source`가 null이므로, 판별은 git 의존의 `source` URL과 path 의존 패키지의 `manifest_path`가 이 workspace 루트 밖인지를 함께 본다.
 - feature로 기능을 켜고 끄지 않는다. 소비자는 크레이트 단위로 고른다.
-- 위 규칙의 예외는 SSH 백엔드 feature 하나다. `tasty-net-ssh`의 `system-ssh`·`embedded-ssh`와 transport의 내부 feature `ssh`와 `system-ssh`·`embedded-ssh`이고, 두 단계로 들어간다. 계약(단계별 기본값, 꺼진 빌드에서 사라지는 API)은 [SSH 백엔드](ssh-backends.md#feature-계약)에 있다. 모바일 빌드가 다른 프로그램 실행 코드를 빼기 위해서다. `tasty-net-ssh-config`에는 feature가 없다.
-- 의존 비용: transport가 p2p에 의존하므로(사용자 결정 2026-11-27, transport가 p2p를 어댑터로 쓴다) transport를 쓰는 소비자의 의존 그래프에는 quinn·rustls·ring·tokio가 들어온다. SSH 경로만 쓰는 소비자도 같다. 프레임·SSH만 쓰려는 소비자는 `tasty-net-frame`과 `tasty-net-ssh`(`default-features = false, features = ["system-ssh"]`)를 직접 쓰면 이 의존이 들어오지 않는다. 그 빌드에도 `tasty-net-ssh-config`와 그 의존 `sha1`·`hmac`·`base64`와 그 아래 `digest`·`block-buffer`·`crypto-common`·`hybrid-array`·`typenum`·`ctutils`·`cmov`·`cpufeatures`·`cfg-if`는 들어온다(`ssh.overrides`의 지시어 판정, [SSH 백엔드](ssh-backends.md#2단계-내장-백엔드-이식-크레이트-뒤)). `tasty-net-ssh`의 기본 feature는 내장 백엔드 작업 뒤 `embedded-ssh`를 포함하므로 russh·ring·tokio를 들인다.
+- 위 규칙의 예외는 둘이다. 하나는 SSH 백엔드 feature다. `tasty-net-ssh`의 `system-ssh`·`embedded-ssh`와 transport의 내부 feature `ssh`와 `system-ssh`·`embedded-ssh`이고, 두 단계로 들어간다. 계약(단계별 기본값, 꺼진 빌드에서 사라지는 API)은 [SSH 백엔드](ssh-backends.md#feature-계약)에 있다. 모바일 빌드가 다른 프로그램 실행 코드를 빼기 위해서다. `tasty-net-ssh-config`에는 feature가 없다.
+- 다른 하나는 transport의 `p2p`다(director 요청 2026-12-01, 기본 꺼짐 원칙: P2P를 쓰지 않는 소비자에게 quinn·rustls·tokio와 tracing의 `log` feature를 들이지 않는다). 계약(꺼진 빌드에서 사라지는 API, 검사 단계)은 [전송 추상화](transport.md#feature-p2p)에 있다.
+- 의존 비용: transport는 p2p를 어댑터로 쓰지만(사용자 결정 2026-11-27) 그 의존은 feature `p2p` 뒤에 있다. transport 기본 빌드(`system-ssh`)와 `--no-default-features` 빌드에는 `tasty-net-p2p`·quinn·rustls·tokio가 없다. P2P를 쓰는 소비자만 `p2p`로 그 묶음(quinn·rustls·ring·tokio)을 들인다. 내장 SSH 백엔드(`embedded-ssh`)는 따로 russh·ring·tokio를 들인다. transport 없이 프레임·SSH만 쓰려는 소비자는 `tasty-net-frame`과 `tasty-net-ssh`(`default-features = false, features = ["system-ssh"]`)를 직접 쓴다. 그 빌드에도 `tasty-net-ssh-config`와 그 의존 `sha1`·`hmac`·`base64`와 그 아래 `digest`·`block-buffer`·`crypto-common`·`hybrid-array`·`typenum`·`ctutils`·`cmov`·`cpufeatures`·`cfg-if`는 들어온다(`ssh.overrides`의 지시어 판정, [SSH 백엔드](ssh-backends.md#2단계-내장-백엔드-이식-크레이트-뒤)). `tasty-net-ssh`의 기본 feature는 내장 백엔드 작업 뒤 `embedded-ssh`를 포함하므로 russh·ring·tokio를 들인다.
 
 ## P2P 크레이트 격리
 
@@ -75,7 +76,7 @@ ffi-link-test ─> ffi           (시험 전용 cdylib. 일반 의존이지만 �
   2. identity의 외부 의존(serde_json, getrandom, subtle, libc, windows-sys, ed25519 구현)에는 네트워크·런타임이 없다. 연결 토큰과 TOFU 판정은 P2P가 쓰지 않지만 의존을 더하지 않는다.
   3. frame은 쓰지 않는다. P2P 스트림은 바이트 스트림이고 프레임은 transport가 그 위에 얹는다. 조정 메시지의 길이 접두는 rendezvous의 형식 모듈이 따로 정한다(4바이트 길이 + JSON, frame의 tag 구조가 필요 없다).
 - rendezvous → p2p 방향이 아니라 p2p → rendezvous인 근거: p2p의 시험과 예제가 서버를 프로세스 안에서 띄워야 하고, 메시지 형식은 한 곳에 있어야 한다. 서버가 p2p에 의존하면 p2p 시험이 서버를 쓰기 위해 순환(dev 의존)이 생긴다.
-- transport는 p2p를 어댑터로 쓴다. `P2pCloseReason`과 QUIC 종료 코드 표의 정의는 p2p에 있고 transport는 다시 내보낸다.
+- transport는 feature `p2p`일 때 p2p를 어댑터로 쓴다. `P2pCloseReason`과 QUIC 종료 코드 표의 정의는 p2p에 있고 transport는 다시 내보낸다.
 - 확인: 정적 검사 `p2p-isolation`(`scripts/check.sh p2p-isolation`, `cargo metadata`에서 두 크레이트의 workspace 안 의존이 위 범위 밖이면 실패)이 [동작 수준 기준](done-criteria.md) D8이다.
 
 ## 외부 의존 원칙
