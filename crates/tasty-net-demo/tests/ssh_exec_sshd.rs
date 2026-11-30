@@ -32,8 +32,8 @@ use support::{TempDir, ssh_path};
 use tasty_net_ssh::settings::Value;
 use tasty_net_ssh::{
     ExecError, ExecOptions, ExecOutput, ExecStream, ExitStatus, PortDiscoveryConfig, PortMode,
-    SessionControl, SessionHook, SshBackendKind, SshCancel, SshConnector, SshExec, SshSettings,
-    SshTarget,
+    SessionControl, SessionHook, SshBackendKind, SshCancel, SshConnector, SshExec, SshSessionCause,
+    SshSessionEvent, SshSessionState, SshSettings, SshTarget,
 };
 
 /// The bound of every wait in these tests: none of them should come near it.
@@ -255,6 +255,47 @@ fn exit_codes_stdin_and_stderr_are_the_same_on_both_backends() {
             (&b"again"[..], ExitStatus::Code(0)),
             "{backend:?}"
         );
+    }
+}
+
+#[test]
+fn an_exec_only_session_is_listed_and_released_with_its_command_on_both_backends() {
+    let remote = Remote::start("", &[], &[]);
+    for backend in BACKENDS {
+        let connector = remote.connector(backend);
+        let events = connector.session_events();
+        let mut exec = remote
+            .exec(backend, &probe("--echo-stdin"), ExecOptions::default())
+            .expect("exec");
+        let open: Vec<_> = connector
+            .sessions()
+            .into_iter()
+            .filter(|s| s.state == SshSessionState::Open)
+            .collect();
+        let [entry] = open.try_into().expect("one open session");
+        assert_eq!(entry.backend, backend);
+        assert_eq!(
+            (
+                entry.handles.execs,
+                entry.handles.tunnels,
+                entry.handles.sftp
+            ),
+            (1, 0, 0),
+            "{backend:?}"
+        );
+        exec.close_stdin().expect("EOF");
+        let out = exec.wait_with_output(Some(BOUND)).expect("the end");
+        assert_eq!(out.status, ExitStatus::Code(0), "{backend:?}");
+        let deadline = Instant::now() + BOUND;
+        let cause = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match events.next(Some(left)) {
+                Some(SshSessionEvent::Closed { id, cause }) if id == entry.id => break cause,
+                Some(_) => {}
+                None => panic!("{backend:?}: no close of session {}", entry.id),
+            }
+        };
+        assert_eq!(cause, SshSessionCause::Released, "{backend:?}");
     }
 }
 

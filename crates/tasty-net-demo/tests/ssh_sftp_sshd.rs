@@ -57,7 +57,8 @@ use support::{TempDir, ssh_path};
 use tasty_net_ssh::settings::Value;
 use tasty_net_ssh::{
     ExitStatus, SessionControl, SessionHook, SftpClient, SftpEntry, SftpError, SftpFileKind,
-    SshBackendError, SshBackendKind, SshConnector, SshSettings, SshTarget,
+    SshBackendError, SshBackendKind, SshConnector, SshSessionCause, SshSessionEvent,
+    SshSessionEvents, SshSessionHandles, SshSessionState, SshSettings, SshTarget,
 };
 
 /// How long the PIDs of the sshd may take to go after it stopped.
@@ -501,9 +502,141 @@ fn the_embedded_backend_runs_a_tunnel_and_sftp_on_one_session() {
     local.read_exact(&mut byte).expect("the echo");
     assert_eq!(&byte, b"x");
     assert_eq!(remote.sessions.lock().unwrap().len(), 1);
+    // The list shows that one session with both handles, under the tunnel's session ID.
+    let [entry] = connector.sessions().try_into().expect("one session");
+    assert_eq!(Some(entry.id), tunnel.session_id());
+    assert_eq!(
+        (
+            entry.handles.tunnels,
+            entry.handles.sftp,
+            entry.handles.execs
+        ),
+        (1, 1, 0)
+    );
     drop(local);
     client.close().expect("the close");
     tunnel.terminate_and_reap().expect("the tunnel's end");
+}
+
+/// Waits for the `Closed` event of session `id`.
+fn closed(events: &SshSessionEvents, id: u64) -> SshSessionCause {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match events.next(Some(left)) {
+            Some(SshSessionEvent::Closed { id: got, cause }) if got == id => return cause,
+            Some(_) => {}
+            None => panic!("no close of session {id}"),
+        }
+    }
+}
+
+#[test]
+fn an_sftp_only_session_is_listed_and_released_with_its_client_on_both_backends() {
+    let remote = Remote::start(Sftp::Internal, &[], &[]);
+    for backend in BACKENDS {
+        let connector = remote.connector(backend);
+        let events = connector.session_events();
+        let client = remote.open(backend);
+        let open: Vec<_> = connector
+            .sessions()
+            .into_iter()
+            .filter(|s| s.state == SshSessionState::Open)
+            .collect();
+        let [entry] = open.try_into().expect("one open session");
+        assert_eq!(entry.backend, backend);
+        assert_eq!(
+            (
+                entry.handles.sftp,
+                entry.handles.tunnels,
+                entry.handles.execs
+            ),
+            (1, 0, 0),
+            "{backend:?}"
+        );
+        assert_eq!(
+            entry.port,
+            remote.server.as_ref().map(|s| s.port),
+            "{backend:?}"
+        );
+        client.close().expect("the close");
+        assert_eq!(
+            closed(&events, entry.id),
+            SshSessionCause::Released,
+            "{backend:?}"
+        );
+    }
+}
+
+#[test]
+fn an_sftp_session_stays_listed_while_a_file_of_its_dropped_client_reads_on_both_backends() {
+    let remote = Remote::start(Sftp::Internal, &[], &[]);
+    for backend in BACKENDS {
+        let connector = remote.connector(backend);
+        let events = connector.session_events();
+        let client = remote.open(backend);
+        let file = client
+            .open(&remote.tree.remote("d/a.txt"))
+            .expect("the file");
+        let open: Vec<_> = connector
+            .sessions()
+            .into_iter()
+            .filter(|s| s.state == SshSessionState::Open)
+            .collect();
+        let [entry] = open.try_into().expect("one open session");
+        drop(client);
+        // The file still reads over the session, and the entry stays open with the client's
+        // one SFTP handle.
+        assert_eq!(file.read_at(0, 3).expect("the read"), b"abc", "{backend:?}");
+        let now = connector
+            .sessions()
+            .into_iter()
+            .find(|s| s.id == entry.id)
+            .expect("the entry");
+        assert_eq!(
+            (now.state, now.handles.sftp),
+            (SshSessionState::Open, 1),
+            "{backend:?}"
+        );
+        let so_far: Vec<_> = std::iter::from_fn(|| events.next(Some(Duration::ZERO))).collect();
+        assert!(
+            !so_far
+                .iter()
+                .any(|e| matches!(e, SshSessionEvent::Closed { id, .. } if *id == entry.id)),
+            "{backend:?}: {so_far:?}"
+        );
+        // The last holder goes: the handle count falls to 0, then the entry closes, and its
+        // closed snapshot keeps 0 handles.
+        drop(file);
+        let mut zero = false;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let cause = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match events.next(Some(left)) {
+                Some(SshSessionEvent::HandlesChanged { id, handles }) if id == entry.id => {
+                    zero = handles == SshSessionHandles::default();
+                }
+                Some(SshSessionEvent::Closed { id, cause }) if id == entry.id => break cause,
+                Some(_) => {}
+                None => panic!("{backend:?}: no close of session {}", entry.id),
+            }
+        };
+        assert_eq!(cause, SshSessionCause::Released, "{backend:?}");
+        assert!(
+            zero,
+            "{backend:?}: no change of the handles to 0 before the close"
+        );
+        let last = connector
+            .sessions()
+            .into_iter()
+            .find(|s| s.id == entry.id)
+            .expect("the closed entry");
+        assert_eq!(
+            (last.state, last.handles),
+            (SshSessionState::Closed, SshSessionHandles::default()),
+            "{backend:?}"
+        );
+    }
 }
 
 #[test]
