@@ -5,13 +5,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tasty_net_ssh::settings::Value;
-use tasty_net_ssh::{SshPrompt as CorePrompt, SshPurpose};
+use tasty_net_ssh::{
+    PortDiscoveryConfig, PortMode, SshPrompt as CorePrompt, SshPurpose, SshTarget,
+};
 
 use crate::error::SetupFailure;
 use crate::net::TastyNet;
 use crate::prompt::{HostKeyQuestionRecord, KeyboardInteractiveRecord, SshPrompt, SshPromptError};
 use crate::records::SettingEntry;
-use crate::ssh::{AppPrompt, SshSettingInput, SshSettingValue, SshSetup, settings_of};
+use crate::ssh::{
+    AppPrompt, PortDiscoveryInput, PortModeKind, SshSettingInput, SshSettingValue, SshSetup,
+    SshTargetFailure, SshTargetInput, TargetEntry, settings_of,
+};
 use crate::tests::{TempDir, config};
 
 fn setup(dir: &TempDir, settings: Vec<SshSettingInput>) -> SshSetup {
@@ -290,4 +295,172 @@ fn the_adapter_passes_the_apps_answers_and_drops_its_errors() {
     assert_eq!(failing.passphrase(Path::new("/k")), None);
     assert_eq!(failing.password("me", "example"), None);
     assert!(!format!("{failing:?}").contains("app-error-marker"));
+}
+
+fn discovery(mode: PortModeKind) -> PortDiscoveryInput {
+    PortDiscoveryInput {
+        mode,
+        remote_program: "peer".to_string(),
+        remote_args: vec!["port".to_string(), "--json".to_string()],
+        data_dir: ".peer".to_string(),
+        port_file: "port.json".to_string(),
+        explicit_port_file: None,
+    }
+}
+
+fn target(destination: &str, discovery: Option<PortDiscoveryInput>) -> SshTargetInput {
+    SshTargetInput {
+        destination: destination.to_string(),
+        port: Some(2222),
+        identity_file: Some("/app/keys/id".to_string()),
+        options: vec!["ConnectTimeout=5".to_string()],
+        discovery,
+    }
+}
+
+#[test]
+fn a_target_is_registered_replaced_and_removed_by_alias() {
+    let dir = TempDir::new();
+    let net = TastyNet::new_with_ssh(config(&dir), setup(&dir, vec![]), None, None).expect("new");
+    assert!(net.ssh_targets().is_empty());
+
+    let keys = net
+        .set_ssh_target(
+            "b".to_string(),
+            target("me@b", Some(discovery(PortModeKind::Auto))),
+        )
+        .expect("b");
+    assert!(keys.is_empty());
+    net.set_ssh_target("a".to_string(), target("a", None))
+        .expect("a");
+    let shown = net.ssh_targets();
+    assert_eq!(
+        shown.iter().map(|t| t.alias.as_str()).collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    let b = &shown[1];
+    assert_eq!(b.destination, "me@b");
+    assert_eq!(b.port, Some(2222));
+    assert_eq!(b.identity_file.as_deref(), Some("/app/keys/id"));
+    assert_eq!(b.options, ["ConnectTimeout=5"]);
+    assert_eq!(b.discovery, Some(discovery(PortModeKind::Auto)));
+    assert!(b.keys.is_empty());
+
+    net.set_ssh_target("b".to_string(), target("other", None))
+        .expect("replace");
+    let shown = net.ssh_targets();
+    assert_eq!(shown.len(), 2);
+    assert_eq!(shown[1].destination, "other");
+    assert_eq!(shown[1].discovery, None);
+
+    assert!(net.remove_ssh_target("a".to_string()));
+    assert!(!net.remove_ssh_target("a".to_string()));
+    assert_eq!(net.ssh_targets().len(), 1);
+
+    net.shutdown();
+    assert!(net.ssh_targets().is_empty());
+}
+
+#[test]
+fn a_target_without_ssh_or_with_an_empty_field_is_refused() {
+    let dir = TempDir::new();
+    let plain = TastyNet::new(config(&dir), None).expect("new");
+    assert!(matches!(
+        plain.set_ssh_target("a".to_string(), target("a", None)),
+        Err(SshTargetFailure::NoSshSetup)
+    ));
+    assert!(plain.ssh_targets().is_empty());
+    assert!(!plain.remove_ssh_target("a".to_string()));
+
+    let dir = TempDir::new();
+    let net = TastyNet::new_with_ssh(config(&dir), setup(&dir, vec![]), None, None).expect("new");
+    assert!(matches!(
+        net.set_ssh_target(String::new(), target("a", None)),
+        Err(SshTargetFailure::EmptyAlias)
+    ));
+    assert!(matches!(
+        net.set_ssh_target("a".to_string(), target("", None)),
+        Err(SshTargetFailure::EmptyDestination)
+    ));
+
+    // (mode, the field left empty, whether the mode reads it)
+    let cases = [
+        (PortModeKind::Auto, "remote_program", true),
+        (PortModeKind::Auto, "data_dir", true),
+        (PortModeKind::Auto, "port_file", true),
+        (PortModeKind::Subcommand, "remote_program", true),
+        (PortModeKind::Subcommand, "data_dir", false),
+        (PortModeKind::Subcommand, "port_file", false),
+        (PortModeKind::FileUnix, "remote_program", false),
+        (PortModeKind::FileUnix, "data_dir", true),
+        (PortModeKind::FileUnix, "port_file", true),
+        (PortModeKind::FileWindows, "remote_program", false),
+        (PortModeKind::FileWindows, "data_dir", true),
+        (PortModeKind::FileWindows, "port_file", true),
+    ];
+    for (mode, field, read) in cases {
+        let mut d = discovery(mode);
+        match field {
+            "remote_program" => d.remote_program.clear(),
+            "data_dir" => d.data_dir.clear(),
+            _ => d.port_file.clear(),
+        }
+        let result = net.set_ssh_target("a".to_string(), target("a", Some(d)));
+        match result {
+            Err(SshTargetFailure::EmptyDiscoveryField { field: got }) if read => {
+                assert_eq!(got, field, "{mode:?}");
+            }
+            Ok(_) if !read => {}
+            other => panic!("{mode:?} {field}: {other:?}"),
+        }
+    }
+
+    // An explicit file is read alone: the other fields may be empty, the file may not.
+    let explicit = |file: &str| PortDiscoveryInput {
+        mode: PortModeKind::Auto,
+        remote_program: String::new(),
+        remote_args: vec![],
+        data_dir: String::new(),
+        port_file: String::new(),
+        explicit_port_file: Some(file.to_string()),
+    };
+    net.set_ssh_target("a".to_string(), target("a", Some(explicit("/r/port"))))
+        .expect("explicit");
+    match net.set_ssh_target("a".to_string(), target("a", Some(explicit("")))) {
+        Err(SshTargetFailure::EmptyDiscoveryField { field }) => {
+            assert_eq!(field, "explicit_port_file");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_target_becomes_the_core_target_and_discovery_it_describes() {
+    let modes = [
+        (PortModeKind::Auto, PortMode::Auto),
+        (PortModeKind::Subcommand, PortMode::Subcommand),
+        (PortModeKind::FileUnix, PortMode::FileUnix),
+        (PortModeKind::FileWindows, PortMode::FileWindows),
+    ];
+    for (kind, mode) in modes {
+        let mut d = discovery(kind);
+        d.explicit_port_file = Some("/r/port".to_string());
+        let entry = TargetEntry::new(target("me@host", Some(d))).expect("entry");
+        let mut want = SshTarget::parse("me@host");
+        want.ssh_port = Some(2222);
+        want.identity_file = Some("/app/keys/id".to_string());
+        want.extra_options = vec!["ConnectTimeout=5".to_string()];
+        assert_eq!(entry.target, want);
+        let config = PortDiscoveryConfig {
+            remote_program: "peer".to_string(),
+            remote_args: vec!["port".to_string(), "--json".to_string()],
+            data_dir: ".peer".to_string(),
+            port_file: "port.json".to_string(),
+            explicit_port_file: Some("/r/port".to_string()),
+        };
+        assert_eq!(entry.discovery, Some((config, mode)));
+        assert_eq!(format!("{entry:?}"), "TargetEntry { discovery: true, .. }");
+    }
+    let entry = TargetEntry::new(target("host", None)).expect("entry");
+    assert_eq!(entry.discovery, None);
 }

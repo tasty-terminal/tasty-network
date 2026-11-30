@@ -19,7 +19,10 @@ use crate::error::{HandshakeFailure, SetupFailure};
 use crate::prompt::SshPrompt;
 use crate::records::{ConnectionRecord, LinkHolder, NetEvent, SettingEntry};
 use crate::settings::{FfiSettings, show};
-use crate::ssh::{SshSetup, SshState, settings_of};
+use crate::ssh::{
+    KeyFingerprintRecord, SshSetup, SshState, SshTargetFailure, SshTargetInput, SshTargetRecord,
+    settings_of,
+};
 use crate::store::{AppStore, PeerKeyStore, PeerStoreError, reregister_with};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -461,10 +464,39 @@ impl TastyNet {
         reregister_with(store, &peer, &device_id)
     }
 
-    /// Closes the P2P endpoint; links over it end. Opening needs a new [`TastyNet`].
+    /// Registers an SSH target under `alias`, in place of a target of the same alias. Links
+    /// already open to the old target stay. Returns the fingerprints of the target's private
+    /// keys in memory.
+    pub fn set_ssh_target(
+        &self,
+        alias: String,
+        target: SshTargetInput,
+    ) -> Result<Vec<KeyFingerprintRecord>, SshTargetFailure> {
+        let ssh = self.ssh.as_ref().ok_or(SshTargetFailure::NoSshSetup)?;
+        ssh.set_target(alias, target)
+    }
+
+    /// The registered SSH targets, by alias. None without SSH.
+    pub fn ssh_targets(&self) -> Vec<SshTargetRecord> {
+        self.ssh.as_ref().map_or_else(Vec::new, SshState::targets)
+    }
+
+    /// Removes the SSH target of `alias`; `true` when there was one. Links already open to it
+    /// stay.
+    pub fn remove_ssh_target(&self, alias: String) -> bool {
+        self.ssh
+            .as_ref()
+            .is_some_and(|ssh| ssh.remove_target(&alias))
+    }
+
+    /// Closes the P2P endpoint; links over it end. Drops the registered SSH targets; open SSH
+    /// links stay. Opening needs a new [`TastyNet`].
     pub fn shutdown(&self) {
         if let Some(p2p) = &self.p2p {
             p2p.endpoint().close();
+        }
+        if let Some(ssh) = &self.ssh {
+            ssh.clear_targets();
         }
     }
 }

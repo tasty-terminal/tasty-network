@@ -7,14 +7,16 @@
 //! bindings pick by themselves are under `home` and `ssh_dir`; paths the app gives (in its
 //! configuration file, `ssh.overrides` or a target) are opened as given.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tasty_net_ssh::settings::Value;
 use tasty_net_ssh::{
-    HostKeyQuestion, KeyboardInteractiveRequest, SshConnector, SshPrompt as CorePrompt, SshSettings,
+    HostKeyQuestion, KeyboardInteractiveRequest, PortDiscoveryConfig, PortMode, SshConnector,
+    SshPrompt as CorePrompt, SshSettings, SshTarget,
 };
 
 use crate::error::SetupFailure;
@@ -165,9 +167,234 @@ pub(crate) fn settings_of(setup: &SshSetup) -> Result<SshSettings, SetupFailure>
     Ok(settings)
 }
 
-/// The SSH side of a [`TastyNet`](crate::TastyNet): one connector for every SSH call.
+/// How the peer's connection record is read (`PortMode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum PortModeKind {
+    /// The subcommand, then the Unix file, then the Windows file.
+    Auto,
+    /// `<remote_program> <remote_args...>` on the remote host.
+    Subcommand,
+    /// Unix remote: `~/<data_dir>/<port_file>`.
+    FileUnix,
+    /// Windows remote: `%USERPROFILE%\<data_dir>\<port_file>`.
+    FileWindows,
+}
+
+impl From<PortModeKind> for PortMode {
+    fn from(kind: PortModeKind) -> Self {
+        match kind {
+            PortModeKind::Auto => Self::Auto,
+            PortModeKind::Subcommand => Self::Subcommand,
+            PortModeKind::FileUnix => Self::FileUnix,
+            PortModeKind::FileWindows => Self::FileWindows,
+        }
+    }
+}
+
+impl From<PortMode> for PortModeKind {
+    fn from(mode: PortMode) -> Self {
+        match mode {
+            PortMode::Auto => Self::Auto,
+            PortMode::Subcommand => Self::Subcommand,
+            PortMode::FileUnix => Self::FileUnix,
+            PortMode::FileWindows => Self::FileWindows,
+        }
+    }
+}
+
+/// The port discovery of one SSH target (`PortDiscoveryConfig` and `PortMode`): where the peer
+/// keeps its connection record on the remote host. The app gives every value.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PortDiscoveryInput {
+    /// How the record is read.
+    pub mode: PortModeKind,
+    /// The program the subcommand mode runs (a name on the remote `PATH` or a full path).
+    pub remote_program: String,
+    /// The arguments after `remote_program`.
+    pub remote_args: Vec<String>,
+    /// The folder under the remote home that holds the record file.
+    pub data_dir: String,
+    /// The record file's name in `data_dir`.
+    pub port_file: String,
+    /// A remote path to read instead; when given, only this path is read and `mode` and the
+    /// other fields are not used.
+    pub explicit_port_file: Option<String>,
+}
+
+/// One SSH target (`SshTarget`).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct SshTargetInput {
+    /// What `ssh` takes as the destination: `user@host`, `host`, or a `Host` alias of the
+    /// configuration. Passed as is.
+    pub destination: String,
+    /// The SSH port; none leaves it to the configuration (or 22).
+    pub port: Option<u16>,
+    /// The identity file (`-i`).
+    pub identity_file: Option<String>,
+    /// `Key=Value` options, as `ssh -o` takes them. They come before `ssh.overrides`.
+    pub options: Vec<String>,
+    /// The port discovery; needed by `open_ssh_attach` and `open_ssh_request`, not by exec or
+    /// SFTP.
+    pub discovery: Option<PortDiscoveryInput>,
+}
+
+/// The fingerprint of a private key held in memory.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct KeyFingerprintRecord {
+    /// The key type.
+    pub key_type: String,
+    /// The fingerprint (`SHA256:...`).
+    pub fingerprint: String,
+}
+
+/// A registered SSH target, as [`TastyNet::ssh_targets`](crate::TastyNet::ssh_targets) shows
+/// it.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct SshTargetRecord {
+    /// The alias it is registered under.
+    pub alias: String,
+    /// The destination.
+    pub destination: String,
+    /// The SSH port.
+    pub port: Option<u16>,
+    /// The identity file.
+    pub identity_file: Option<String>,
+    /// The options.
+    pub options: Vec<String>,
+    /// The port discovery.
+    pub discovery: Option<PortDiscoveryInput>,
+    /// The fingerprints of its private keys in memory.
+    pub keys: Vec<KeyFingerprintRecord>,
+}
+
+/// Why an SSH target was not registered.
+#[uniffi::export(Display)]
+#[derive(Debug, uniffi::Error)]
+#[non_exhaustive]
+pub enum SshTargetFailure {
+    /// The [`TastyNet`](crate::TastyNet) was made without SSH.
+    NoSshSetup,
+    /// The alias is empty.
+    EmptyAlias,
+    /// The destination is empty.
+    EmptyDestination,
+    /// A port discovery field the chosen mode reads is empty.
+    EmptyDiscoveryField {
+        /// The field's name.
+        field: String,
+    },
+}
+
+impl fmt::Display for SshTargetFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoSshSetup => f.write_str("this TastyNet was made without SSH"),
+            Self::EmptyAlias => f.write_str("the SSH target alias is empty"),
+            Self::EmptyDestination => f.write_str("the SSH target destination is empty"),
+            Self::EmptyDiscoveryField { field } => {
+                write!(f, "the port discovery field {field} is empty")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SshTargetFailure {}
+
+/// The fields of `input` that its discovery reads: the explicit file alone when given, else
+/// the fields of the mode.
+fn check_discovery(input: &PortDiscoveryInput) -> Result<(), SshTargetFailure> {
+    let empty = |field: &str| SshTargetFailure::EmptyDiscoveryField {
+        field: field.to_string(),
+    };
+    if let Some(file) = &input.explicit_port_file {
+        return if file.is_empty() {
+            Err(empty("explicit_port_file"))
+        } else {
+            Ok(())
+        };
+    }
+    let program = matches!(input.mode, PortModeKind::Auto | PortModeKind::Subcommand);
+    let file = !matches!(input.mode, PortModeKind::Subcommand);
+    if program && input.remote_program.is_empty() {
+        return Err(empty("remote_program"));
+    }
+    if file && input.data_dir.is_empty() {
+        return Err(empty("data_dir"));
+    }
+    if file && input.port_file.is_empty() {
+        return Err(empty("port_file"));
+    }
+    Ok(())
+}
+
+/// One registered target: the core values made from the app's input.
+pub(crate) struct TargetEntry {
+    pub(crate) target: SshTarget,
+    pub(crate) discovery: Option<(PortDiscoveryConfig, PortMode)>,
+}
+
+impl fmt::Debug for TargetEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TargetEntry")
+            .field("discovery", &self.discovery.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl TargetEntry {
+    pub(crate) fn new(input: SshTargetInput) -> Result<Self, SshTargetFailure> {
+        if input.destination.is_empty() {
+            return Err(SshTargetFailure::EmptyDestination);
+        }
+        if let Some(discovery) = &input.discovery {
+            check_discovery(discovery)?;
+        }
+        // `parse` then fields: a struct literal breaks when the core adds a field.
+        let mut target = SshTarget::parse(&input.destination);
+        target.ssh_port = input.port;
+        target.identity_file = input.identity_file;
+        target.extra_options = input.options;
+        let discovery = input.discovery.map(|d| {
+            let config = PortDiscoveryConfig {
+                remote_program: d.remote_program,
+                remote_args: d.remote_args,
+                data_dir: d.data_dir,
+                port_file: d.port_file,
+                explicit_port_file: d.explicit_port_file,
+            };
+            (config, PortMode::from(d.mode))
+        });
+        Ok(Self { target, discovery })
+    }
+
+    fn record(&self, alias: &str) -> SshTargetRecord {
+        SshTargetRecord {
+            alias: alias.to_string(),
+            destination: self.target.destination.clone(),
+            port: self.target.ssh_port,
+            identity_file: self.target.identity_file.clone(),
+            options: self.target.extra_options.clone(),
+            discovery: self
+                .discovery
+                .as_ref()
+                .map(|(config, mode)| PortDiscoveryInput {
+                    mode: PortModeKind::from(*mode),
+                    remote_program: config.remote_program.clone(),
+                    remote_args: config.remote_args.clone(),
+                    data_dir: config.data_dir.clone(),
+                    port_file: config.port_file.clone(),
+                    explicit_port_file: config.explicit_port_file.clone(),
+                }),
+            keys: Vec::new(),
+        }
+    }
+}
+
+/// The SSH side of a [`TastyNet`](crate::TastyNet): one connector for every SSH call, and the
+/// registered targets. The table lock is never held while connecting.
 pub(crate) struct SshState {
     pub(crate) connector: SshConnector,
+    targets: Mutex<HashMap<String, Arc<TargetEntry>>>,
 }
 
 impl fmt::Debug for SshState {
@@ -182,7 +409,49 @@ impl SshState {
         if let Some(prompt) = prompt {
             connector = connector.with_prompt(Arc::new(AppPrompt(prompt)));
         }
-        Self { connector }
+        Self {
+            connector,
+            targets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn table(&self) -> MutexGuard<'_, HashMap<String, Arc<TargetEntry>>> {
+        self.targets.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Registers `input` under `alias`, in place of a target of the same alias.
+    pub(crate) fn set_target(
+        &self,
+        alias: String,
+        input: SshTargetInput,
+    ) -> Result<Vec<KeyFingerprintRecord>, SshTargetFailure> {
+        if alias.is_empty() {
+            return Err(SshTargetFailure::EmptyAlias);
+        }
+        let entry = Arc::new(TargetEntry::new(input)?);
+        self.table().insert(alias, entry);
+        Ok(Vec::new())
+    }
+
+    /// The registered targets, by alias.
+    pub(crate) fn targets(&self) -> Vec<SshTargetRecord> {
+        let mut records: Vec<SshTargetRecord> = self
+            .table()
+            .iter()
+            .map(|(alias, entry)| entry.record(alias))
+            .collect();
+        records.sort_by(|a, b| a.alias.cmp(&b.alias));
+        records
+    }
+
+    /// Removes the target of `alias`; `true` when there was one.
+    pub(crate) fn remove_target(&self, alias: &str) -> bool {
+        self.table().remove(alias).is_some()
+    }
+
+    /// Drops every registered target.
+    pub(crate) fn clear_targets(&self) {
+        self.table().clear();
     }
 
     /// The SSH settings in effect: times, counts and sizes, then the text settings, in the

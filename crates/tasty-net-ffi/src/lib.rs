@@ -59,7 +59,10 @@ pub use records::{
     LinkDirection, LinkHolder, LinkRecord, LocalSide, NatMappingKind, NatRecord, NetEvent,
     PunchModeKind, RedialRecord, SettingEntry, Transition,
 };
-pub use ssh::{SshSettingInput, SshSettingValue, SshSetup};
+pub use ssh::{
+    KeyFingerprintRecord, PortDiscoveryInput, PortModeKind, SshSettingInput, SshSettingValue,
+    SshSetup, SshTargetFailure, SshTargetInput, SshTargetRecord,
+};
 pub use ssh_error::{
     ConfigNoteRecord, DiscoveryFailureKind, EffectiveTargetRecord, HostKeyReasonKind,
     RefusalRecord, SshFailure, TunnelFailure,
