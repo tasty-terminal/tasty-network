@@ -1149,3 +1149,60 @@ fn a_memory_key_signs_in_and_shows_only_its_fingerprint() {
     }
     server.stop();
 }
+
+/// E10: a target's memory key is what its new sessions sign in with. After the key is
+/// replaced, a new session signs in with the new key although a session of the old key is
+/// open; after `remove_ssh_target`, a new session of the alias does not use the removed key.
+/// The session the old key signed in keeps running.
+#[test]
+fn a_replaced_or_removed_key_is_not_used_by_a_new_session() {
+    let app = App::new("ffi-key-change");
+    let server = served(&app, Secrets::default(), ACCEPT_NEW);
+    let known = std::fs::read_to_string(app.key()).expect("the client key");
+    // Only a key in memory can sign in now.
+    std::fs::remove_file(app.key()).expect("the key file goes");
+    // Another key, which this server does not let in.
+    let other_file = app.ssh_dir().join("id_other");
+    RusshServer::start(&other_file).expect("another key").stop();
+    let other = std::fs::read_to_string(&other_file).expect("the other key");
+    std::fs::remove_file(&other_file).expect("the other key file goes");
+    let known = SshKey::new(known).expect("the known key");
+    let other = SshKey::new(other).expect("the other key");
+    assert_ne!(known.fingerprint(), other.fingerprint());
+
+    let net = app.net(vec![], None);
+    let set = |key: Option<&Arc<SshKey>>| {
+        let mut t = target(None);
+        t.keys = key.into_iter().cloned().collect();
+        net.set_ssh_target("h".to_string(), t).expect("target");
+    };
+    let refused = |what: &str| {
+        let opened = net.ssh_exec("h".to_string(), "true".to_string(), no_options(), None);
+        match opened {
+            Err(ExecFailure::Ssh {
+                failure: SshFailure::AuthFailed { .. },
+            }) => {}
+            Err(other) => panic!("{what}: {other}"),
+            Ok(_) => panic!("{what}: signed in"),
+        }
+    };
+
+    set(Some(&known));
+    let held = exec(&net, "cat", None);
+    let opened = server.connections();
+    // Replaced: the new session offers the new key, not the open session's.
+    set(Some(&other));
+    refused("the replaced key");
+    assert_eq!(server.connections(), opened + 1, "a new session");
+    // Removed: a new session of the alias does not use the removed key.
+    set(Some(&known));
+    assert!(net.remove_ssh_target("h".to_string()));
+    set(None);
+    refused("the removed key");
+    assert_eq!(server.connections(), opened + 2, "a new session");
+
+    held.write_stdin(b"still".to_vec()).expect("write");
+    held.close_stdin().expect("eof");
+    assert_eq!(held.output(Some(STEP)).expect("output").stdout, b"still");
+    server.stop();
+}
