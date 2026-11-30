@@ -1,18 +1,22 @@
 //! The SSH setup of `TastyNet::new_with_ssh` and the adapter of the app's `SshPrompt`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tasty_net_ssh::settings::Value;
 use tasty_net_ssh::{
-    PortDiscoveryConfig, PortMode, SshPrompt as CorePrompt, SshPurpose, SshTarget,
+    JumpHop, PortDiscoveryConfig, PortMode, ResolvedTarget, SelectedBackend,
+    SshPrompt as CorePrompt, SshPurpose, SshTarget, ValueSource,
 };
 
-use crate::error::SetupFailure;
-use crate::net::TastyNet;
+use crate::error::{HandshakeFailure, SetupFailure};
+use crate::net::{AttachOptions, RequestOptions, TastyNet};
 use crate::prompt::{HostKeyQuestionRecord, KeyboardInteractiveRecord, SshPrompt, SshPromptError};
-use crate::records::SettingEntry;
+use crate::records::{
+    JumpHopRecord, ResolvedTargetRecord, SettingEntry, SshBackendKindRecord, ValueSourceRecord,
+    backend_of,
+};
 use crate::ssh::{
     AppPrompt, PortDiscoveryInput, PortModeKind, SshSettingInput, SshSettingValue, SshSetup,
     SshTargetFailure, SshTargetInput, TargetEntry, settings_of,
@@ -463,4 +467,105 @@ fn a_target_becomes_the_core_target_and_discovery_it_describes() {
     }
     let entry = TargetEntry::new(target("host", None)).expect("entry");
     assert_eq!(entry.discovery, None);
+}
+
+fn attach_options() -> AttachOptions {
+    AttachOptions {
+        holder: crate::records::LinkHolder::Dialer,
+        ext: None,
+        name: None,
+        peer_name: None,
+    }
+}
+
+fn request_options() -> RequestOptions {
+    RequestOptions {
+        name: None,
+        peer_name: None,
+    }
+}
+
+#[test]
+fn an_ssh_open_needs_the_ssh_setup_a_registered_alias_and_its_discovery() {
+    let dir = TempDir::new();
+    let plain = TastyNet::new(config(&dir), None).expect("new");
+    assert!(matches!(
+        plain.open_ssh_attach("a".to_string(), attach_options(), None),
+        Err(HandshakeFailure::NoSshSetup)
+    ));
+    assert!(matches!(
+        plain.open_ssh_request("a".to_string(), request_options(), None),
+        Err(HandshakeFailure::NoSshSetup)
+    ));
+
+    let dir = TempDir::new();
+    let net = TastyNet::new_with_ssh(config(&dir), setup(&dir, vec![]), None, None).expect("new");
+    match net.open_ssh_attach("a".to_string(), attach_options(), None) {
+        Err(HandshakeFailure::UnknownSshTarget { alias }) => assert_eq!(alias, "a"),
+        other => panic!("{other:?}"),
+    }
+    net.set_ssh_target("a".to_string(), target("a", None))
+        .expect("a");
+    match net.open_ssh_attach("a".to_string(), attach_options(), None) {
+        Err(HandshakeFailure::NoPortDiscovery { alias }) => assert_eq!(alias, "a"),
+        other => panic!("{other:?}"),
+    }
+    match net.open_ssh_request("a".to_string(), request_options(), None) {
+        Err(e @ HandshakeFailure::NoPortDiscovery { .. }) => {
+            assert_eq!(e.to_string(), "the SSH target a has no port discovery set");
+            assert!(!e.is_retryable());
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(net.connections().is_empty());
+}
+
+#[test]
+fn the_ssh_entry_carries_the_backend_and_the_resolution() {
+    let none = SelectedBackend::not_found(vec![PathBuf::from("/usr/bin/ssh")]);
+    assert_eq!(
+        backend_of(&none),
+        (None, "not_found (1 files looked at)".to_string())
+    );
+    assert_eq!(
+        SshBackendKindRecord::from(tasty_net_ssh::SshBackendKind::Embedded),
+        SshBackendKindRecord::Embedded
+    );
+
+    let resolved = ResolvedTarget {
+        hostname: "b".to_string(),
+        user: Some("me".to_string()),
+        port: 2222,
+        identity_files: vec![PathBuf::from("/app/home/.ssh/id_ed25519")],
+        proxy_jump: vec![JumpHop {
+            hostname: "j".to_string(),
+            port: 22,
+            user: "me".to_string(),
+        }],
+        sources: vec![ValueSource {
+            keyword: "hostname".to_string(),
+            value: "b".to_string(),
+            source: "file:/app/home/.ssh/config:2".to_string(),
+        }],
+        memory_keys: vec![],
+    };
+    assert_eq!(
+        ResolvedTargetRecord::from(&resolved),
+        ResolvedTargetRecord {
+            hostname: "b".to_string(),
+            user: Some("me".to_string()),
+            port: 2222,
+            identity_files: vec!["/app/home/.ssh/id_ed25519".to_string()],
+            proxy_jump: vec![JumpHopRecord {
+                hostname: "j".to_string(),
+                port: 22,
+                user: "me".to_string(),
+            }],
+            sources: vec![ValueSourceRecord {
+                keyword: "hostname".to_string(),
+                value: "b".to_string(),
+                source: "file:/app/home/.ssh/config:2".to_string(),
+            }],
+        }
+    );
 }

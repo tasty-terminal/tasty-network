@@ -21,7 +21,7 @@ use crate::records::{ConnectionRecord, LinkHolder, NetEvent, SettingEntry};
 use crate::settings::{FfiSettings, show};
 use crate::ssh::{
     KeyFingerprintRecord, SshSetup, SshState, SshTargetFailure, SshTargetInput, SshTargetRecord,
-    settings_of,
+    TargetEntry, settings_of,
 };
 use crate::store::{AppStore, PeerKeyStore, PeerStoreError, reregister_with};
 
@@ -321,6 +321,17 @@ impl TastyNet {
         }))
     }
 
+    /// The SSH side and the registered entry of `alias`.
+    fn ssh_entry(&self, alias: &str) -> Result<(&SshState, Arc<TargetEntry>), HandshakeFailure> {
+        let ssh = self.ssh.as_ref().ok_or(HandshakeFailure::NoSshSetup)?;
+        let entry = ssh
+            .entry(alias)
+            .ok_or_else(|| HandshakeFailure::UnknownSshTarget {
+                alias: alias.to_string(),
+            })?;
+        Ok((ssh, entry))
+    }
+
     fn p2p_target(&self, peer: &str) -> Result<(&P2pTransport, DeviceId), HandshakeFailure> {
         let transport = self.p2p.as_ref().ok_or(HandshakeFailure::NoPath)?;
         let id = device_id(peer).map_err(|detail| HandshakeFailure::InvalidDeviceId { detail })?;
@@ -448,6 +459,53 @@ impl TastyNet {
         let cancel = cancel.as_ref().map_or(&own, |c| &c.inner);
         self.dialer
             .request(transport, &target, &peer_name, &options, cancel)
+            .map(Arc::new)
+    }
+
+    /// Opens an attach link to the SSH target registered as `alias`: reads the peer's
+    /// connection record by the target's port discovery, opens or reuses the SSH tunnel and
+    /// runs the handshake. Without `options.peer_name` the alias is the name in the trust
+    /// store. Blocks through authentication; the app's [`SshPrompt`] is asked on a library
+    /// thread meanwhile. Call it off the UI thread.
+    pub fn open_ssh_attach(
+        &self,
+        alias: String,
+        options: AttachOptions,
+        cancel: Option<Arc<CancelHandle>>,
+    ) -> Result<Arc<AttachLink>, HandshakeFailure> {
+        let (ssh, entry) = self.ssh_entry(&alias)?;
+        let transport = entry
+            .transport(&ssh.connector, &self.table)
+            .ok_or_else(|| HandshakeFailure::NoPortDiscovery {
+                alias: alias.clone(),
+            })?;
+        let peer_name = options.peer_name.clone().unwrap_or(alias);
+        let own = AttemptCancel::new();
+        let cancel = cancel.as_ref().map_or(&own, |c| &c.inner);
+        self.dialer
+            .attach(transport, &entry.target, &peer_name, &options, cancel)
+            .map(Arc::new)
+    }
+
+    /// Opens a request channel to the SSH target registered as `alias`. Blocks like
+    /// [`TastyNet::open_ssh_attach`].
+    pub fn open_ssh_request(
+        &self,
+        alias: String,
+        options: RequestOptions,
+        cancel: Option<Arc<CancelHandle>>,
+    ) -> Result<Arc<RequestChannel>, HandshakeFailure> {
+        let (ssh, entry) = self.ssh_entry(&alias)?;
+        let transport = entry
+            .transport(&ssh.connector, &self.table)
+            .ok_or_else(|| HandshakeFailure::NoPortDiscovery {
+                alias: alias.clone(),
+            })?;
+        let peer_name = options.peer_name.clone().unwrap_or(alias);
+        let own = AttemptCancel::new();
+        let cancel = cancel.as_ref().map_or(&own, |c| &c.inner);
+        self.dialer
+            .request(transport, &entry.target, &peer_name, &options, cancel)
             .map(Arc::new)
     }
 

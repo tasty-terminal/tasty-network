@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use tasty_net_ssh::settings::Value;
@@ -18,6 +18,7 @@ use tasty_net_ssh::{
     HostKeyQuestion, KeyboardInteractiveRequest, PortDiscoveryConfig, PortMode, SshConnector,
     SshPrompt as CorePrompt, SshSettings, SshTarget,
 };
+use tasty_net_transport::{ConnectionTable, SshTransport};
 
 use crate::error::SetupFailure;
 use crate::prompt::SshPrompt;
@@ -327,10 +328,12 @@ fn check_discovery(input: &PortDiscoveryInput) -> Result<(), SshTargetFailure> {
     Ok(())
 }
 
-/// One registered target: the core values made from the app's input.
+/// One registered target: the core values made from the app's input, and the transport of
+/// its port discovery, made by the first attach or request.
 pub(crate) struct TargetEntry {
     pub(crate) target: SshTarget,
     pub(crate) discovery: Option<(PortDiscoveryConfig, PortMode)>,
+    transport: OnceLock<SshTransport>,
 }
 
 impl fmt::Debug for TargetEntry {
@@ -364,7 +367,25 @@ impl TargetEntry {
             };
             (config, PortMode::from(d.mode))
         });
-        Ok(Self { target, discovery })
+        Ok(Self {
+            target,
+            discovery,
+            transport: OnceLock::new(),
+        })
+    }
+
+    /// The transport of this target's port discovery over `connector` (a clone: one session
+    /// pool), made on first use; none without a discovery.
+    pub(crate) fn transport(
+        &self,
+        connector: &SshConnector,
+        table: &ConnectionTable,
+    ) -> Option<&SshTransport> {
+        let (config, mode) = self.discovery.as_ref()?;
+        Some(self.transport.get_or_init(|| {
+            SshTransport::from_connector(connector.clone(), config.clone(), *mode)
+                .with_connections(table.clone())
+        }))
     }
 
     fn record(&self, alias: &str) -> SshTargetRecord {
@@ -442,6 +463,11 @@ impl SshState {
             .collect();
         records.sort_by(|a, b| a.alias.cmp(&b.alias));
         records
+    }
+
+    /// The entry of `alias`. The lock is let go before the caller connects.
+    pub(crate) fn entry(&self, alias: &str) -> Option<Arc<TargetEntry>> {
+        self.table().get(alias).cloned()
     }
 
     /// Removes the target of `alias`; `true` when there was one.

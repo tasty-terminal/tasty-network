@@ -13,9 +13,11 @@ use tasty_net_transport::{
 };
 
 use tasty_net_p2p::{AttemptInfo, NatInfo};
+use tasty_net_ssh::{JumpHop, ResolvedTarget, SelectedBackend, SshBackendKind, ValueSource};
+use tasty_net_transport::SshEntryInfo;
 
 use crate::error::{P2pClose, P2pConnectFailure, P2pFailureKind, Rejection};
-use crate::ssh_error::DiscoveryFailureKind;
+use crate::ssh_error::{self, ConfigNoteRecord, DiscoveryFailureKind};
 
 /// The wire name of a value the rendezvous protocol names in snake case (`NatMapping`,
 /// `PunchMode`): this crate reads it without depending on the rendezvous crate.
@@ -684,6 +686,8 @@ pub struct ConnectionRecord {
     pub p2p_id: Option<u64>,
     /// The P2P attempt's number, times and candidates of a `p2p_udp` entry.
     pub attempt: Option<AttemptRecord>,
+    /// The SSH backend, resolution and session of an SSH entry.
+    pub ssh: Option<SshEntryRecord>,
 }
 
 impl From<&ConnectionInfo> for ConnectionRecord {
@@ -720,6 +724,137 @@ impl From<&ConnectionInfo> for ConnectionRecord {
             }),
             p2p_id: info.p2p_id,
             attempt: info.attempt.as_ref().map(AttemptRecord::from),
+            ssh: info.ssh.as_ref().map(SshEntryRecord::from),
+        }
+    }
+}
+
+/// An SSH backend (`SshBackendKind`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum SshBackendKindRecord {
+    /// The in-process SSH client.
+    Embedded,
+    /// The system `ssh` client (workspace builds only; the bindings run the embedded one).
+    System,
+}
+
+impl From<SshBackendKind> for SshBackendKindRecord {
+    fn from(kind: SshBackendKind) -> Self {
+        match kind {
+            SshBackendKind::Embedded => Self::Embedded,
+            SshBackendKind::System => Self::System,
+        }
+    }
+}
+
+/// One jump host of a resolution (`JumpHop`).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct JumpHopRecord {
+    /// The host connected to.
+    pub hostname: String,
+    /// The port.
+    pub port: u16,
+    /// The remote user.
+    pub user: String,
+}
+
+impl From<&JumpHop> for JumpHopRecord {
+    fn from(hop: &JumpHop) -> Self {
+        Self {
+            hostname: hop.hostname.clone(),
+            port: hop.port,
+            user: hop.user.clone(),
+        }
+    }
+}
+
+/// A value of a resolution and where it came from (`ValueSource`).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ValueSourceRecord {
+    /// The keyword as `ssh -G` names it.
+    pub keyword: String,
+    /// The value as written.
+    pub value: String,
+    /// Where it came from.
+    pub source: String,
+}
+
+impl From<&ValueSource> for ValueSourceRecord {
+    fn from(value: &ValueSource) -> Self {
+        Self {
+            keyword: value.keyword.clone(),
+            value: value.value.clone(),
+            source: value.source.clone(),
+        }
+    }
+}
+
+/// The embedded backend's resolution of a target (`ResolvedTarget`).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ResolvedTargetRecord {
+    /// The host connected to.
+    pub hostname: String,
+    /// The remote user, when one is given.
+    pub user: Option<String>,
+    /// The port.
+    pub port: u16,
+    /// The key files tried, in order.
+    pub identity_files: Vec<String>,
+    /// The jump hosts, first hop first.
+    pub proxy_jump: Vec<JumpHopRecord>,
+    /// The values that choose where the connection goes, with their sources, in order.
+    pub sources: Vec<ValueSourceRecord>,
+}
+
+impl From<&ResolvedTarget> for ResolvedTargetRecord {
+    fn from(target: &ResolvedTarget) -> Self {
+        Self {
+            hostname: target.hostname.clone(),
+            user: target.user.clone(),
+            port: target.port,
+            identity_files: target
+                .identity_files
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+            proxy_jump: target.proxy_jump.iter().map(JumpHopRecord::from).collect(),
+            sources: target.sources.iter().map(ValueSourceRecord::from).collect(),
+        }
+    }
+}
+
+/// The SSH side of a connection entry (`SshEntryInfo`).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct SshEntryRecord {
+    /// The backend the attempt chose; none when none was found.
+    pub backend: Option<SshBackendKindRecord>,
+    /// Why (the core's text, such as `configured`).
+    pub backend_reason: String,
+    /// The embedded backend's resolution of the target.
+    pub resolved: Option<ResolvedTargetRecord>,
+    /// The directives shown, refused or ignored by the resolution.
+    pub config_notes: Vec<ConfigNoteRecord>,
+    /// The SSH session the tunnel uses, once it is open.
+    pub session_id: Option<u64>,
+}
+
+/// The backend and reason fields of [`SshEntryRecord`].
+pub(crate) fn backend_of(selected: &SelectedBackend) -> (Option<SshBackendKindRecord>, String) {
+    (
+        selected.backend.map(SshBackendKindRecord::from),
+        selected.reason.to_string(),
+    )
+}
+
+impl From<&SshEntryInfo> for SshEntryRecord {
+    fn from(info: &SshEntryInfo) -> Self {
+        let (backend, backend_reason) = backend_of(&info.backend);
+        Self {
+            backend,
+            backend_reason,
+            resolved: info.resolved.as_ref().map(ResolvedTargetRecord::from),
+            config_notes: ssh_error::notes(&info.config_notes),
+            session_id: info.session_id,
         }
     }
 }

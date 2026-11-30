@@ -56,8 +56,9 @@ pub use prompt::{
 pub use records::{
     AddressSegment, AttemptRecord, CandidateRecord, CauseKind, ChannelTransport, ConnectionCause,
     ConnectionPath, ConnectionPeerInfo, ConnectionRecord, ConnectionStatus, ConnectionVia,
-    LinkDirection, LinkHolder, LinkRecord, LocalSide, NatMappingKind, NatRecord, NetEvent,
-    PunchModeKind, RedialRecord, SettingEntry, Transition,
+    JumpHopRecord, LinkDirection, LinkHolder, LinkRecord, LocalSide, NatMappingKind, NatRecord,
+    NetEvent, PunchModeKind, RedialRecord, ResolvedTargetRecord, SettingEntry,
+    SshBackendKindRecord, SshEntryRecord, Transition, ValueSourceRecord,
 };
 pub use ssh::{
     KeyFingerprintRecord, PortDiscoveryInput, PortModeKind, SshSettingInput, SshSettingValue,
