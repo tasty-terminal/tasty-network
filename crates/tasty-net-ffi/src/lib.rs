@@ -33,6 +33,7 @@ mod error;
 mod net;
 mod records;
 mod settings;
+mod ssh_error;
 mod store;
 
 pub use channel::{
@@ -53,8 +54,14 @@ pub use records::{
     LinkDirection, LinkHolder, LinkRecord, LocalSide, NatMappingKind, NatRecord, NetEvent,
     PunchModeKind, RedialRecord, SettingEntry, Transition,
 };
+pub use ssh_error::{
+    ConfigNoteRecord, DiscoveryFailureKind, EffectiveTargetRecord, HostKeyReasonKind,
+    RefusalRecord, SshFailure, TunnelFailure,
+};
 pub use store::{PeerKeyStore, PeerStoreError, PinResult};
 #[cfg(test)]
 mod p2p_tests;
+#[cfg(test)]
+mod ssh_error_tests;
 #[cfg(test)]
 mod tests;

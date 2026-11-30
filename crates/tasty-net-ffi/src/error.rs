@@ -14,10 +14,13 @@ use std::{fmt, io};
 use tasty_net_frame::ReadFailure;
 use tasty_net_identity::IdentityError;
 use tasty_net_p2p::{P2pCloseReason, P2pConnectError, P2pError, StopCause};
+use tasty_net_ssh::{ChannelOpenRefused, RemoteListenerAbsent, SshBackendError};
 use tasty_net_transport::{
     ConnectError, HandshakeError, InvalidInstanceId, P2pFailureKind as CoreP2pFailureKind,
     ReadError, RejectReason, RequestError, TooOldEvidence,
 };
+
+use crate::ssh_error::{DiscoveryFailureKind, EffectiveTargetRecord, SshFailure, TunnelFailure};
 
 /// Why the receiving end refused a handshake (`RejectReason`).
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -373,6 +376,7 @@ impl P2pConnectFailure {
 /// their evidence.
 #[uniffi::export(Display)]
 #[derive(Debug, uniffi::Error)]
+#[non_exhaustive]
 pub enum HandshakeFailure {
     /// The peer refused with a refusing ACK.
     Rejected {
@@ -479,6 +483,57 @@ pub enum HandshakeFailure {
         /// The error's text.
         detail: String,
     },
+    /// No SSH target is registered under this name.
+    UnknownSshTarget {
+        /// The name.
+        alias: String,
+    },
+    /// The SSH target has no port discovery set, so no attach link or request channel can be
+    /// opened to it.
+    NoPortDiscovery {
+        /// The name.
+        alias: String,
+    },
+    /// This [`TastyNet`](crate::TastyNet) was made without SSH.
+    NoSshSetup,
+    /// Port discovery over SSH failed. Retrying can give another result.
+    Discovery {
+        /// Why, as the core classifies it.
+        kind: DiscoveryFailureKind,
+        /// The remote command's exit code, when it finished with one.
+        exit_code: Option<i32>,
+        /// The SSH backend error the lookup ended with, when it ended on one (the embedded
+        /// backend's connection, host key or authentication failure).
+        ssh: Option<SshFailure>,
+    },
+    /// The SSH tunnel did not come up.
+    Tunnel {
+        /// Why.
+        failure: TunnelFailure,
+    },
+    /// No SSH backend could connect to the target (none was found, or the configuration
+    /// refused the target). Nothing reached the network.
+    Ssh {
+        /// Why.
+        failure: SshFailure,
+    },
+    /// The tunnel would reach another target than the port discovery did; no token was sent.
+    TargetMismatch {
+        /// The target of the port discovery.
+        discovery: EffectiveTargetRecord,
+        /// The target of the tunnel.
+        tunnel: EffectiveTargetRecord,
+    },
+    /// Nothing listens on the remote port behind the SSH tunnel.
+    RemoteListenerAbsent {
+        /// The remote port.
+        remote_port: u16,
+    },
+    /// The SSH server refused to open the tunnel channel with this reason code.
+    ChannelOpenRefused {
+        /// The reason code (RFC 4254 5.1).
+        code: u32,
+    },
     /// A failure this version does not know.
     Other {
         /// The error's text.
@@ -498,6 +553,17 @@ impl From<&ConnectError> for HandshakeFailure {
             },
             ConnectError::SelfAttach => Self::SelfAttach,
             ConnectError::P2p(e) => Self::from(e),
+            ConnectError::Discovery(e) => Self::Discovery {
+                kind: e.kind().into(),
+                exit_code: e.exit_code(),
+                ssh: e.ssh_error().map(SshFailure::from),
+            },
+            ConnectError::Tunnel(e) => Self::Tunnel { failure: e.into() },
+            ConnectError::Backend(e) => Self::Ssh { failure: e.into() },
+            ConnectError::TargetMismatch { discovery, tunnel } => Self::TargetMismatch {
+                discovery: discovery.as_ref().into(),
+                tunnel: tunnel.as_ref().into(),
+            },
             other => Self::Other {
                 detail: other.to_string(),
             },
@@ -575,6 +641,12 @@ impl From<&HandshakeError> for HandshakeFailure {
                 detail: store_text(e),
             },
             HandshakeError::Connect(e) => Self::from(e),
+            HandshakeError::RemoteListenerAbsent(absent) => Self::RemoteListenerAbsent {
+                remote_port: absent.remote_port,
+            },
+            HandshakeError::ChannelOpenRefused(refused) => {
+                Self::ChannelOpenRefused { code: refused.code }
+            }
             HandshakeError::Io(e) => Self::Io {
                 detail: e.to_string(),
             },
@@ -609,6 +681,12 @@ impl HandshakeFailure {
             | Self::P2pIo { .. } => true,
             Self::Closed { reason } => reason.core().is_retryable(),
             Self::P2pConnect { failure, .. } => failure.is_retryable(),
+            Self::Discovery { .. } | Self::Tunnel { .. } | Self::RemoteListenerAbsent { .. } => {
+                true
+            }
+            // Only a backend not found may change (the core's `ConnectError::is_retryable`).
+            Self::Ssh { failure } => matches!(failure, SshFailure::NotFound { .. }),
+            Self::ChannelOpenRefused { code } => ChannelOpenRefused { code: *code }.is_retryable(),
             _ => false,
         }
     }
@@ -666,6 +744,42 @@ impl fmt::Display for HandshakeFailure {
             Self::InvalidDeviceId { detail } => write!(f, "the device ID is not valid: {detail}"),
             Self::AlreadyClosed => f.write_str("the object was closed"),
             Self::Io { .. } => write!(f, "{}", HandshakeError::Io(io::Error::other(""))),
+            Self::UnknownSshTarget { alias } => {
+                write!(f, "no SSH target is registered as {alias}")
+            }
+            Self::NoPortDiscovery { alias } => {
+                write!(f, "the SSH target {alias} has no port discovery set")
+            }
+            Self::NoSshSetup => f.write_str("this TastyNet was made without SSH"),
+            // The core's sentences of `ConnectError::Discovery` and `ConnectError::Tunnel`
+            // are fixed, whatever the inner error (a `PortDiscoveryError` cannot be made here).
+            Self::Discovery { .. } => f.write_str("the peer's connection record could not be read"),
+            Self::Tunnel { .. } => f.write_str("the SSH tunnel did not come up"),
+            Self::Ssh { .. } => write!(
+                f,
+                "{}",
+                ConnectError::Backend(SshBackendError::Session {
+                    detail: String::new()
+                })
+            ),
+            Self::TargetMismatch { discovery, tunnel } => write!(
+                f,
+                "the tunnel would reach {}, not {} where the record was read",
+                tunnel.text(),
+                discovery.text()
+            ),
+            Self::RemoteListenerAbsent { remote_port } => write!(
+                f,
+                "{}",
+                HandshakeError::RemoteListenerAbsent(RemoteListenerAbsent {
+                    remote_port: *remote_port
+                })
+            ),
+            Self::ChannelOpenRefused { code } => write!(
+                f,
+                "{}",
+                HandshakeError::ChannelOpenRefused(ChannelOpenRefused { code: *code })
+            ),
             Self::Other { detail } => f.write_str(detail),
         }
     }
@@ -857,6 +971,7 @@ pub enum IdentityFailureKind {
 /// Why [`TastyNet::new`](crate::TastyNet::new) or a setting failed.
 #[uniffi::export(Display)]
 #[derive(Debug, uniffi::Error)]
+#[non_exhaustive]
 pub enum SetupFailure {
     /// The device key could not be made or read in the key directory.
     Identity {

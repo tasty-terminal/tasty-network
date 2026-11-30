@@ -15,6 +15,7 @@ use tasty_net_transport::{
 use tasty_net_p2p::{AttemptInfo, NatInfo};
 
 use crate::error::{P2pClose, P2pConnectFailure, P2pFailureKind, Rejection};
+use crate::ssh_error::DiscoveryFailureKind;
 
 /// The wire name of a value the rendezvous protocol names in snake case (`NatMapping`,
 /// `PunchMode`): this crate reads it without depending on the rendezvous crate.
@@ -308,15 +309,33 @@ impl From<TransportKind> for ChannelTransport {
 
 /// The kind of a cause (`Cause`), with the values an app branches on.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+#[non_exhaustive]
 pub enum CauseKind {
+    /// Port discovery over SSH failed.
+    Discovery {
+        /// Why, as the core classifies it.
+        kind: DiscoveryFailureKind,
+    },
     /// The peer's record has no token: it is too old for handshake v2.
     PeerTooOld,
     /// The SSH tunnel did not come up.
     TunnelFailed,
     /// The SSH tunnel exited.
     TunnelExited,
+    /// No SSH backend could be chosen. The next attempt chooses again.
+    SshBackendUnavailable,
+    /// The embedded backend's resolution refused the target before anything reached the
+    /// network.
+    SshConfigRefused,
+    /// Port discovery and the tunnel would reach different targets; no token was sent.
+    TargetMismatch,
     /// Nothing listens on the remote port behind the SSH tunnel.
     RemoteListenerAbsent,
+    /// The SSH server refused to open the tunnel channel with this reason code.
+    ChannelOpenRefused {
+        /// The reason code (RFC 4254 5.1).
+        code: u32,
+    },
     /// The channel could not be opened.
     ConnectFailed,
     /// The peer refused the handshake.
@@ -390,6 +409,13 @@ pub struct ConnectionCause {
 impl From<&Cause> for ConnectionCause {
     fn from(cause: &Cause) -> Self {
         let kind = match cause {
+            Cause::Discovery(kind) => CauseKind::Discovery {
+                kind: (*kind).into(),
+            },
+            Cause::SshBackendUnavailable => CauseKind::SshBackendUnavailable,
+            Cause::SshConfigRefused => CauseKind::SshConfigRefused,
+            Cause::TargetMismatch => CauseKind::TargetMismatch,
+            Cause::ChannelOpenRefused(code) => CauseKind::ChannelOpenRefused { code: *code },
             Cause::PeerTooOld => CauseKind::PeerTooOld,
             Cause::TunnelFailed(_) => CauseKind::TunnelFailed,
             Cause::TunnelExited => CauseKind::TunnelExited,
