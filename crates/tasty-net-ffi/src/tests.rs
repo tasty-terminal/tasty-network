@@ -1,8 +1,8 @@
 //! Tests of the bindings on loopback TCP channels, without P2P or SSH: links, bulk and
-//! request channels, the error conversions, the trust store callbacks, the event stream and
-//! the token boundary (docs/design/mobile.md "android 요구의 자리" #7, #7+, #7b, #8, #9).
+//! request channels, the error conversions, the trust store callbacks, the event stream (with
+//! fake SSH session events merged in) and the token boundary (docs/design/mobile.md "android 요구의 자리" #7, #7+, #7b, #8, #9).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::str::FromStr;
@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use tasty_net_frame::{MAX_FRAME_LEN, ReadFailure};
 use tasty_net_identity::{ConnectionToken, DeviceKey};
 use tasty_net_p2p::{P2pCloseReason, P2pConnectError, P2pError, StopCause};
+use tasty_net_ssh::{SshSessionCause, SshSessionEvent, SshSessionHandles};
 use tasty_net_transport::{
     AcceptConfig, Accepted, AttachRequest, AttemptCancel, BulkRequest, ConnectError, Connection,
     ConnectionTable, ConnectionTableConfig, DialAuth, DialConfig, DomainAccept, DomainPolicy,
@@ -26,8 +27,11 @@ use tasty_net_transport::{
 
 use crate::channel::{AttachLink, FrameTag, RequestChannel};
 use crate::error::{HandshakeFailure, P2pConnectFailure, RequestFailure, TooOld};
-use crate::net::{AttachOptions, Dialer, EventStream, RequestOptions, TastyNet, TastyNetConfig};
+use crate::net::{
+    AttachOptions, Dialer, EventStream, RequestOptions, SessionSource, TastyNet, TastyNetConfig,
+};
 use crate::records::{ConnectionRecord, LinkHolder, NetEvent};
+use crate::sessions::{SshSessionCauseRecord, SshSessionEventRecord, SshSessionHandlesRecord};
 use crate::store::{PeerKeyStore, PeerStoreError, PinResult, reregister_with};
 
 pub(crate) fn key(n: u8) -> DeviceKey {
@@ -1222,6 +1226,153 @@ fn unread_events_come_back_as_lagged() {
         Some(NetEvent::Lagged { dropped }) => assert!(dropped > 0),
         other => panic!("expected Lagged: {other:?}"),
     }
+}
+
+/// SSH session events for a stream, without a connector: the queued ones, or (`endless`) a
+/// list that keeps changing. It counts its reads.
+struct FakeSessions {
+    events: Arc<Mutex<VecDeque<SshSessionEvent>>>,
+    reads: Arc<AtomicU64>,
+    endless: bool,
+}
+
+impl SessionSource for FakeSessions {
+    fn next_now(&self) -> Option<SshSessionEvent> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.endless {
+            return Some(SshSessionEvent::HandlesChanged {
+                id: 1,
+                handles: SshSessionHandles::default(),
+            });
+        }
+        self.events.lock().unwrap().pop_front()
+    }
+}
+
+/// The stream reads both lists only when its queue is empty: the connection events of a fill
+/// come first, the session events after them in their order, and a session `Lagged` is a
+/// session event, not the connection list's `Lagged`.
+#[test]
+fn the_stream_merges_the_session_events_after_the_connection_events() {
+    let peer = peer();
+    let queued = Arc::new(Mutex::new(VecDeque::from([
+        SshSessionEvent::HandlesChanged {
+            id: 1,
+            handles: SshSessionHandles {
+                execs: 1,
+                ..SshSessionHandles::default()
+            },
+        },
+        SshSessionEvent::Closed {
+            id: 1,
+            cause: SshSessionCause::Released,
+        },
+        SshSessionEvent::Lagged { dropped: 3 },
+    ])));
+    let reads = Arc::new(AtomicU64::new(0));
+    let source = FakeSessions {
+        events: Arc::clone(&queued),
+        reads: Arc::clone(&reads),
+        endless: false,
+    };
+    let events = stream(&peer.table, Duration::from_millis(5)).with_sessions(Box::new(source), 16);
+    let _link = attach(&dialer(None), &peer, token(), "desk").expect("attach");
+    assert_eq!(peer.result(), Ok(()));
+
+    let first = events.next(Duration::ZERO).expect("an event");
+    assert!(matches!(first, NetEvent::Changed { .. }), "{first:?}");
+    // The three queued events and the read that found none.
+    assert_eq!(reads.load(Ordering::SeqCst), 4);
+    queued.lock().unwrap().push_back(SshSessionEvent::Closed {
+        id: 2,
+        cause: SshSessionCause::Lost {
+            detail: "bye".to_string(),
+        },
+    });
+    // The queue is not empty: no read of either list.
+    let second = events.next(Duration::ZERO).expect("an event");
+    assert_eq!(reads.load(Ordering::SeqCst), 4);
+    let mut rest = vec![second];
+    while let Some(event) = events.next(Duration::ZERO) {
+        rest.push(event);
+    }
+    let sessions: Vec<SshSessionEventRecord> = rest
+        .iter()
+        .filter_map(|e| match e {
+            NetEvent::SshSession { event } => Some(event.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sessions,
+        [
+            SshSessionEventRecord::HandlesChanged {
+                id: 1,
+                handles: SshSessionHandlesRecord {
+                    execs: 1,
+                    ..SshSessionHandlesRecord::default()
+                },
+            },
+            SshSessionEventRecord::Closed {
+                id: 1,
+                cause: SshSessionCauseRecord::from(&SshSessionCause::Released),
+            },
+            SshSessionEventRecord::Lagged { dropped: 3 },
+            SshSessionEventRecord::Closed {
+                id: 2,
+                cause: SshSessionCauseRecord::from(&SshSessionCause::Lost {
+                    detail: "bye".to_string(),
+                }),
+            },
+        ]
+    );
+    assert!(!rest.iter().any(|e| matches!(e, NetEvent::Lagged { .. })));
+}
+
+/// A session list that keeps changing does not hold a fill: one fill reads the queue limit and
+/// one `Lagged` more, and the next fill waits until the queue is read.
+#[test]
+fn a_fill_reads_the_session_queue_limit_and_one_more() {
+    let peer = peer();
+    let reads = Arc::new(AtomicU64::new(0));
+    let source = FakeSessions {
+        events: Arc::new(Mutex::new(VecDeque::new())),
+        reads: Arc::clone(&reads),
+        endless: true,
+    };
+    let limit = 4;
+    let events =
+        stream(&peer.table, Duration::from_millis(5)).with_sessions(Box::new(source), limit);
+    for _ in 0..=limit {
+        assert!(matches!(
+            events.next(Duration::ZERO),
+            Some(NetEvent::SshSession { .. })
+        ));
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 5);
+    assert!(events.next(Duration::ZERO).is_some());
+    assert_eq!(reads.load(Ordering::SeqCst), 10);
+}
+
+/// With empty session events the stream still counts a huge timeout down to zero.
+#[test]
+fn a_stream_with_sessions_counts_a_huge_timeout_down_to_zero() {
+    let peer = peer();
+    let poll = Duration::from_millis(5);
+    let source = FakeSessions {
+        events: Arc::new(Mutex::new(VecDeque::new())),
+        reads: Arc::new(AtomicU64::new(0)),
+        endless: false,
+    };
+    let events = stream(&peer.table, poll).with_sessions(Box::new(source), 16);
+    let half = poll / 2;
+    let mut clock = FakeClock {
+        now: Duration::MAX - poll * 2 - half,
+        sleeps: Vec::new(),
+    };
+    assert!(events.next_with(Duration::MAX, &mut clock).is_none());
+    assert_eq!(clock.sleeps, vec![poll, poll, half]);
+    assert_eq!(clock.now, Duration::MAX);
 }
 
 /// No record, error, event, `Debug` or `Display` output of the bindings shows the token: on

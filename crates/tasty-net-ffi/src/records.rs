@@ -17,6 +17,7 @@ use tasty_net_ssh::{JumpHop, ResolvedTarget, SelectedBackend, SshBackendKind, Va
 use tasty_net_transport::SshEntryInfo;
 
 use crate::error::{P2pClose, P2pConnectFailure, P2pFailureKind, Rejection};
+use crate::sessions::SshSessionEventRecord;
 use crate::ssh::KeyFingerprintRecord;
 use crate::ssh_error::{self, ConfigNoteRecord, DiscoveryFailureKind};
 
@@ -884,8 +885,10 @@ impl From<&SshEntryInfo> for SshEntryRecord {
     }
 }
 
-/// What the connection table reports as it changes (`ConnectionEvent`).
+/// What the connection table and the SSH session list report as they change
+/// (`ConnectionEvent`, `SshSessionEvent`).
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+#[non_exhaustive]
 pub enum NetEvent {
     /// A connection was added (its first transition) or made a transition.
     Changed {
@@ -905,6 +908,12 @@ pub enum NetEvent {
     Lagged {
         /// How many.
         dropped: u64,
+    },
+    /// A change of the SSH session list. After its `Lagged`, read the session list again
+    /// ([`TastyNet::ssh_sessions`](crate::TastyNet::ssh_sessions)).
+    SshSession {
+        /// The change.
+        event: SshSessionEventRecord,
     },
     /// An event this version does not know. Read the connection list again.
     Other,

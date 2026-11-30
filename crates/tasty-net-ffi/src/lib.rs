@@ -79,8 +79,8 @@ pub use records::{
     SshBackendKindRecord, SshEntryRecord, Transition, ValueSourceRecord,
 };
 pub use sessions::{
-    SshSessionCauseKind, SshSessionCauseRecord, SshSessionHandlesRecord, SshSessionRecord,
-    SshSessionStateKind,
+    SshSessionCauseKind, SshSessionCauseRecord, SshSessionEventRecord, SshSessionHandlesRecord,
+    SshSessionRecord, SshSessionStateKind,
 };
 pub use sftp::{
     SftpEntryRecord, SftpFailure, SftpFileKindRecord, SftpMetadataRecord, SftpReader, SftpSession,

@@ -2,7 +2,9 @@
 //! "바인딩 API (2단계, SSH)"): the core's sessions as records, with the same cause shape as the
 //! connection list.
 
-use tasty_net_ssh::{SshSessionCause, SshSessionHandles, SshSessionInfo, SshSessionState};
+use tasty_net_ssh::{
+    SshSessionCause, SshSessionEvent, SshSessionHandles, SshSessionInfo, SshSessionState,
+};
 
 use crate::records::SshBackendKindRecord;
 
@@ -132,6 +134,61 @@ impl From<&SshSessionInfo> for SshSessionRecord {
             handles: info.handles.into(),
             state: info.state.into(),
             cause: info.cause.as_ref().map(SshSessionCauseRecord::from),
+        }
+    }
+}
+
+/// A change of the SSH session list (`SshSessionEvent`), in
+/// [`NetEvent::SshSession`](crate::NetEvent::SshSession).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+#[non_exhaustive]
+pub enum SshSessionEventRecord {
+    /// A session opened.
+    Opened {
+        /// The session.
+        session: SshSessionRecord,
+    },
+    /// The handles on an open session changed.
+    HandlesChanged {
+        /// The session.
+        id: u64,
+        /// The handles now.
+        handles: SshSessionHandlesRecord,
+    },
+    /// A session closed. A closed session that later leaves the list (past
+    /// `sessions.keep_closed`) has no event: read the session list again to follow it.
+    Closed {
+        /// The session.
+        id: u64,
+        /// Why.
+        cause: SshSessionCauseRecord,
+    },
+    /// This many session events were dropped (`sessions.event_queue_limit`) since the last
+    /// read: read the session list again.
+    Lagged {
+        /// How many.
+        dropped: u64,
+    },
+    /// An event this version does not know. Read the session list again.
+    Other,
+}
+
+impl From<&SshSessionEvent> for SshSessionEventRecord {
+    fn from(event: &SshSessionEvent) -> Self {
+        match event {
+            SshSessionEvent::Opened(info) => Self::Opened {
+                session: info.into(),
+            },
+            SshSessionEvent::HandlesChanged { id, handles } => Self::HandlesChanged {
+                id: *id,
+                handles: (*handles).into(),
+            },
+            SshSessionEvent::Closed { id, cause } => Self::Closed {
+                id: *id,
+                cause: cause.into(),
+            },
+            SshSessionEvent::Lagged { dropped } => Self::Lagged { dropped: *dropped },
+            _ => Self::Other,
         }
     }
 }

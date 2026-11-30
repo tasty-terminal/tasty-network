@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 
 use tasty_net_identity::{DeviceId, DeviceKey, PeerRef};
 use tasty_net_p2p::{P2pConfig, P2pEndpoint, PairingList, RendezvousServer};
-use tasty_net_ssh::ExecOptions;
+use tasty_net_ssh::{ExecOptions, SshSessionEvent, SshSessionEvents};
 use tasty_net_transport::{
-    AttemptCancel, ConnectOptions, ConnectionEvent, ConnectionTable, ConnectionTableConfig,
-    DialConfig, Holder, P2pTransport, Transport, dial_handshake, dial_request,
+    AttemptCancel, ConnectOptions, ConnectionTable, ConnectionTableConfig, DialConfig, Holder,
+    P2pTransport, Transport, dial_handshake, dial_request,
 };
 
 use crate::channel::{AttachLink, CancelHandle, RequestChannel};
@@ -21,7 +21,7 @@ use crate::exec::{ExecChannel, ExecFailure, ExecOptionsInput, deadline_of};
 use crate::local_network::LocalNetworkCheck;
 use crate::prompt::SshPrompt;
 use crate::records::{ConnectionRecord, LinkHolder, NetEvent, SettingEntry};
-use crate::sessions::SshSessionRecord;
+use crate::sessions::{SshSessionEventRecord, SshSessionRecord};
 use crate::settings::{FfiSettings, show};
 use crate::sftp::{SftpFailure, SftpSession};
 use crate::ssh::{
@@ -92,20 +92,79 @@ pub struct RequestOptions {
     pub peer_name: Option<String>,
 }
 
-/// The events of the connection table, pulled by the app on its own thread.
-#[derive(Debug, uniffi::Object)]
+/// The events of the connection table and, with SSH, of the SSH session list, pulled by the
+/// app on its own thread.
+#[derive(uniffi::Object)]
 pub struct EventStream {
     table: ConnectionTable,
-    queue: Mutex<VecDeque<ConnectionEvent>>,
+    sessions: Option<Sessions>,
+    queue: Mutex<VecDeque<NetEvent>>,
     poll: Duration,
+}
+
+impl std::fmt::Debug for EventStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EventStream")
+            .field("ssh_sessions", &self.sessions.is_some())
+            .field("poll", &self.poll)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The SSH session events a stream reads, and the most it reads in one fill.
+struct Sessions {
+    source: Box<dyn SessionSource>,
+    per_fill: usize,
+}
+
+/// Where a stream reads SSH session events from: the connector's queue, or the tests' events.
+pub(crate) trait SessionSource: Send + Sync {
+    /// The next queued event, without waiting.
+    fn next_now(&self) -> Option<SshSessionEvent>;
+}
+
+impl SessionSource for SshSessionEvents {
+    fn next_now(&self) -> Option<SshSessionEvent> {
+        self.next(Some(Duration::ZERO))
+    }
 }
 
 impl EventStream {
     pub(crate) fn new(table: ConnectionTable, poll: Duration) -> Self {
         Self {
             table,
+            sessions: None,
             queue: Mutex::new(VecDeque::new()),
             poll,
+        }
+    }
+
+    /// The stream that also reads `source`, up to `queue_limit` events and one `Lagged` in a
+    /// fill (`sessions.event_queue_limit`): a list that keeps changing does not hold the fill.
+    pub(crate) fn with_sessions(
+        mut self,
+        source: Box<dyn SessionSource>,
+        queue_limit: usize,
+    ) -> Self {
+        self.sessions = Some(Sessions {
+            source,
+            per_fill: queue_limit.saturating_add(1),
+        });
+        self
+    }
+
+    /// Fills the empty queue: the connection table's events first, then the session events.
+    fn fill(&self, queue: &mut VecDeque<NetEvent>) {
+        queue.extend(self.table.events().iter().map(NetEvent::from));
+        if let Some(sessions) = &self.sessions {
+            for _ in 0..sessions.per_fill {
+                let Some(event) = sessions.source.next_now() else {
+                    break;
+                };
+                queue.push_back(NetEvent::SshSession {
+                    event: SshSessionEventRecord::from(&event),
+                });
+            }
         }
     }
 }
@@ -113,9 +172,10 @@ impl EventStream {
 #[uniffi::export]
 impl EventStream {
     /// Waits up to `timeout` for the next event; none when none came. Blocks the calling
-    /// thread. After [`NetEvent::Lagged`] read the connection list again. The wait is counted
-    /// from the start of the call, so any `timeout` keeps its bound, even one too large for a
-    /// point in time.
+    /// thread. After [`NetEvent::Lagged`] read the connection list again, and after a session
+    /// `Lagged` ([`NetEvent::SshSession`]) the session list. The wait is counted from the start
+    /// of the call, so any `timeout` keeps its bound, even one too large for a point in time.
+    /// Within each list the events keep their order; between the two lists there is no order.
     pub fn next(&self, timeout: Duration) -> Option<NetEvent> {
         self.next_with(timeout, &mut SystemClock(Instant::now()))
     }
@@ -123,16 +183,17 @@ impl EventStream {
 
 impl EventStream {
     /// [`EventStream::next`] on `clock`: the time left is `timeout` less the time `clock`
-    /// says has passed since the call started.
+    /// says has passed since the call started. Both lists are read only when the queue is
+    /// empty, and looked at again every `events.poll_interval` while both are empty.
     pub(crate) fn next_with(&self, timeout: Duration, clock: &mut dyn Clock) -> Option<NetEvent> {
         loop {
             {
                 let mut queue = lock(&self.queue);
                 if queue.is_empty() {
-                    queue.extend(self.table.events());
+                    self.fill(&mut queue);
                 }
                 if let Some(event) = queue.pop_front() {
-                    return Some(NetEvent::from(&event));
+                    return Some(event);
                 }
             }
             let left = timeout.saturating_sub(clock.elapsed());
@@ -311,7 +372,12 @@ impl TastyNet {
             ),
             None => None,
         };
-        let events = Arc::new(EventStream::new(table.clone(), settings.poll_interval()));
+        let mut events = EventStream::new(table.clone(), settings.poll_interval());
+        if let Some(ssh) = &ssh {
+            let limit = ssh.connector.settings().sessions_event_queue_limit();
+            events = events.with_sessions(Box::new(ssh.connector.session_events()), limit);
+        }
+        let events = Arc::new(events);
         Ok(Arc::new(Self {
             device_id: key.id(),
             dialer: Dialer {
@@ -401,8 +467,8 @@ impl TastyNet {
             .map(ConnectionRecord::from)
     }
 
-    /// The event stream of the connection table. Every call returns the same stream; events
-    /// read through it are gone for every caller.
+    /// The event stream of the connection table and, with SSH, of the SSH session list. Every
+    /// call returns the same stream; events read through it are gone for every caller.
     pub fn events(&self) -> Arc<EventStream> {
         Arc::clone(&self.events)
     }
