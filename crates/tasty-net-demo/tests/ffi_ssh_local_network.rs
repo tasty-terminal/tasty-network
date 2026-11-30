@@ -418,6 +418,7 @@ fn a_cancel_ends_the_wait_for_the_check_at_each_entry() {
     let app = App::new("ffi-lan-cancel");
     let check = Check::new(Answer::Hold);
     let asked = check.asked();
+    let returned = check.returned();
     let net = app.net(vec![], None, Check::of(&check));
     let record = app.dir.path().join("no-record.json");
     net.set_ssh_target(
@@ -437,6 +438,11 @@ fn a_cancel_ends_the_wait_for_the_check_at_each_entry() {
         assert!(opening.join().expect("opening"), "{what}");
     }
     check.release(true);
+    for what in ["attach", "exec", "sftp"] {
+        returned
+            .recv_timeout(STEP)
+            .unwrap_or_else(|_| panic!("a check returned ({what})"));
+    }
     assert!(net.ssh_sessions().is_empty());
 }
 
