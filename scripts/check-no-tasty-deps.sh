@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 이 workspace가 tasty 레포의 크레이트에 의존하지 않는지 cargo metadata로 본다(설계 문서 D7).
-# 위반: source가 tasty 레포(GitHub의 zilhak/tasty)를 가리키는 git 의존,
+# 위반: source가 tasty 레포(GitHub의 <소유자>/tasty)를 가리키는 git 의존,
 #       source가 없고(path 의존) manifest_path가 이 workspace 루트 밖인 패키지.
 # 이 workspace 안의 path 의존과 workspace 멤버는 위반이 아니다.
 #
@@ -56,7 +56,6 @@ import tempfile
 
 # GitHub가 git에 쓰는 호스트. ssh.github.com은 443번 포트로 SSH를 받는 공식 주소다.
 GITHUB_HOSTS = {"github.com", "www.github.com", "ssh.github.com"}
-TASTY_REPO = "zilhak/tasty"
 
 
 def repo_of_git_source(src):
@@ -79,8 +78,12 @@ def repo_of_git_source(src):
 
 
 def is_tasty_git(src):
+    """GitHub 호스트에서 저장소 경로가 '<소유자>/tasty' 두 조각이면 tasty 레포다. 소유자는 가리지 않는다."""
     host, path = repo_of_git_source(src)
-    return host in GITHUB_HOSTS and path == TASTY_REPO
+    if host not in GITHUB_HOSTS:
+        return False
+    parts = path.split("/")
+    return len(parts) == 2 and parts[0] != "" and parts[1] == "tasty"
 
 
 def norm(p):
@@ -122,31 +125,40 @@ def judge(meta):
 
 def self_test(tmp):
     tasty = [
-        "git+https://github.com/zilhak/tasty",
-        "git+https://github.com/zilhak/tasty.git",
-        "git+https://github.com/zilhak/tasty/",
-        "git+https://github.com/zilhak/tasty.git?rev=0123abc#0123abcdef",
-        "git+https://GitHub.com/Zilhak/Tasty.GIT",
-        "git+https://user:token@github.com/zilhak/tasty",
-        "git+https://www.github.com/zilhak/tasty",
-        "git+ssh://git@github.com/zilhak/tasty.git",
-        "git+ssh://git@github.com:22/zilhak/tasty",
-        "git+ssh://git@ssh.github.com:443/zilhak/tasty.git",
-        "git+ssh://git@SSH.GitHub.com:443/Zilhak/Tasty",
-        "git@github.com:zilhak/tasty",
-        "git@github.com:zilhak/tasty.git",
-        "git+git@github.com:zilhak/Tasty.git",
+        "git+https://github.com/tasty-terminal/tasty",
+        "git+https://github.com/tasty-terminal/tasty.git",
+        "git+https://github.com/tasty-terminal/tasty/",
+        "git+https://github.com/tasty-terminal/tasty.git?rev=0123abc#0123abcdef",
+        "git+https://GitHub.com/Tasty-Terminal/Tasty.GIT",
+        "git+https://user:token@github.com/tasty-terminal/tasty",
+        "git+https://www.github.com/tasty-terminal/tasty",
+        "git+ssh://git@github.com/tasty-terminal/tasty.git",
+        "git+ssh://git@github.com:22/tasty-terminal/tasty",
+        "git+ssh://git@ssh.github.com:443/tasty-terminal/tasty.git",
+        "git+ssh://git@SSH.GitHub.com:443/Tasty-Terminal/Tasty",
+        "git@github.com:tasty-terminal/tasty",
+        "git@github.com:tasty-terminal/tasty.git",
+        "git+git@github.com:tasty-terminal/Tasty.git",
+        "git+https://github.com/example-owner/tasty",
+        "git+https://GitHub.com/Example-Owner/Tasty.git/",
+        "git+ssh://git@ssh.github.com:443/example-owner/tasty.git",
+        "git@github.com:example-owner/tasty.git",
     ]
     not_tasty = [
-        "git+https://github.com/zilhak/tasty-network",
-        "git+https://github.com/zilhak/tasty-network.git#abc",
-        "git+ssh://git@ssh.github.com:443/zilhak/tasty-network.git",
-        "git@github.com:zilhak/tasty-official-plugins.git",
-        "git+https://github.com/zilhak/tastyx",
-        "git+https://github.com/other/tasty",
-        "git+https://github.com/zilhak/tasty/extra",
-        "git+https://example.com/zilhak/tasty",
-        "git+https://github.com.example.com/zilhak/tasty",
+        "git+https://github.com/tasty-terminal/tasty-network",
+        "git+https://github.com/tasty-terminal/tasty-network.git#abc",
+        "git+ssh://git@ssh.github.com:443/tasty-terminal/tasty-network.git",
+        "git@github.com:tasty-terminal/tasty-official-plugins.git",
+        "git+https://github.com/tasty-terminal/tasty-page",
+        "git+https://github.com/tasty-terminal/tastyx",
+        "git+https://github.com/example-owner/tasty-network",
+        "git+https://github.com/example-owner/tastyx",
+        "git+https://github.com/tasty-terminal/tasty/extra",
+        "git+https://github.com/example-owner/tasty/extra",
+        "git+https://example.com/tasty-terminal/tasty",
+        "git+https://example.com/example-owner/tasty",
+        "git+https://github.com.example.com/tasty-terminal/tasty",
+        "git+https://github.com.example.com/example-owner/tasty",
     ]
     failed = 0
     for src in tasty:
