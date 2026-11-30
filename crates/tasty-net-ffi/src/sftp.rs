@@ -18,6 +18,7 @@ use crate::ssh_error::SshFailure;
 
 /// What kind of file an entry is (`SftpFileKind`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[non_exhaustive]
 pub enum SftpFileKindRecord {
     /// A regular file.
     File,

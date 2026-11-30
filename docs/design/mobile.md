@@ -340,7 +340,7 @@ director 추천(2856)은 바인딩 크레이트를 이 레포 안 `tasty-net-ffi
 | `MemoryKeyFailure` | `MemoryKeyError` | 위 "메모리 키(#2)" 행. 키 텍스트와 passphrase의 어떤 부분도 싣지 않는다 |
 | `SetupFailure`·`CauseKind`(새 변형) | 설정 거절, 연결 목록 원인 | `InvalidSshSetting`·`InvalidSshHome`. `CauseKind`에 `Discovery { kind }`, `ChannelOpenRefused { code }`, `SshBackendUnavailable`, `SshConfigRefused`, `TargetMismatch` |
 
-앱이 받는 FFI enum(`HandshakeFailure`·`SetupFailure`·`CauseKind`, 새 오류 enum과 그 갈래 enum)은 `#[non_exhaustive]`다. 이 표시는 Rust 쪽 semver에만 듣는다. 생성 Kotlin·Swift에는 새 변형을 받는 갈래가 없으므로 앱은 변형이 늘 때마다 `when`·`switch`를 고친다.
+앱이 받는 FFI enum은 `#[non_exhaustive]`다: 변형이 느는 기존 셋(`HandshakeFailure`·`SetupFailure`·`CauseKind`), 새 오류 enum과 그 갈래 enum(`SshFailure`·`TunnelFailure`·`HostKeyReasonKind`·`DiscoveryFailureKind`·`UnavailableReasonKind`·`ExecFailure`·`SftpFailure`·`MemoryKeyFailure`·`SshTargetFailure`), exec·SFTP가 돌려주는 enum(`ExecEventRecord`·`ExitRecord`·`ExecStreamKind`·`SftpFileKindRecord`). 앱이 만들어 넘기는 enum(`SshSettingValue`·`PortModeKind`·`SshPromptError`)은 달지 않는다. 이 표시는 Rust 쪽 semver에만 듣는다. 생성 Kotlin·Swift에는 새 변형을 받는 갈래가 없으므로 앱은 변형이 늘 때마다 `when`·`switch`를 고친다.
 
 취소(`CancelHandle`, SSH 입구 넷이 모두 받는다. 단계마다 듣는 범위가 다르다):
 

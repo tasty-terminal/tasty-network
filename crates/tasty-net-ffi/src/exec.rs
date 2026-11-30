@@ -46,6 +46,7 @@ pub(crate) fn deadline_of(deadline: Option<Duration>) -> Option<Instant> {
 
 /// An output stream of a command (`ExecStream`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[non_exhaustive]
 pub enum ExecStreamKind {
     /// Its stdout.
     Stdout,
@@ -64,6 +65,7 @@ impl From<ExecStream> for ExecStreamKind {
 
 /// How the command ended (`ExitStatus`).
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+#[non_exhaustive]
 pub enum ExitRecord {
     /// It exited with this code.
     Code {
@@ -114,6 +116,7 @@ impl From<&ExitStatus> for ExitRecord {
 
 /// One piece of what the command gave, in the order it came (`ExecEvent`).
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+#[non_exhaustive]
 pub enum ExecEventRecord {
     /// Output on stdout.
     Stdout {
