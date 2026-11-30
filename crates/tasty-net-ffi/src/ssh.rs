@@ -1,6 +1,6 @@
 //! The SSH side of [`TastyNet`](crate::TastyNet) (android #1, docs/design/mobile.md "바인딩 API
-//! (2단계, SSH)"): the setup in the app's folder and the adapter of the app's
-//! [`SshPrompt`](crate::SshPrompt).
+//! (2단계, SSH)"): the setup in the app's folder and the adapters of the app's
+//! [`SshPrompt`](crate::SshPrompt) and [`LocalNetworkCheck`](crate::LocalNetworkCheck).
 //!
 //! The bindings run the embedded backend only, with one `SshConnector` for every SSH call, so
 //! calls to one target share a session as the core decides (android #6). The paths the
@@ -21,6 +21,7 @@ use tasty_net_ssh::{
 use tasty_net_transport::{ConnectionTable, SshTransport};
 
 use crate::error::SetupFailure;
+use crate::local_network::{AppLocalNetworkCheck, LocalNetworkCheck};
 use crate::prompt::SshPrompt;
 use crate::records::SettingEntry;
 
@@ -560,10 +561,18 @@ impl fmt::Debug for SshState {
 }
 
 impl SshState {
-    pub(crate) fn new(settings: SshSettings, prompt: Option<Arc<dyn SshPrompt>>) -> Self {
+    pub(crate) fn new(
+        settings: SshSettings,
+        prompt: Option<Arc<dyn SshPrompt>>,
+        check: Option<Arc<dyn LocalNetworkCheck>>,
+    ) -> Self {
         let mut connector = SshConnector::new(settings);
         if let Some(prompt) = prompt {
             connector = connector.with_prompt(Arc::new(AppPrompt(prompt)));
+        }
+        if let Some(check) = check {
+            let check = Arc::new(AppLocalNetworkCheck(check));
+            connector = connector.with_local_network_check(check);
         }
         Self {
             connector,

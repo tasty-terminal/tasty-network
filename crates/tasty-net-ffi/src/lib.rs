@@ -40,6 +40,7 @@ uniffi::setup_scaffolding!("tasty_net");
 mod channel;
 mod error;
 mod exec;
+mod local_network;
 mod net;
 mod prompt;
 mod records;
@@ -62,6 +63,7 @@ pub use exec::{
     EnvVar, ExecChannel, ExecEventRecord, ExecFailure, ExecOptionsInput, ExecOutputRecord,
     ExecStreamKind, ExitRecord,
 };
+pub use local_network::{LocalNetworkCheck, LocalNetworkCheckError};
 pub use net::{
     AttachOptions, DurationSetting, EventStream, P2pSetup, RequestOptions, TastyNet, TastyNetConfig,
 };
@@ -89,6 +91,8 @@ pub use ssh_error::{
 pub use store::{PeerKeyStore, PeerStoreError, PinResult};
 #[cfg(test)]
 mod exec_tests;
+#[cfg(test)]
+mod local_network_tests;
 #[cfg(test)]
 mod p2p_tests;
 #[cfg(test)]

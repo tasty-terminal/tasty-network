@@ -18,6 +18,7 @@ use tasty_net_transport::{
 use crate::channel::{AttachLink, CancelHandle, RequestChannel};
 use crate::error::{HandshakeFailure, SetupFailure};
 use crate::exec::{ExecChannel, ExecFailure, ExecOptionsInput, deadline_of};
+use crate::local_network::LocalNetworkCheck;
 use crate::prompt::SshPrompt;
 use crate::records::{ConnectionRecord, LinkHolder, NetEvent, SettingEntry};
 use crate::settings::{FfiSettings, show};
@@ -357,19 +358,22 @@ impl TastyNet {
     /// [`TastyNet::new`] with the embedded SSH backend set up in the app's folder `ssh.home`.
     /// The app answers SSH questions (passphrases, passwords, keyboard-interactive rounds,
     /// unknown host keys) through `ssh_prompt`; with none, every question gets no answer.
+    /// It says whether a new session may connect to the local network through
+    /// `local_network_check`; with none (the default), the backend connects without asking.
     /// Opens no SSH connection and starts no runtime. Blocks like [`TastyNet::new`].
-    #[uniffi::constructor]
+    #[uniffi::constructor(default(local_network_check = None))]
     pub fn new_with_ssh(
         config: TastyNetConfig,
         ssh: SshSetup,
         peer_store: Option<Arc<dyn PeerKeyStore>>,
         ssh_prompt: Option<Arc<dyn SshPrompt>>,
+        local_network_check: Option<Arc<dyn LocalNetworkCheck>>,
     ) -> Result<Arc<Self>, SetupFailure> {
         let settings = settings_of(&ssh)?;
         Self::build(
             config,
             peer_store,
-            Some(SshState::new(settings, ssh_prompt)),
+            Some(SshState::new(settings, ssh_prompt, local_network_check)),
         )
     }
 

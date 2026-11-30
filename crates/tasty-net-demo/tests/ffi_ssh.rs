@@ -156,7 +156,7 @@ impl App {
             p2p: None,
             settings: vec![],
         };
-        TastyNet::new_with_ssh(config, self.setup(settings), None, prompt).expect("TastyNet")
+        TastyNet::new_with_ssh(config, self.setup(settings), None, prompt, None).expect("TastyNet")
     }
 }
 

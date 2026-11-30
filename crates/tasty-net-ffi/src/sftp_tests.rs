@@ -156,7 +156,7 @@ fn an_sftp_open_needs_the_ssh_setup_and_a_registered_alias() {
         ssh_dir: None,
         settings: vec![],
     };
-    let net = TastyNet::new_with_ssh(config(&dir), ssh, None, None).expect("new");
+    let net = TastyNet::new_with_ssh(config(&dir), ssh, None, None, None).expect("new");
     match net.sftp("a".to_string(), None) {
         Err(e @ SftpFailure::UnknownSshTarget { .. }) => {
             assert_eq!(e.to_string(), "no SSH target is registered as a");

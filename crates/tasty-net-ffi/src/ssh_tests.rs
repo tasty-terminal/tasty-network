@@ -65,7 +65,7 @@ fn the_ssh_settings_show_the_bindings_values_and_the_apps() {
             ),
         ],
     );
-    let net = TastyNet::new_with_ssh(config(&dir), ssh.clone(), None, None).expect("new");
+    let net = TastyNet::new_with_ssh(config(&dir), ssh.clone(), None, None, None).expect("new");
     let rows = net.settings();
     let auth = row(&rows, "embedded.auth_timeout");
     assert_eq!(
@@ -168,7 +168,7 @@ fn a_refused_ssh_setup_makes_no_device_key() {
     };
     for (ssh, want) in cases {
         let dir = TempDir::new();
-        match TastyNet::new_with_ssh(config(&dir), ssh, None, None) {
+        match TastyNet::new_with_ssh(config(&dir), ssh, None, None, None) {
             Err(SetupFailure::InvalidSshSetting { key, .. }) => assert_eq!(key, want),
             other => panic!("{want}: {other:?}"),
         }
@@ -181,7 +181,7 @@ fn a_refused_ssh_setup_makes_no_device_key() {
         settings: Vec::new(),
     };
     assert!(matches!(
-        TastyNet::new_with_ssh(config(&dir), relative, None, None),
+        TastyNet::new_with_ssh(config(&dir), relative, None, None, None),
         Err(SetupFailure::InvalidSshHome { .. })
     ));
     assert!(!dir.0.join("keys").exists());
@@ -329,7 +329,8 @@ fn target(destination: &str, discovery: Option<PortDiscoveryInput>) -> SshTarget
 #[test]
 fn a_target_is_registered_replaced_and_removed_by_alias() {
     let dir = TempDir::new();
-    let net = TastyNet::new_with_ssh(config(&dir), setup(&dir, vec![]), None, None).expect("new");
+    let net =
+        TastyNet::new_with_ssh(config(&dir), setup(&dir, vec![]), None, None, None).expect("new");
     assert!(net.ssh_targets().is_empty());
 
     let keys = net
@@ -381,7 +382,8 @@ fn a_target_without_ssh_or_with_an_empty_field_is_refused() {
     assert!(!plain.remove_ssh_target("a".to_string()));
 
     let dir = TempDir::new();
-    let net = TastyNet::new_with_ssh(config(&dir), setup(&dir, vec![]), None, None).expect("new");
+    let net =
+        TastyNet::new_with_ssh(config(&dir), setup(&dir, vec![]), None, None, None).expect("new");
     assert!(matches!(
         net.set_ssh_target(String::new(), target("a", None)),
         Err(SshTargetFailure::EmptyAlias)
@@ -506,7 +508,8 @@ fn an_ssh_open_needs_the_ssh_setup_a_registered_alias_and_its_discovery() {
     ));
 
     let dir = TempDir::new();
-    let net = TastyNet::new_with_ssh(config(&dir), setup(&dir, vec![]), None, None).expect("new");
+    let net =
+        TastyNet::new_with_ssh(config(&dir), setup(&dir, vec![]), None, None, None).expect("new");
     match net.open_ssh_attach("a".to_string(), attach_options(), None) {
         Err(HandshakeFailure::UnknownSshTarget { alias }) => assert_eq!(alias, "a"),
         other => panic!("{other:?}"),
