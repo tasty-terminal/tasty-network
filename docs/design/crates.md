@@ -135,7 +135,7 @@ ffi-link-test ─> ffi           (시험 전용 cdylib. 일반 의존이지만 �
 | P2P 단위 시험(STUN 코덱, NAT 판별, 프로브 순서, 상태 기계 전이, 설정값 조회) | `tasty-net-p2p`의 `src/` 안 `mod tests` |
 | 프로세스 안 서버와 모의 NAT로 도는 펀칭·연결 시험, 크레이트 안 두 프로세스 시험 | `tasty-net-p2p`의 `tests/`. 서버는 `tasty-net-rendezvous` 라이브러리로 띄운다 |
 | 서버 시험(등록, 접근 정책, 상한, 만료, 밀어내기, 중계 없음) | `tasty-net-rendezvous`의 `tests/` |
-| P2P 어댑터 위 채널 시험(한 스트림 안 순서, 닫기 범위, 첫 스트림 거절 ACK 전달, 양방향 마지막 프레임 전달) | `tasty-net-transport`의 `tests/`(p2p가 정식 의존이다). 서버는 `tasty-net-rendezvous` 라이브러리로 띄우고, 이를 위해 transport에 시험 전용 dev 의존 `tasty-net-rendezvous`·`tokio`가 있다(둘 다 p2p를 거쳐 이미 정식 의존 그래프에 있다) |
+| P2P 어댑터 위 채널 시험(한 스트림 안 순서, 닫기 범위, 첫 스트림 거절 ACK 전달, 양방향 마지막 프레임 전달) | `tasty-net-transport`의 `tests/`(p2p는 feature `p2p`일 때의 정식 의존이다. 시험은 `p2p` feature에서만 돈다(`tests/p2p_adapter.rs`의 `#![cfg(feature = "p2p")]`)). 서버는 `tasty-net-rendezvous` 라이브러리로 띄우고, 이를 위해 transport에 시험 전용 dev 의존 `tasty-net-rendezvous`·`tokio`가 있다(`p2p`를 켜면 정식 그래프에도 있다) |
 | 실제 `ssh`·`sshd`와 별도 OS 프로세스 두 개를 쓰는 시험 | `crates/tasty-net-demo/tests/ssh_attach.rs`, `ssh_reverse_attach.rs` |
 | 별도 OS 프로세스 두 개의 P2P 시험 | `crates/tasty-net-demo/tests/p2p_attach.rs` |
 | rendezvous 서버 설정 검사와 STUN 응답 확인 | `rendezvous/check-config.sh`(CI workflow `rendezvous.yml`). STUN 질의는 `tasty-net-rendezvous`의 `examples/stun_probe.rs`가 이 크레이트의 STUN 코덱으로 보낸다 |
