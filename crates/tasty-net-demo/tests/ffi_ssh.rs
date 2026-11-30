@@ -703,13 +703,13 @@ fn a_cancel_ends_a_port_discovery_that_waits_for_the_app() {
         std::thread::spawn(move || {
             net.open_ssh_attach("h".to_string(), attach_options(), Some(cancel))
                 .map(|_| ())
+                .map_err(Box::new)
         })
     };
     asked_rx.recv_timeout(STEP).expect("the password question");
     cancel.cancel();
     match opening.join().expect("opening") {
-        Err(HandshakeFailure::Cancelled) => {}
-        Err(other) => panic!("{other}"),
+        Err(e) => assert!(matches!(*e, HandshakeFailure::Cancelled), "{e}"),
         Ok(()) => panic!("a cancelled discovery attached"),
     }
     let calls = answers.calls();
