@@ -20,6 +20,7 @@ use crate::end::{CloserWatch, EndReason, LinkCloser};
 use crate::heartbeat::{Heartbeat, HeartbeatPolicy};
 use crate::link::LinkTimeouts;
 use crate::lock::lock;
+#[cfg(feature = "p2p")]
 use crate::reject::P2pCloseReason;
 use crate::secrets::Secrets;
 use crate::settings::{SMALLEST_TIMEOUT, effective_heartbeat};
@@ -44,6 +45,7 @@ pub trait ChannelControl: Send + Sync {
 
     /// Why the whole QUIC connection under this channel was closed, once it was closed with a
     /// code. Only a P2P channel has one ([`P2pCloseReason`]).
+    #[cfg(feature = "p2p")]
     fn close_reason(&self) -> Option<P2pCloseReason> {
         None
     }
@@ -148,6 +150,7 @@ impl RawChannel {
     }
 
     /// Sets how the channel takes the drain cap it is framed with ([`RawChannel::framed`]).
+    #[cfg(feature = "p2p")]
     pub(crate) fn with_drain_cap_setter(mut self, set: SetDrainCap) -> Self {
         self.set_drain_cap = Some(set);
         self
@@ -162,6 +165,7 @@ impl RawChannel {
     }
 
     /// Sets how the sending direction ends at once ([`RawChannel::finish_at_once`]).
+    #[cfg(feature = "p2p")]
     pub(crate) fn with_finish_now(mut self, finish: FinishNow) -> Self {
         self.finish_now = Some(finish);
         self
@@ -177,6 +181,7 @@ impl RawChannel {
         }
     }
 
+    #[cfg_attr(not(any(feature = "ssh", feature = "p2p")), allow(dead_code))]
     pub(crate) fn with_entry(mut self, entry: EntryRef) -> Self {
         self.entry = Some(entry);
         self
@@ -187,6 +192,7 @@ impl RawChannel {
         self.entry.as_ref()
     }
 
+    #[cfg_attr(not(any(feature = "ssh", feature = "p2p")), allow(dead_code))]
     pub(crate) fn with_joined(mut self, joined: Joined) -> Self {
         self.joined = Some(joined);
         self

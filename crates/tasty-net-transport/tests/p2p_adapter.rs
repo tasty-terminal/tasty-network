@@ -3,6 +3,7 @@
 //!
 //! Every test uses its own device keys: one key has one P2P endpoint in a process, and the
 //! tests of this file run in parallel.
+#![cfg(feature = "p2p")]
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};

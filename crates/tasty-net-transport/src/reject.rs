@@ -9,6 +9,7 @@ use tasty_net_identity::{DeviceId, StoreError};
 /// Why a whole P2P connection was closed: the QUIC close codes are `tasty-net-p2p`'s wire
 /// values, so the enum is defined there and shown here again (docs/design/handshake.md "QUIC
 /// 종료 코드").
+#[cfg(feature = "p2p")]
 pub use tasty_net_p2p::P2pCloseReason;
 #[cfg(feature = "ssh")]
 use tasty_net_ssh::{ChannelOpenRefused, RemoteListenerAbsent};
@@ -186,6 +187,7 @@ pub enum HandshakeError {
     /// long `ext`); nothing was sent.
     MessageTooLong,
     /// The QUIC connection was closed with a code during the handshake.
+    #[cfg(feature = "p2p")]
     Closed(P2pCloseReason),
     /// The endpoint has no credential to dial with (no token and no remote ID).
     NoCredential,
@@ -214,6 +216,7 @@ impl HandshakeError {
             Self::RemoteListenerAbsent(_) => true,
             #[cfg(feature = "ssh")]
             Self::ChannelOpenRefused(refused) => refused.is_retryable(),
+            #[cfg(feature = "p2p")]
             Self::Closed(reason) => reason.is_retryable(),
             Self::Connect(e) => e.is_retryable(),
             _ => false,
@@ -261,6 +264,7 @@ impl fmt::Display for HandshakeError {
             Self::MessageTooLong => {
                 f.write_str("message 1 is longer than the handshake line limit")
             }
+            #[cfg(feature = "p2p")]
             Self::Closed(reason) => write!(f, "the P2P connection was closed ({reason:?})"),
             Self::NoCredential => f.write_str("the endpoint has no token or remote ID to dial with"),
             Self::NotBulkCapable => f.write_str("this link cannot open bulk channels"),
@@ -317,6 +321,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "p2p")]
     #[test]
     fn quic_close_codes_round_trip() {
         for r in [
@@ -333,6 +338,7 @@ mod tests {
 
     /// 2 and 3 are reserved: no reason uses them any more, and a received one reads as an
     /// unknown code, which is not retried.
+    #[cfg(feature = "p2p")]
     #[test]
     fn the_retired_close_codes_read_as_unknown() {
         for code in [2, 3] {
@@ -343,6 +349,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "p2p")]
     #[test]
     fn a_session_mismatch_is_not_retried() {
         let reason = P2pCloseReason::from_code(4);

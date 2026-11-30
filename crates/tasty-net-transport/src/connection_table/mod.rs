@@ -172,6 +172,7 @@ pub(crate) struct LinkEnd {
 pub(crate) enum EndBy {
     /// The physical connection's own end, with its cause: it stays whatever link end comes
     /// after.
+    #[cfg_attr(not(any(feature = "ssh", feature = "p2p")), allow(dead_code))]
     Connection(Cause),
     /// This end closed it: the cause of the link whose channel gave the connection's (or the
     /// tunnel's) last place back ([`EntryRef::channel_released`]); when a request channel gave
@@ -277,6 +278,7 @@ impl ConnectionTable {
             applied: Vec::new(),
             redial: None,
             p2p_id: None,
+            #[cfg(feature = "p2p")]
             attempt: None,
             #[cfg(feature = "ssh")]
             ssh: None,
@@ -407,6 +409,7 @@ impl State {
     }
 
     /// [`EntryRef::step_owned`] on the entry `id`.
+    #[cfg(feature = "p2p")]
     fn step(
         &mut self,
         config: &ConnectionTableConfig,
@@ -499,6 +502,7 @@ pub(crate) struct NewEntry {
 /// handshake on the shared tunnel and then ends naming the entry it joined (`into`). A
 /// failed handshake leaves `pending` to the redialer (or ends it with the failure).
 #[derive(Clone, Debug)]
+#[cfg_attr(not(any(feature = "ssh", feature = "p2p")), allow(dead_code))]
 pub(crate) struct Joined {
     pub pending: EntryRef,
     pub into: ConnectionId,
@@ -507,6 +511,7 @@ pub(crate) struct Joined {
 }
 
 impl Joined {
+    #[cfg_attr(not(any(feature = "ssh", feature = "p2p")), allow(dead_code))]
     pub(crate) fn new(pending: EntryRef, into: ConnectionId) -> Self {
         Self {
             pending,
@@ -539,6 +544,7 @@ impl Joined {
 
     /// The channel went without a handshake result: it ends as `ended` (a redialer's entry
     /// only keeps the cause). After a result nothing changes.
+    #[cfg_attr(not(any(feature = "ssh", feature = "p2p")), allow(dead_code))]
     pub(crate) fn abandoned(&self) {
         if !self.settled.load(Ordering::Acquire) {
             self.pending.end(Cause::Ended);
@@ -548,6 +554,7 @@ impl Joined {
 
 /// Ends a reconnection entry whose attempt on a shared connection was dropped without a
 /// handshake result (a redialer's entry only keeps the cause).
+#[cfg_attr(not(any(feature = "ssh", feature = "p2p")), allow(dead_code))]
 pub(crate) struct JoinGuard(pub(crate) Joined);
 
 impl Drop for JoinGuard {
@@ -608,6 +615,7 @@ impl EntryRef {
     }
 
     /// Moves a connection being set up to `phase`, keeping its state.
+    #[cfg_attr(not(any(feature = "ssh", feature = "p2p")), allow(dead_code))]
     pub(crate) fn phase(&self, phase: Phase) {
         self.table.with_state(|state, config| {
             let Some(current) = state.entries.get(&self.id).map(|s| s.info.state) else {
@@ -627,6 +635,7 @@ impl EntryRef {
     /// phase it has; on a `disconnected` entry it does nothing.
     /// All of it only while `owner` owns the entry ([`EntryRef::own_p2p`]; `None` always),
     /// checked in one step with the change.
+    #[cfg(feature = "p2p")]
     pub(crate) fn step_owned(&self, owner: Option<u64>, phase: Phase, cause: Cause) {
         self.table.with_state(|state, config| {
             if state
@@ -649,6 +658,7 @@ impl EntryRef {
     /// [`EntryRef::end`] while the P2P connection `owner` owns the entry, checked in one step
     /// with the end; `rule` chooses the cause ([`EndBy`]) from the entry's state and last cause
     /// in the same step.
+    #[cfg(feature = "p2p")]
     pub(crate) fn end_owned(
         &self,
         owner: u64,
@@ -687,6 +697,7 @@ impl EntryRef {
 
     /// Makes the P2P connection `owner` (its number in the process) the one whose thread
     /// changes the entry from here on, and applies `f`, in one step.
+    #[cfg(feature = "p2p")]
     pub(crate) fn own_p2p(&self, owner: u64, f: impl FnOnce(&mut ConnectionInfo)) {
         self.table.with_state(|state, _| {
             if let Some(stored) = state.entries.get_mut(&self.id) {
@@ -710,6 +721,7 @@ impl EntryRef {
 
     /// `f` on the entry while `owner` owns it, checked in one step with the change; whether
     /// it ran.
+    #[cfg(feature = "p2p")]
     pub(crate) fn update_owned(
         &self,
         owner: Option<u64>,
@@ -902,6 +914,7 @@ impl EntryRef {
 
     /// `control`'s channel holds a place on the entry's connection or tunnel, until
     /// [`EntryRef::channel_released`].
+    #[cfg_attr(not(any(feature = "ssh", feature = "p2p")), allow(dead_code))]
     pub(crate) fn channel_opened(&self, control: &Arc<dyn crate::channel::ChannelControl>) {
         self.table.with_state(|state, _| {
             if let Some(stored) = state.entries.get_mut(&self.id) {
@@ -916,6 +929,7 @@ impl EntryRef {
     /// `control`'s channel gave its place back: the end of its link, if it is a link's, is the
     /// one an end by [`EndBy::LastLink`] takes, until another link's channel gives one back. A
     /// channel of no link (a request channel) leaves the last link's.
+    #[cfg_attr(not(any(feature = "ssh", feature = "p2p")), allow(dead_code))]
     pub(crate) fn channel_released(
         &self,
         control: &std::sync::Weak<dyn crate::channel::ChannelControl>,
@@ -974,10 +988,10 @@ impl EntryRef {
 /// The cause of an end by [`EndBy::LastLink`]: the last one recorded, unless it is a copied P2P
 /// transition, which is no failure of this end; `ended` without one.
 fn last_link_cause(info: &ConnectionInfo) -> Cause {
-    info.last_cause
-        .clone()
-        .filter(|c| !matches!(c, Cause::P2p(_)))
-        .unwrap_or(Cause::Ended)
+    let cause = info.last_cause.clone();
+    #[cfg(feature = "p2p")]
+    let cause = cause.filter(|c| !matches!(c, Cause::P2p(_)));
+    cause.unwrap_or(Cause::Ended)
 }
 
 fn counter(info: &mut ConnectionInfo, kind: Counted) -> &mut u64 {

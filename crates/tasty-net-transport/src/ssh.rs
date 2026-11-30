@@ -989,6 +989,7 @@ impl ChannelControl for ForwardedControl {
         self.listed.unlist();
         self.inner.shutdown_and_wake()
     }
+    #[cfg(feature = "p2p")]
     fn close_reason(&self) -> Option<crate::reject::P2pCloseReason> {
         self.inner.close_reason()
     }

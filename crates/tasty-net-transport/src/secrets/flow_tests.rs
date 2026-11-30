@@ -426,6 +426,7 @@ enum CloseForm {
     /// In the text of an I/O error, as quinn's connection error reads.
     Io,
     /// In the text of an I/O error inside a P2P error.
+    #[cfg(feature = "p2p")]
     P2pIo,
     /// Only in the `Debug` of an inner error whose text is a fixed sentence.
     Inner,
@@ -470,6 +471,7 @@ impl crate::transport::EndpointHandle for ClosedByPeer {
         let text = || std::io::Error::new(kind, format!("closed by peer: 0: {}", self.words));
         Err(match self.form {
             CloseForm::Io => crate::transport::ConnectError::Io(text()),
+            #[cfg(feature = "p2p")]
             CloseForm::P2pIo => {
                 crate::transport::ConnectError::P2p(tasty_net_p2p::P2pError::Io(text()))
             }
@@ -555,11 +557,16 @@ fn assert_chain_clean(what: &str, error: &(dyn std::error::Error + 'static), cre
 #[test]
 fn a_bulk_credential_in_the_close_words_of_the_peer_is_masked() {
     let expected = format!("closed by peer: 0: revoked {CREDENTIAL_MASK}");
-    for form in [CloseForm::Io, CloseForm::P2pIo] {
+    #[cfg(not(feature = "p2p"))]
+    let forms = [CloseForm::Io];
+    #[cfg(feature = "p2p")]
+    let forms = [CloseForm::Io, CloseForm::P2pIo];
+    for form in forms {
         let (error, credential_hex) = bulk_open_failure(form);
         let e = match &error {
-            HandshakeError::Connect(crate::transport::ConnectError::Io(e))
-            | HandshakeError::Connect(crate::transport::ConnectError::P2p(
+            HandshakeError::Connect(crate::transport::ConnectError::Io(e)) => e,
+            #[cfg(feature = "p2p")]
+            HandshakeError::Connect(crate::transport::ConnectError::P2p(
                 tasty_net_p2p::P2pError::Io(e),
             )) => e,
             other => panic!("expected the opening's error: {other:?}"),

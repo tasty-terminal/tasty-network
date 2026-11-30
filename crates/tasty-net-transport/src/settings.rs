@@ -4,8 +4,8 @@
 //!
 //! [`DEFAULTS`] is the one source of the default values: the `Default` of
 //! [`LinkTimeouts`](crate::LinkTimeouts), [`ConnectionTableConfig`](crate::ConnectionTableConfig),
-//! [`RedialerConfig`](crate::RedialerConfig) and
-//! [`P2pListenerConfig`](crate::P2pListenerConfig) and every `settings()` read it, and a test
+//! [`RedialerConfig`](crate::RedialerConfig) and the P2P listener's config (the `p2p` feature)
+//! and every `settings()` read it, and a test
 //! compares it with the tables of the design document.
 
 use std::fmt;
@@ -80,7 +80,7 @@ pub const LOCAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// [`LinkTimeouts::drain_cap`](crate::LinkTimeouts::drain_cap)).
 pub const DEFAULT_DRAIN_CAP: Duration = Duration::from_secs(2);
 
-/// A setting's value. Non-exhaustive: the `ssh` feature adds a variant, and turning a
+/// A setting's value. Non-exhaustive: the `ssh` and `p2p` features add variants, and turning a
 /// feature on must not break a consumer's `match`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
@@ -92,6 +92,7 @@ pub enum SettingValue {
     /// A factor or a fraction.
     Ratio(f64),
     /// A value a P2P connection was given (`tasty-net-p2p`'s own form, shown as it is).
+    #[cfg(feature = "p2p")]
     P2p(tasty_net_p2p::settings::Value),
     /// A value of the SSH crate's settings an SSH connection runs with (`tasty-net-ssh`'s own
     /// form, shown as it is).
@@ -110,6 +111,7 @@ impl fmt::Display for SettingValue {
             }
             Self::Duration(d) => write!(f, "{} ns", d.as_nanos()),
             Self::Ratio(r) => write!(f, "{r}"),
+            #[cfg(feature = "p2p")]
             Self::P2p(value) => write!(f, "{value}"),
             #[cfg(feature = "ssh")]
             Self::Ssh(value) => write!(f, "{value}"),
@@ -129,6 +131,7 @@ pub enum SettingSource {
     Configured,
     /// The source a P2P connection names for a value it was given (`tasty-net-p2p`'s own,
     /// `server` included).
+    #[cfg(feature = "p2p")]
     P2p(tasty_net_p2p::settings::Source),
     /// The source the SSH crate names for one of its values (`tasty-net-ssh`'s own).
     #[cfg(feature = "ssh")]
@@ -146,6 +149,7 @@ impl SettingSource {
         match self {
             Self::Default => "default",
             Self::Configured => "configured",
+            #[cfg(feature = "p2p")]
             Self::P2p(source) => source.name(),
             #[cfg(feature = "ssh")]
             Self::Ssh(source) => source.name(),
@@ -411,9 +415,11 @@ impl fmt::Display for InvalidSetting {
 impl std::error::Error for InvalidSetting {}
 
 /// The smallest `p2p.accept_queue_limit`: a listener keeps at least one channel waiting.
+#[cfg(feature = "p2p")]
 pub(crate) const MIN_ACCEPT_QUEUE_LIMIT: u64 = 1;
 
 /// Checks `p2p.accept_queue_limit`: at least [`MIN_ACCEPT_QUEUE_LIMIT`].
+#[cfg(feature = "p2p")]
 pub(crate) fn check_accept_queue_limit(limit: u64) -> Result<(), InvalidSetting> {
     if limit < MIN_ACCEPT_QUEUE_LIMIT {
         return Err(InvalidSetting {

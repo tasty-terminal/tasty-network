@@ -8,6 +8,7 @@ use std::net::TcpListener;
 use std::sync::Arc;
 
 use tasty_net_identity::{ConnectionToken, DeviceId};
+#[cfg(feature = "p2p")]
 use tasty_net_p2p::P2pError;
 #[cfg(feature = "ssh")]
 use tasty_net_ssh::{EffectiveTarget, PortDiscoveryError, SshBackendError, TunnelError};
@@ -234,6 +235,7 @@ pub enum ConnectError {
     SelfAttach,
     /// The P2P endpoint could not make the connection (punching, the rendezvous server, the
     /// endpoint being off); [`P2pError::connect_error`] tells why.
+    #[cfg(feature = "p2p")]
     P2p(P2pError),
 }
 
@@ -252,6 +254,7 @@ impl ConnectError {
             // network error until the application's permission does.
             #[cfg(feature = "ssh")]
             Self::Backend(error) => matches!(error, SshBackendError::NotFound { .. }),
+            #[cfg(feature = "p2p")]
             Self::P2p(error) => match error {
                 P2pError::Connect(e) => e.is_retryable(),
                 P2pError::TimedOut | P2pError::Io(_) => true,
@@ -284,6 +287,7 @@ impl fmt::Display for ConnectError {
                 "the peer publishes no connection token; it runs a version without handshake v2",
             ),
             Self::SelfAttach => f.write_str("the P2P target is this device"),
+            #[cfg(feature = "p2p")]
             Self::P2p(_) => f.write_str("the P2P connection could not be made"),
         }
     }
@@ -310,6 +314,7 @@ impl Error for ConnectError {
             Self::Tunnel(e) => Some(e),
             #[cfg(feature = "ssh")]
             Self::Backend(e) => Some(e),
+            #[cfg(feature = "p2p")]
             Self::P2p(e) => Some(e),
             #[cfg(feature = "ssh")]
             Self::TargetMismatch { .. } => None,

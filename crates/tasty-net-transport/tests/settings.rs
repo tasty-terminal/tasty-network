@@ -9,8 +9,10 @@ use std::time::Duration;
 use tasty_net_transport::settings::{DEFAULTS, Setting, SettingSource, SettingValue};
 use tasty_net_transport::{
     AcceptConfig, ConnectionTable, ConnectionTableConfig, DomainAccept, DomainPolicy, DomainReject,
-    LinkTimeouts, P2pListener, P2pListenerConfig, Redialer, RedialerConfig,
+    LinkTimeouts, Redialer, RedialerConfig,
 };
+#[cfg(feature = "p2p")]
+use tasty_net_transport::{P2pListener, P2pListenerConfig};
 
 /// An SSH transport whose attempts never run: only its settings are read.
 #[cfg(feature = "ssh")]
@@ -45,6 +47,7 @@ fn defaults() -> impl Iterator<Item = &'static tasty_net_transport::settings::De
     DEFAULTS
         .iter()
         .filter(|d| cfg!(feature = "ssh") || !d.key.starts_with("ssh_transport."))
+        .filter(|d| cfg!(feature = "p2p") || !d.key.starts_with("p2p."))
 }
 
 /// Every setting the link timeouts, the accepting end, the connection table, a redialer, a P2P
@@ -54,7 +57,7 @@ fn shown(
     accept: &AcceptConfig,
     table: &ConnectionTable,
     redialer: &Redialer,
-    listener: &P2pListener,
+    p2p: Vec<Setting>,
     ssh: Vec<Setting>,
 ) -> Vec<Setting> {
     link.settings()
@@ -63,7 +66,7 @@ fn shown(
         .chain(ssh)
         .chain(table.settings())
         .chain(redialer.settings())
-        .chain(listener.settings())
+        .chain(p2p)
         .collect()
 }
 
@@ -93,6 +96,7 @@ fn accept(seed: u8) -> AcceptConfig {
 }
 
 /// A P2P listener on an endpoint that is off (it takes nothing), with `settings`.
+#[cfg(feature = "p2p")]
 fn listener(seed: u8, settings: P2pListenerConfig) -> std::io::Result<P2pListener> {
     let key = tasty_net_identity::DeviceKey::from_seed([seed; 32]);
     let off = tasty_net_p2p::P2pEndpoint::bind(tasty_net_p2p::P2pConfig::new(
@@ -103,12 +107,26 @@ fn listener(seed: u8, settings: P2pListenerConfig) -> std::io::Result<P2pListene
     P2pListener::with_config(off, accept(seed), settings)
 }
 
+/// The settings of a P2P listener: with `settings`, else every default.
+#[cfg(feature = "p2p")]
+fn p2p_shown(seed: u8, settings: Option<P2pListenerConfig>) -> Vec<Setting> {
+    listener(seed, settings.unwrap_or_default())
+        .expect("valid")
+        .settings()
+}
+
+/// Without P2P there is no P2P listener: its keys are left out of the comparison.
+#[cfg(not(feature = "p2p"))]
+fn p2p_shown(_: u8, _: Option<()>) -> Vec<Setting> {
+    Vec::new()
+}
+
 #[test]
 fn settings_list_matches_query() {
     // Untouched: every key of the defaults, with its default value and source.
     let table = ConnectionTable::default();
     let redialer = Redialer::new(&table, RedialerConfig::new()).expect("defaults");
-    let untouched = listener(1, P2pListenerConfig::new()).expect("defaults");
+    let untouched = p2p_shown(1, None);
     let link = LinkTimeouts::new();
     let acceptor = accept(4);
     let listed: Vec<_> = defaults().map(|d| (d.key, d.value)).collect();
@@ -117,7 +135,7 @@ fn settings_list_matches_query() {
         &acceptor,
         &table,
         &redialer,
-        &untouched,
+        untouched.clone(),
         ssh_shown(None),
     )
     .iter()
@@ -130,7 +148,7 @@ fn settings_list_matches_query() {
             &acceptor,
             &table,
             &redialer,
-            &untouched,
+            untouched,
             ssh_shown(None)
         )
         .iter()
@@ -182,9 +200,14 @@ fn settings_list_matches_query() {
     assert_eq!(config.initial(), Duration::from_millis(250));
     assert_eq!(config.multiplier(), 2.0, "not given: the default");
     let redialer = Redialer::new(&table, config).expect("valid");
-    let listener_config = P2pListenerConfig::new().with_queue_limit(3);
-    assert_eq!(listener_config.queue_limit(), 3);
-    let given_listener = listener(2, listener_config).expect("valid");
+    #[cfg(feature = "p2p")]
+    let p2p = {
+        let listener_config = P2pListenerConfig::new().with_queue_limit(3);
+        assert_eq!(listener_config.queue_limit(), 3);
+        p2p_shown(2, Some(listener_config))
+    };
+    #[cfg(not(feature = "p2p"))]
+    let p2p = p2p_shown(2, None);
     let link = LinkTimeouts::new()
         .with_read_timeout(Duration::from_millis(600))
         .with_heartbeat_interval(Duration::from_secs(2))
@@ -228,7 +251,7 @@ fn settings_list_matches_query() {
     };
     #[cfg(not(feature = "ssh"))]
     let ssh = ssh_shown(None);
-    let queried = shown(&link, &acceptor, &table, &redialer, &given_listener, ssh);
+    let queried = shown(&link, &acceptor, &table, &redialer, p2p, ssh);
     assert_eq!(
         queried.iter().map(|s| s.key).collect::<Vec<_>>(),
         defaults().map(|d| d.key).collect::<Vec<_>>()
@@ -252,18 +275,21 @@ fn settings_list_matches_query() {
     assert_eq!(SettingSource::Configured.as_str(), "configured");
     assert_eq!(SettingSource::Default.as_str(), "default");
     // Out of range: a listener keeps at least one channel waiting.
-    let refused =
-        listener(3, P2pListenerConfig::new().with_queue_limit(0)).expect_err("a queue limit of 0");
-    assert_eq!(
-        refused.kind(),
-        std::io::ErrorKind::InvalidInput,
-        "{refused}"
-    );
-    let invalid = refused
-        .get_ref()
-        .and_then(|e| e.downcast_ref::<tasty_net_transport::settings::InvalidSetting>())
-        .expect("the invalid setting");
-    assert_eq!(invalid.key, "p2p.accept_queue_limit");
+    #[cfg(feature = "p2p")]
+    {
+        let refused = listener(3, P2pListenerConfig::new().with_queue_limit(0))
+            .expect_err("a queue limit of 0");
+        assert_eq!(
+            refused.kind(),
+            std::io::ErrorKind::InvalidInput,
+            "{refused}"
+        );
+        let invalid = refused
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<tasty_net_transport::settings::InvalidSetting>())
+            .expect("the invalid setting");
+        assert_eq!(invalid.key, "p2p.accept_queue_limit");
+    }
 }
 
 /// A value cell of the design table: `32`, `500 ms`, `30 s`, `0.2`, or a number followed by

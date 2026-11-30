@@ -31,6 +31,7 @@ use crate::hex;
 use crate::link::{PeerInfo, ShownPeer};
 use crate::reject::{HandshakeError, RejectReason};
 use crate::transport::{ConnectError, DialAuth};
+#[cfg(feature = "p2p")]
 use tasty_net_p2p::P2pError;
 
 /// An I/O error as a debug event of a handshake or its clean-up shows it: its kind and OS
@@ -42,6 +43,7 @@ pub(crate) fn logged_io(error: &io::Error) -> String {
 
 /// A connect error as [`logged_io`] shows it: the kind and OS code of an I/O error, and
 /// otherwise a fixed text.
+#[cfg(feature = "p2p")]
 pub(crate) fn logged_connect(error: &ConnectError) -> String {
     match error {
         ConnectError::Io(e) | ConnectError::P2p(P2pError::Io(e)) => logged_io(e),
@@ -52,6 +54,7 @@ pub(crate) fn logged_connect(error: &ConnectError) -> String {
 
 /// A P2P error as [`logged_io`] shows it: the kind and OS code of an I/O error, and otherwise
 /// its fixed kind (a connect error carries texts from the network).
+#[cfg(feature = "p2p")]
 pub(crate) fn logged_p2p(error: &P2pError) -> String {
     match error {
         P2pError::Io(e) => logged_io(e),
@@ -217,6 +220,7 @@ impl Secrets {
     pub(crate) fn connect(&self, error: ConnectError) -> ConnectError {
         match error {
             ConnectError::Io(e) => ConnectError::Io(self.io(e)),
+            #[cfg(feature = "p2p")]
             ConnectError::P2p(P2pError::Io(e)) => ConnectError::P2p(P2pError::Io(self.io(e))),
             other => other,
         }
@@ -330,11 +334,14 @@ mod tests {
         let words = format!("closed by peer: revoked {}", "AB".repeat(32));
         let io = io::Error::new(io::ErrorKind::ConnectionReset, words.clone());
         assert_eq!(logged_io(&io), "ConnectionReset (os error None)");
-        assert_eq!(
-            logged_p2p(&P2pError::Io(io)),
-            "ConnectionReset (os error None)"
-        );
-        assert_eq!(logged_p2p(&P2pError::Closed), "Closed");
+        #[cfg(feature = "p2p")]
+        {
+            assert_eq!(
+                logged_p2p(&P2pError::Io(io)),
+                "ConnectionReset (os error None)"
+            );
+            assert_eq!(logged_p2p(&P2pError::Closed), "Closed");
+        }
         let reset = io::Error::from_raw_os_error(104);
         assert_eq!(
             logged_io(&reset),

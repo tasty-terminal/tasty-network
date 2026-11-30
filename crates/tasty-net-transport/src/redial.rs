@@ -368,7 +368,10 @@ impl Redialer {
                 info.via = route;
                 info.rtt = None;
                 info.p2p_id = None;
-                info.attempt = None;
+                #[cfg(feature = "p2p")]
+                {
+                    info.attempt = None;
+                }
                 #[cfg(feature = "ssh")]
                 {
                     info.ssh = None;
@@ -502,11 +505,16 @@ fn sleep(wait: Duration, cancel: &AttemptCancel) -> Result<(), Cancelled> {
 mod tests {
     use super::*;
     use crate::connection_table::ConnectionTableConfig;
-    use crate::reject::{P2pCloseReason, RejectReason, TooOldEvidence};
+    #[cfg(feature = "p2p")]
+    use crate::reject::P2pCloseReason;
+    use crate::reject::{RejectReason, TooOldEvidence};
     use crate::transport::ConnectError;
     use tasty_net_identity::DeviceKey;
+    #[cfg(feature = "p2p")]
     use tasty_net_p2p::settings::SettingsError;
+    #[cfg(feature = "p2p")]
     use tasty_net_p2p::{P2pConnectError, P2pError};
+    #[cfg(feature = "p2p")]
     use tasty_net_rendezvous::tls::TlsError;
 
     /// A clock that moves only when the redialer sleeps (by the wait plus `late`) or when an
@@ -797,14 +805,41 @@ mod tests {
             HandshakeError::PeerTooOld {
                 evidence: TooOldEvidence::V1Ack,
             },
-            HandshakeError::Closed(P2pCloseReason::Closed),
-            HandshakeError::Closed(P2pCloseReason::NotPaired),
-            HandshakeError::Closed(P2pCloseReason::SessionMismatch),
-            HandshakeError::Closed(P2pCloseReason::Unknown(7)),
             HandshakeError::Io(std::io::Error::other("reset")),
             HandshakeError::Connect(ConnectError::Cancelled),
             HandshakeError::Connect(ConnectError::Io(std::io::Error::other("refused"))),
             HandshakeError::Connect(ConnectError::SelfAttach),
+        ];
+        #[cfg(feature = "p2p")]
+        let errors = errors.into_iter().chain(p2p_errors());
+        for error in errors {
+            let cause = Cause::of_handshake(&error);
+            assert_eq!(
+                cause.is_retryable(),
+                error.is_retryable(),
+                "{error}: {cause}"
+            );
+            if let HandshakeError::Connect(connect) = &error {
+                assert_eq!(
+                    Cause::of_connect(connect).is_retryable(),
+                    connect.is_retryable(),
+                    "{connect}"
+                );
+            }
+            #[cfg(feature = "p2p")]
+            p2p_classified(&error, &cause);
+        }
+    }
+
+    /// The P2P errors of [`causes_classify_as_the_errors_they_come_from`]: the QUIC close codes
+    /// and every P2P endpoint error.
+    #[cfg(feature = "p2p")]
+    fn p2p_errors() -> impl Iterator<Item = HandshakeError> {
+        let closed = [
+            P2pCloseReason::Closed,
+            P2pCloseReason::NotPaired,
+            P2pCloseReason::SessionMismatch,
+            P2pCloseReason::Unknown(7),
         ];
         let p2p = [
             P2pError::Disabled,
@@ -822,45 +857,36 @@ mod tests {
             P2pError::Io(std::io::Error::other("bind")),
             P2pError::Tls(TlsError::InvalidKey),
         ];
-        let errors = errors.into_iter().chain(
+        closed.into_iter().map(HandshakeError::Closed).chain(
             p2p.into_iter()
                 .map(|e| HandshakeError::Connect(ConnectError::P2p(e))),
-        );
-        for error in errors {
-            let cause = Cause::of_handshake(&error);
+        )
+    }
+
+    /// The P2P part of [`causes_classify_as_the_errors_they_come_from`] for one error.
+    #[cfg(feature = "p2p")]
+    fn p2p_classified(error: &HandshakeError, cause: &Cause) {
+        // A QUIC close keeps its code, the plain close too.
+        if let HandshakeError::Closed(reason) = error {
+            assert_eq!(*cause, Cause::P2pClosed(*reason), "{error}");
+        }
+        // An endpoint that is off fails the attempt as a connect error.
+        if let HandshakeError::Connect(ConnectError::P2p(P2pError::Connect(
+            P2pConnectError::Disabled,
+        ))) = error
+        {
             assert_eq!(
-                cause.is_retryable(),
-                error.is_retryable(),
-                "{error}: {cause}"
+                *cause,
+                Cause::P2pConnect(P2pConnectError::Disabled),
+                "{error}"
             );
-            if let HandshakeError::Connect(connect) = &error {
-                assert_eq!(
-                    Cause::of_connect(connect).is_retryable(),
-                    connect.is_retryable(),
-                    "{connect}"
-                );
-            }
-            // A QUIC close keeps its code, the plain close too.
-            if let HandshakeError::Closed(reason) = &error {
-                assert_eq!(cause, Cause::P2pClosed(*reason), "{error}");
-            }
-            // An endpoint that is off fails the attempt as a connect error.
-            if let HandshakeError::Connect(ConnectError::P2p(P2pError::Connect(
-                P2pConnectError::Disabled,
-            ))) = &error
-            {
-                assert_eq!(
-                    cause,
-                    Cause::P2pConnect(P2pConnectError::Disabled),
-                    "{error}"
-                );
-            }
         }
     }
 
     /// An attempt starts from the lost entry's path, side and route and with no P2P fields:
     /// what an earlier P2P attempt put on the redialer's entry (its path, route, RTT and
     /// connection number) does not stay on the next attempt, which may go over SSH.
+    #[cfg(feature = "p2p")]
     #[test]
     fn an_attempt_does_not_keep_an_earlier_p2p_attempts_path_and_fields() {
         let table = ConnectionTable::default();

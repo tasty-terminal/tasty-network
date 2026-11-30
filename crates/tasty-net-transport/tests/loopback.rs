@@ -11,13 +11,15 @@ use std::time::{Duration, Instant};
 
 use tasty_net_frame::{ReadFailure, StreamTag};
 use tasty_net_identity::ConnectionToken;
+#[cfg(feature = "p2p")]
+use tasty_net_transport::P2pCloseReason;
 use tasty_net_transport::{
     AcceptConfig, Accepted, AttachRequest, AttemptCancel, BulkRequest, Cause, ChannelControl,
     ConnectError, Connection, ConnectionInfo, ConnectionState, ConnectionTable, DialAuth,
     Direction, DomainAccept, DomainPolicy, DomainReject, EdgeTransport, Endpoint, EndpointHandle,
-    HandshakeError, Holder, MAX_HANDSHAKE_LINE, P2pCloseReason, Phase, RawChannel, RejectReason,
-    Side, Transport, TransportKind, Via, accept_handshake, accept_p2p_handshake, dial_handshake,
-    dial_request, read_first_line,
+    HandshakeError, Holder, MAX_HANDSHAKE_LINE, Phase, RawChannel, RejectReason, Side, Transport,
+    TransportKind, Via, accept_handshake, accept_p2p_handshake, dial_handshake, dial_request,
+    read_first_line,
 };
 
 use common::{client, echo_server, echo_server_reporting, echo_server_with, key, timeouts, token};
@@ -538,6 +540,7 @@ impl io::Write for SharedTcp {
 struct CodedControl {
     stream: SharedTcp,
     wake: Arc<dyn ChannelControl>,
+    #[cfg(feature = "p2p")]
     reason: std::sync::Mutex<Option<P2pCloseReason>>,
 }
 
@@ -549,6 +552,7 @@ impl CodedControl {
         let control = Arc::new(Self {
             stream: shared.clone(),
             wake: tcp.control(),
+            #[cfg(feature = "p2p")]
             reason: std::sync::Mutex::new(None),
         });
         (control, shared)
@@ -572,6 +576,7 @@ impl ChannelControl for CodedControl {
         self.wake.shutdown_and_wake()
     }
 
+    #[cfg(feature = "p2p")]
     fn close_reason(&self) -> Option<P2pCloseReason> {
         *self.reason.lock().expect("reason")
     }
@@ -748,6 +753,7 @@ fn a_p2p_stream_over_the_limit_is_refused_before_its_first_line() {
 
 /// A connection closed with a code while the first line is read ends the handshake with that
 /// code, not a bare `PeerClosed`.
+#[cfg(feature = "p2p")]
 #[test]
 fn a_p2p_close_during_the_first_line_reports_its_code() {
     let (channel, control, mut peer) = p2p_channel();

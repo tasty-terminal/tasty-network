@@ -5,9 +5,11 @@ use std::fmt;
 use std::time::{Duration, SystemTime};
 
 use tasty_net_identity::DeviceId;
+#[cfg(feature = "p2p")]
 use tasty_net_p2p::{
     AttemptInfo, AttemptPhase, NatInfo, P2pCloseReason, P2pConnectError, P2pError,
 };
+#[cfg(feature = "p2p")]
 use tasty_net_p2p::{RemoteKind, RendezvousServer};
 #[cfg(feature = "ssh")]
 use tasty_net_ssh::{ConfigNote, PortDiscoveryFailureKind, ResolvedTarget, SelectedBackend};
@@ -138,6 +140,7 @@ pub enum Phase {
     RetryWait,
     /// A P2P attempt in this state of the P2P state machine (its values are the entry's
     /// `attempt`).
+    #[cfg(feature = "p2p")]
     P2p(AttemptPhase),
 }
 
@@ -150,6 +153,7 @@ impl Phase {
             Self::Tunnel => "tunnel",
             Self::Handshake => "handshake",
             Self::RetryWait => "retry_wait",
+            #[cfg(feature = "p2p")]
             Self::P2p(phase) => phase.name(),
         }
     }
@@ -218,11 +222,14 @@ pub enum Cause {
     RedialExhausted,
     /// The P2P endpoint could not make the connection, a self attach included (the attempt
     /// error of `tasty-net-p2p`).
+    #[cfg(feature = "p2p")]
     P2pConnect(P2pConnectError),
     /// A transition of the P2P connection, as `tasty-net-p2p` names its cause (the punch
     /// steps, `quic_established`, `remote_address_observed_change` and so on).
+    #[cfg(feature = "p2p")]
     P2p(tasty_net_p2p::Cause),
     /// The P2P connection was closed by the peer, or by `tasty-net-p2p`, with this code.
+    #[cfg(feature = "p2p")]
     P2pClosed(P2pCloseReason),
     /// The P2P endpoint cannot make connections: it is off, closed, set up wrong or used by
     /// another endpoint. Connecting again does not change it.
@@ -260,6 +267,7 @@ pub enum P2pFailureKind {
     Tls,
 }
 
+#[cfg(feature = "p2p")]
 impl From<&P2pError> for P2pFailureKind {
     fn from(error: &P2pError) -> Self {
         match error {
@@ -305,8 +313,11 @@ impl Cause {
             Self::Ended => "ended",
             Self::SharedTunnel(_) => "shared_tunnel",
             Self::RedialExhausted => "redial_exhausted",
+            #[cfg(feature = "p2p")]
             Self::P2pConnect(_) => "p2p_connect_failed",
+            #[cfg(feature = "p2p")]
             Self::P2p(cause) => cause.name,
+            #[cfg(feature = "p2p")]
             Self::P2pClosed(_) => "p2p_closed",
             Self::P2pUnavailable { .. } => "p2p_unavailable",
         }
@@ -320,8 +331,11 @@ impl Cause {
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::Rejected(reason) => reason.is_retryable(),
+            #[cfg(feature = "p2p")]
             Self::P2pConnect(error) => error.is_retryable(),
+            #[cfg(feature = "p2p")]
             Self::P2pClosed(reason) => reason.is_retryable(),
+            #[cfg(feature = "p2p")]
             Self::P2p(cause) => match &cause.detail {
                 Some(tasty_net_p2p::CauseDetail::Close(reason)) => reason.is_retryable(),
                 Some(tasty_net_p2p::CauseDetail::Connect(error)) => error.is_retryable(),
@@ -388,7 +402,13 @@ impl Cause {
             #[cfg(feature = "ssh")]
             ConnectError::TargetMismatch { .. } => Self::TargetMismatch,
             ConnectError::PeerTooOld { .. } => Self::PeerTooOld,
+            #[cfg(feature = "p2p")]
             ConnectError::SelfAttach => Self::P2pConnect(P2pConnectError::SelfAttach),
+            // Only the P2P transport attaches to itself; without it nothing gives this
+            // error, and it is not retried like the other handshake failures.
+            #[cfg(not(feature = "p2p"))]
+            ConnectError::SelfAttach => Self::HandshakeFailed(error.to_string()),
+            #[cfg(feature = "p2p")]
             ConnectError::P2p(e) => match e.connect_error() {
                 Some(attempt) => Self::P2pConnect(*attempt),
                 // A timeout or an I/O failure: connecting again can give another result.
@@ -417,6 +437,7 @@ impl Cause {
             HandshakeError::Io(e) => Self::ConnectFailed(e.to_string()),
             // A QUIC close during the handshake keeps its code, the plain close (code 0)
             // too (docs/design/transport.md "필드", `last_cause`).
+            #[cfg(feature = "p2p")]
             HandshakeError::Closed(reason) => Self::P2pClosed(*reason),
             other => Self::HandshakeFailed(other.to_string()),
         }
@@ -437,8 +458,11 @@ impl fmt::Display for Cause {
             }
             Self::SharedTunnel(id) => write!(f, "{}: {id}", self.as_str()),
             Self::ChannelOpenRefused(code) => write!(f, "{}: code {code}", self.as_str()),
+            #[cfg(feature = "p2p")]
             Self::P2pConnect(error) => write!(f, "{}: {error}", self.as_str()),
+            #[cfg(feature = "p2p")]
             Self::P2p(cause) => write!(f, "{cause}"),
+            #[cfg(feature = "p2p")]
             Self::P2pClosed(reason) => write!(f, "{}: {reason}", self.as_str()),
             other => f.write_str(other.as_str()),
         }
@@ -488,6 +512,7 @@ pub enum Via {
     /// Accepted on a loopback listener.
     Loopback,
     /// Introduced by a rendezvous server and punched (P2P).
+    #[cfg(feature = "p2p")]
     Rendezvous {
         /// The server's address and key, once the P2P connection shows them.
         server: Option<RendezvousServer>,
@@ -643,6 +668,7 @@ pub struct ConnectionInfo {
     pub p2p_id: Option<u64>,
     /// The P2P attempt's number and times of a `p2p_udp` entry, as the P2P connection shows
     /// them.
+    #[cfg(feature = "p2p")]
     pub attempt: Option<AttemptInfo>,
     /// The SSH backend of an entry this side's SSH transport started: filled right after the
     /// backend is chosen, before port discovery. `None` for `ssh_inbound` and P2P entries.
@@ -692,7 +718,7 @@ pub enum ConnectionEvent {
     },
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "p2p"))]
 mod tests {
     use super::*;
 

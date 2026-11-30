@@ -12,7 +12,9 @@ use crate::end::{EndReason, GuardSlot, LinkCloser};
 use crate::handshake::{DialConfig, dial_bulk};
 use crate::heartbeat::HeartbeatPolicy;
 use crate::link_id::LinkId;
-use crate::reject::{HandshakeError, P2pCloseReason};
+use crate::reject::HandshakeError;
+#[cfg(feature = "p2p")]
+use crate::reject::P2pCloseReason;
 use crate::role::{Holder, Roles, Side, roles};
 use crate::settings::{
     LINK_DRAIN_CAP, LINK_HANDSHAKE_TIMEOUT, LINK_HEARTBEAT_INTERVAL, LINK_READ_TIMEOUT,
@@ -314,6 +316,8 @@ pub(crate) struct BulkDial {
 pub struct Link {
     pub(crate) ordered: Option<(ChannelReader, ChannelWriter)>,
     pub(crate) closer: LinkCloser,
+    /// The ordered channel's control: `Link::close_reason` (the `p2p` feature) asks it.
+    #[cfg_attr(not(feature = "p2p"), allow(dead_code))]
     pub(crate) control: Arc<dyn ChannelControl>,
     pub(crate) peer: PeerInfo,
     pub(crate) client_id: Option<u32>,
@@ -387,6 +391,7 @@ impl Link {
 
     /// Why the QUIC connection under the link was closed, once it was closed with a code
     /// (P2P only).
+    #[cfg(feature = "p2p")]
     pub fn close_reason(&self) -> Option<P2pCloseReason> {
         self.control.close_reason()
     }

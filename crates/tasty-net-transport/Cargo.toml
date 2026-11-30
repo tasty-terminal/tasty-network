@@ -12,19 +12,23 @@ publish = false
 # The SSH backend feature contract (docs/design/ssh-backends.md "feature 계약"). ssh is internal:
 # it brings tasty-net-ssh without a backend, so consumers turn on a backend feature instead.
 # Without default features the crate has no SSH transport.
-default = ["system-ssh"]
+default = ["system-ssh", "p2p"]
 ssh = ["dep:tasty-net-ssh", "dep:socket2"]
 system-ssh = ["ssh", "tasty-net-ssh/system-ssh"]
 # The embedded russh backend: not a default feature until the E1 criterion (docs/design/
 # done-criteria.md "내장 폴백 활성 기준"). With system-ssh too, auto falls back to it.
 embedded-ssh = ["ssh", "tasty-net-ssh/embedded-ssh"]
+# The P2P adapter and its dependency on tasty-net-p2p (quinn, rustls, tokio): only the items
+# that carry a tasty-net-p2p type are left out without it (docs/design/transport.md "feature
+# `p2p`").
+p2p = ["dep:tasty-net-p2p"]
 
 [dependencies]
 tasty-net-frame = { path = "../tasty-net-frame" }
 tasty-net-identity = { path = "../tasty-net-identity" }
-# The P2P adapter's connections and streams, and the QUIC close codes (docs/design/crates.md
-# "의존 방향": transport ─> p2p).
-tasty-net-p2p = { path = "../tasty-net-p2p" }
+# The P2P adapter's connections and streams, and the QUIC close codes, with the p2p feature
+# (docs/design/crates.md "의존 방향": transport ─> p2p).
+tasty-net-p2p = { path = "../tasty-net-p2p", optional = true }
 tasty-net-ssh = { path = "../tasty-net-ssh", default-features = false, optional = true }
 # Binds a channel's loopback socket before it connects to the SSH tunnel, so the listener
 # verdict names the connection first (docs/design/ssh-backends.md "리스너 판정"). The same

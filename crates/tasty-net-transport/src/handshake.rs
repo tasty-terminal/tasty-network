@@ -393,6 +393,7 @@ impl AcceptConfig {
     }
 
     /// The link timeouts of this end.
+    #[cfg(feature = "p2p")]
     pub(crate) fn timeouts(&self) -> &LinkTimeouts {
         &self.timeouts
     }
@@ -523,6 +524,7 @@ impl Io<'_> {
         if self.cancel.is_cancelled() {
             return HandshakeError::Cancelled;
         }
+        #[cfg(feature = "p2p")]
         if let Some(reason) = self.ch.control().close_reason() {
             return HandshakeError::Closed(reason);
         }
@@ -535,6 +537,7 @@ impl Io<'_> {
         if self.cancel.is_cancelled() {
             return HandshakeError::Cancelled;
         }
+        #[cfg(feature = "p2p")]
         if let Some(reason) = self.ch.control().close_reason() {
             return HandshakeError::Closed(reason);
         }
@@ -1346,13 +1349,14 @@ fn accept_p2p(
 /// Why reading the first line of a P2P stream failed: the attempt's cancel, then the code the
 /// peer closed the connection with, then the read error itself (unmasked; the caller masks).
 fn first_line_failure(
-    channel: &RawChannel,
+    #[cfg_attr(not(feature = "p2p"), allow(unused_variables))] channel: &RawChannel,
     cancel: &AttemptCancel,
     error: FirstLineError,
 ) -> HandshakeError {
     if cancel.is_cancelled() {
         return HandshakeError::Cancelled;
     }
+    #[cfg(feature = "p2p")]
     if let Some(reason) = channel.control().close_reason() {
         return HandshakeError::Closed(reason);
     }
@@ -1695,14 +1699,17 @@ fn hand_over(registration: Registration, closer: &LinkCloser) -> Result<(), Hand
 /// says nothing about the peer's bytes.
 fn option_failed(
     cancel: &AttemptCancel,
-    control: &dyn ChannelControl,
+    #[cfg_attr(not(feature = "p2p"), allow(unused_variables))] control: &dyn ChannelControl,
     error: io::Error,
 ) -> HandshakeError {
     if cancel.is_cancelled() {
-        HandshakeError::Cancelled
-    } else if let Some(reason) = control.close_reason() {
-        HandshakeError::Closed(reason)
-    } else if matches!(
+        return HandshakeError::Cancelled;
+    }
+    #[cfg(feature = "p2p")]
+    if let Some(reason) = control.close_reason() {
+        return HandshakeError::Closed(reason);
+    }
+    if matches!(
         error.kind(),
         io::ErrorKind::ConnectionReset
             | io::ErrorKind::ConnectionAborted

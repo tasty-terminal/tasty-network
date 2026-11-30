@@ -27,7 +27,7 @@
 //! | [`read_first_line`] · [`FirstLineError`] · [`accept_handshake`] · [`accept_p2p_handshake`] · [`AcceptConfig`] · [`Accepted`] · [`RoleProposal`] · [`BulkRegistry`] · [`DEFAULT_MAX_HANDSHAKES`] | the accepting end |
 //! | [`DomainPolicy`] · [`AttachRequest`] · [`BulkRequest`] · [`DomainAccept`] · [`DomainReject`] · [`domain_code`] | the consumer's domain check (occupation and registration happen in it) |
 //! | [`RequestClient`] · [`RequestServer`] · [`RequestHandler`] · [`RequestError`] · [`ServeError`] · [`RESPONSE_TOO_LARGE`] | request channels (port-based lookup, creation, status) |
-//! | [`RejectReason`] · [`HandshakeError`] · [`TooOldEvidence`] · [`P2pCloseReason`] | consumers that branch on why a handshake ended (`is_retryable`) |
+//! | [`RejectReason`] · [`HandshakeError`] · [`TooOldEvidence`] | consumers that branch on why a handshake ended (`is_retryable`) |
 //! | [`Holder`] · [`Side`] · [`Roles`] · [`roles`] | consumers that act on the roles of a link |
 //! | [`Purpose`] · [`PROTO`] · [`STREAM_OPEN_METHOD`] · [`MAX_HANDSHAKE_LINE`] · [`LEGACY_PROTOCOL_ERROR`] · [`is_valid_capability`] · [`InvalidCapabilities`] · [`InvalidInstanceId`] | the wire constants |
 //! | [`ConnectionTable`] · [`ConnectionTableConfig`] · [`ConnectionInfo`] · [`ConnectionId`] · [`ConnectionEvent`] · [`ConnectionState`] · [`ConnectionPeer`] · [`PathKind`] · [`Direction`] · [`Phase`] · [`Cause`] · [`P2pFailureKind`] · [`Segment`] · [`Via`] · [`HistoryEntry`] · [`LinkInfo`] · [`EdgeTransport`] · [`RedialProgress`] · [`settings`] · [`Redialer`] · [`RedialerConfig`] · [`RedialError`] | consumers that show which devices this one is connected with, over which path and addresses (docs/design/transport.md "연결 목록") |
@@ -35,12 +35,22 @@
     feature = "ssh",
     doc = "| [`SshTransport`] · [`LOCAL_CONNECT_TIMEOUT`] | consumers that reach a peer over SSH (port discovery, shared `-L` tunnel, loopback TCP channels); only with the `ssh` feature (`system-ssh` or `embedded-ssh`, `system-ssh` on by default) |"
 )]
-//! | [`P2pTransport`] · [`P2pListener`] · [`P2pInbound`] | consumers that reach a peer over a direct P2P connection (`tasty-net-p2p`: punched QUIC, one connection per device pair shared by its links and channels) |
+#![cfg_attr(
+    feature = "p2p",
+    doc = "| [`P2pTransport`] · [`P2pListener`] · [`P2pListenerConfig`] · [`P2pInbound`] · [`P2pCloseReason`] | consumers that reach a peer over a direct P2P connection (`tasty-net-p2p`: punched QUIC, one connection per device pair shared by its links and channels); only with the `p2p` feature |"
+)]
 //! | [`memory_channel_pair`] · [`memory_transport`] · [`MemoryTransport`] · [`MemoryListener`] | tests that run channels without sockets |
 //!
 //! Without default features the crate has no SSH: the SSH transport, the SSH variants of
 //! [`ConnectError`], [`HandshakeError`] and [`Cause`], and [`AttemptCancel`]'s SSH cancel handle
 //! are left out (docs/design/ssh-backends.md "`ssh`가 꺼진 transport에서 사라지는 것").
+//!
+//! Without the `p2p` feature the crate does not depend on `tasty-net-p2p`: the P2P adapter and
+//! the items that carry a `tasty-net-p2p` type (the P2P variants of [`ConnectError`],
+//! [`HandshakeError`], [`Cause`], [`Phase`], [`Via`] and the setting values, a connection's
+//! attempt info, and the QUIC close code of a channel or link) are left out. Items without such
+//! a type, such as [`TransportKind`]'s and [`DialAuth`]'s P2P variants and
+//! [`accept_p2p_handshake`], stay (docs/design/transport.md "feature `p2p`").
 #![deny(unsafe_code)]
 
 mod bulk;
@@ -56,6 +66,7 @@ mod link;
 mod link_id;
 mod lock;
 mod memory;
+#[cfg(feature = "p2p")]
 mod p2p;
 mod redial;
 mod reject;
@@ -95,9 +106,12 @@ pub use heartbeat::HeartbeatPolicy;
 pub use link::{BulkChannel, Link, LinkTimeouts, PeerInfo};
 pub use link_id::LinkId;
 pub use memory::{MemoryListener, MemoryTransport, memory_channel_pair, memory_transport};
+#[cfg(feature = "p2p")]
 pub use p2p::{P2pInbound, P2pListener, P2pListenerConfig, P2pTransport};
 pub use redial::{RedialError, Redialer, RedialerConfig};
-pub use reject::{HandshakeError, P2pCloseReason, RejectReason, TooOldEvidence};
+#[cfg(feature = "p2p")]
+pub use reject::P2pCloseReason;
+pub use reject::{HandshakeError, RejectReason, TooOldEvidence};
 pub use request::{
     RESPONSE_TOO_LARGE, RequestClient, RequestError, RequestHandler, RequestServer, ServeError,
 };
