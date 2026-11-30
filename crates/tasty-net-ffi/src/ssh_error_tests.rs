@@ -169,7 +169,9 @@ fn the_fields_carry_what_the_core_error_carries() {
 }
 
 /// The handshake error of a failed SSH attempt: its sentence is the outer core error's
-/// (`ConnectError`, `HandshakeError`), and `is_retryable` is the core's.
+/// (`ConnectError`, `HandshakeError`), and `is_retryable` is the core's. Inside
+/// `HandshakeError::Connect` (whose own sentence is a fixed one) it is the `ConnectError`'s, as
+/// for the P2P path.
 #[test]
 fn ssh_connect_failures_keep_the_outer_sentence_and_the_retry_answer() {
     let mut errors: Vec<HandshakeError> = every_backend_error()
@@ -201,7 +203,11 @@ fn ssh_connect_failures_keep_the_outer_sentence_and_the_retry_answer() {
     for e in &errors {
         let ffi = HandshakeFailure::from(e);
         assert!(!matches!(ffi, HandshakeFailure::Other { .. }), "{e:?}");
-        assert_eq!(ffi.to_string(), e.to_string(), "{e:?}");
+        let sentence = match e {
+            HandshakeError::Connect(connect) => connect.to_string(),
+            other => other.to_string(),
+        };
+        assert_eq!(ffi.to_string(), sentence, "{e:?}");
         assert_eq!(ffi.is_retryable(), e.is_retryable(), "{e:?}");
     }
 }
