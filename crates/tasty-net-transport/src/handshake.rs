@@ -1150,6 +1150,8 @@ pub(crate) fn dial_bulk(
     // gives its place back: if that was the cancel's thread, this may end after the return.
     let _held = if caller {
         #[cfg(test)]
+        BULK_ACK_OK.with(|ok| ok.set(Some(ack.is_ok())));
+        #[cfg(test)]
         bulk_hook(&BEFORE_BULK_RELEASE);
         if registration.release().is_err() {
             shutdown_quietly(ch.control().as_ref());
@@ -1233,6 +1235,10 @@ thread_local! {
     /// Runs right after a caller's bulk opening took its channel out of the attempt, before the
     /// outcome is explained or used.
     pub(crate) static AFTER_BULK_RELEASE: BulkHook = const { std::cell::RefCell::new(None) };
+    /// Whether the handshake of the last caller's bulk opening on this thread had a successful
+    /// ACK, set before [`BEFORE_BULK_RELEASE`] runs.
+    pub(crate) static BULK_ACK_OK: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
     /// How many failures `explain` took on this thread: whether and when an opening asked its
     /// listener verdict.
     #[cfg(feature = "ssh")]

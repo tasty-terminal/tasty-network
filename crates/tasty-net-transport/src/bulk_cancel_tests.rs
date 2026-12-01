@@ -16,8 +16,8 @@ use tasty_net_identity::{ConnectionToken, DeviceKey};
 use crate::cancel::AttemptCancel;
 use crate::domain::{AttachRequest, BulkRequest, DomainAccept, DomainPolicy, DomainReject};
 use crate::handshake::{
-    AcceptConfig, Accepted, BEFORE_BULK_RELEASE, DialConfig, accept_handshake, dial_handshake,
-    read_first_line,
+    AcceptConfig, Accepted, BEFORE_BULK_RELEASE, BULK_ACK_OK, DialConfig, accept_handshake,
+    dial_handshake, read_first_line,
 };
 use crate::link::{Link, LinkTimeouts};
 use crate::memory::{MemoryListener, MemoryTransport, memory_transport};
@@ -127,8 +127,8 @@ fn ordered_round_trip(link: &mut Link, parent: &mut Link) {
 /// A cancel after the ACK was read and before the opening took its channel out of the attempt
 /// wins: `Cancelled`, no bulk channel for the caller, the accepting end's bulk channel reads
 /// the peer's close (not a timeout), and the link's ordered channel still carries frames both
-/// ways. The hook takes the accepting end's outcome before it cancels, so the ACK was a
-/// success and the accepted channel was open until the cancel.
+/// ways. The hook takes the accepting end's outcome and the dialer's ACK before it cancels, so
+/// both ends saw a successful handshake and the accepted channel was open until the cancel.
 #[test]
 fn a_cancel_after_a_successful_handshake_and_before_the_release_is_cancelled() {
     let pair = pair();
@@ -136,12 +136,16 @@ fn a_cancel_after_a_successful_handshake_and_before_the_release_is_cancelled() {
     let accepting = accept_one(&pair);
     let cancel = AttemptCancel::new();
     let outcome: Rc<RefCell<Option<Result<Accepted, HandshakeError>>>> = Rc::default();
+    let ack_ok: Rc<RefCell<Option<bool>>> = Rc::default();
     {
         let cancel = cancel.clone();
         let outcome = Rc::clone(&outcome);
+        let ack_ok = Rc::clone(&ack_ok);
+        BULK_ACK_OK.with(|ok| ok.set(None));
         BEFORE_BULK_RELEASE.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move || {
                 *outcome.borrow_mut() = Some(accepting.join().expect("acceptor"));
+                *ack_ok.borrow_mut() = BULK_ACK_OK.with(std::cell::Cell::get);
                 cancel.cancel();
             }));
         });
@@ -150,6 +154,11 @@ fn a_cancel_after_a_successful_handshake_and_before_the_release_is_cancelled() {
     assert!(
         matches!(result, Err(HandshakeError::Cancelled)),
         "{result:?}"
+    );
+    assert_eq!(
+        *ack_ok.borrow(),
+        Some(true),
+        "the dialer's ACK before the cancel"
     );
     let outcome = outcome.borrow_mut().take().expect("the hook ran");
     let mut accepted = match outcome {
