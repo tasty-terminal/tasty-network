@@ -1144,8 +1144,10 @@ pub(crate) fn dial_bulk(
     let ack = bulk_handshake(&mut ch, bulk, ext, &secrets, cancel);
     // `open_bulk` keeps the registration until it returns; the caller's opening takes the
     // channel out of the attempt here, before the outcome is explained or used. A cancel that
-    // came first closes the channel by force before it drops (on P2P a plain drop would finish
-    // the stream instead), and nothing of the outcome reaches the caller.
+    // came first sets the channel on the forced close before it drops, so it does not take the
+    // plain end (on P2P a plain drop would finish and drain the stream); nothing of the outcome
+    // reaches the caller. On P2P the thread that marked the stream aborted first resets it and
+    // gives its place back: if that was the cancel's thread, this may end after the return.
     let _held = if caller {
         #[cfg(test)]
         bulk_hook(&BEFORE_BULK_RELEASE);
