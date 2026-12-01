@@ -3,9 +3,9 @@
 //! handle ends it before anything else, a cancel after the call returned touches nothing, and
 //! `Link::open_bulk` keeps its own result (docs/design/transport.md "시도 취소, 닫기, 회수").
 
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -13,11 +13,12 @@ use std::time::{Duration, Instant};
 use tasty_net_frame::StreamTag;
 use tasty_net_identity::{ConnectionToken, DeviceKey};
 use tasty_net_transport::{
-    AcceptConfig, Accepted, AttachRequest, AttemptCancel, BulkChannel, BulkRequest, ConnectError,
-    Connection, DialAuth, DialConfig, DomainAccept, DomainPolicy, DomainReject, EndReason,
-    Endpoint, EndpointHandle, HandshakeError, Holder, Link, LinkTimeouts, Listener,
+    AcceptConfig, Accepted, AttachRequest, AttemptCancel, BulkChannel, BulkRequest, ChannelControl,
+    ConnectError, Connection, DialAuth, DialConfig, DomainAccept, DomainPolicy, DomainReject,
+    EndReason, Endpoint, EndpointHandle, HandshakeError, Holder, Link, LinkTimeouts, Listener,
     MAX_HANDSHAKE_LINE, MemoryListener, MemoryTransport, PeerInfo, RawChannel, Transport,
-    accept_handshake, dial_handshake, memory_transport, read_first_line,
+    TransportKind, accept_handshake, dial_handshake, memory_channel_pair, memory_transport,
+    read_first_line,
 };
 
 /// Long enough that an opening that ends well before it was ended by the cancel.
@@ -322,8 +323,80 @@ fn an_endpoint_cancel_is_nested_for_open_bulk_and_cancelled_for_the_caller() {
 enum Then {
     /// An I/O error, as an endpoint that fails on its own way out.
     Io,
-    /// A memory channel anyway, as an endpoint that heeds the handle late.
+    /// A memory channel of its own anyway, as an endpoint that heeds the handle late; the test
+    /// keeps its peer's end in [`Opened`].
     Channel,
+}
+
+/// The channel control of a channel a [`CancelsFirst`] endpoint opened: it counts the forced
+/// closes (`shutdown_and_wake`) it passes on.
+struct Counting {
+    inner: Arc<dyn ChannelControl>,
+    forced: Arc<AtomicUsize>,
+}
+
+impl ChannelControl for Counting {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.inner.set_read_timeout(timeout)
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.inner.set_write_timeout(timeout)
+    }
+
+    fn shutdown_write(&self) -> io::Result<()> {
+        self.inner.shutdown_write()
+    }
+
+    fn shutdown_and_wake(&self) -> io::Result<()> {
+        self.forced.fetch_add(1, Ordering::SeqCst);
+        self.inner.shutdown_and_wake()
+    }
+}
+
+/// One half of a channel whose reader and writer share it. A read holds it, so it serves only
+/// a channel the opening refuses before its handshake.
+struct Shared(Arc<Mutex<RawChannel>>);
+
+impl Read for Shared {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.lock().expect("channel").read(buf)
+    }
+}
+
+impl Write for Shared {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().expect("channel").write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.lock().expect("channel").flush()
+    }
+}
+
+/// The channels a [`CancelsFirst`] endpoint opened: each one's peer end and how many forced
+/// closes its own end took.
+#[derive(Default)]
+struct Opened(Mutex<Vec<(RawChannel, Arc<AtomicUsize>)>>);
+
+impl Opened {
+    /// A memory channel whose peer end is kept here.
+    fn open(&self) -> RawChannel {
+        let (near, peer) = memory_channel_pair();
+        let forced = Arc::new(AtomicUsize::new(0));
+        let control = Arc::new(Counting {
+            inner: near.control(),
+            forced: Arc::clone(&forced),
+        });
+        let near = Arc::new(Mutex::new(near));
+        self.0.lock().expect("opened").push((peer, forced));
+        RawChannel::new(
+            Box::new(Shared(Arc::clone(&near))),
+            Box::new(Shared(near)),
+            control,
+            TransportKind::Memory,
+        )
+    }
 }
 
 /// An endpoint that cancels the handle each further channel open is given (while `cancels`
@@ -332,6 +405,7 @@ struct CancelsFirst {
     inner: Endpoint,
     then: Then,
     cancels: Arc<AtomicBool>,
+    opened: Arc<Opened>,
 }
 
 impl EndpointHandle for CancelsFirst {
@@ -343,8 +417,7 @@ impl EndpointHandle for CancelsFirst {
             Then::Io => Err(ConnectError::Io(std::io::Error::other(
                 "the endpoint failed",
             ))),
-            // The memory endpoint refuses a cancelled handle; the channel is opened anyway.
-            Then::Channel => self.inner.connect_more(&AttemptCancel::new()),
+            Then::Channel => Ok(self.opened.open()),
         }
     }
 
@@ -353,8 +426,14 @@ impl EndpointHandle for CancelsFirst {
     }
 }
 
-/// A dialer's link over a [`CancelsFirst`] endpoint, and the accepting end's.
-fn linked_cancelling(pair: &Pair, then: Then, cancels: &Arc<AtomicBool>) -> (Link, Link) {
+/// A dialer's link over a [`CancelsFirst`] endpoint that keeps what it opens in `opened`, and
+/// the accepting end's.
+fn linked_cancelling(
+    pair: &Pair,
+    then: Then,
+    cancels: &Arc<AtomicBool>,
+    opened: &Arc<Opened>,
+) -> (Link, Link) {
     let conn = pair
         .transport
         .connect(&(), &AttemptCancel::new())
@@ -365,6 +444,7 @@ fn linked_cancelling(pair: &Pair, then: Then, cancels: &Arc<AtomicBool>) -> (Lin
             inner: conn.endpoint,
             then,
             cancels: Arc::clone(cancels),
+            opened: Arc::clone(opened),
         })),
     };
     linked_on(conn, pair)
@@ -377,7 +457,7 @@ fn linked_cancelling(pair: &Pair, then: Then, cancels: &Arc<AtomicBool>) -> (Lin
 fn an_endpoint_error_after_the_handle_was_cancelled_is_cancelled() {
     let pair = pair();
     let cancels = Arc::new(AtomicBool::new(true));
-    let (link, _parent) = linked_cancelling(&pair, Then::Io, &cancels);
+    let (link, _parent) = linked_cancelling(&pair, Then::Io, &cancels, &Arc::default());
     let caller = link.open_bulk_with_cancel(None, &AttemptCancel::new());
     assert!(
         matches!(caller, Err(HandshakeError::Cancelled)),
@@ -390,9 +470,17 @@ fn an_endpoint_error_after_the_handle_was_cancelled_is_cancelled() {
     );
 }
 
-/// Takes the channel the dialer opened and sees it closed: it reads its end, not a timeout.
-fn assert_closed(pair: &Pair) {
-    let mut channel = pair.listener.accept().expect("the opened channel");
+/// The endpoint opened `n` channels, the opening forced the last one closed, and its peer
+/// reads its end, not a timeout. A dropped channel would end the same way without the forced
+/// close, so the count tells them apart.
+fn assert_forced_closed(opened: &Opened, n: usize) {
+    let mut opened = opened.0.lock().expect("opened");
+    assert_eq!(opened.len(), n, "the channels the endpoint opened");
+    let (channel, forced) = opened.last_mut().expect("a channel");
+    assert!(
+        forced.load(Ordering::SeqCst) > 0,
+        "the opening dropped the refused channel without forcing it closed"
+    );
     channel
         .control()
         .set_read_timeout(Some(SOON))
@@ -411,13 +499,15 @@ fn assert_closed(pair: &Pair) {
 }
 
 /// The parent link ended, and the endpoint hands out a channel anyway: the parent refuses it,
-/// the opening closes it, and the outcome is `ParentEnded`. If the endpoint cancelled the
-/// caller's handle first, the outcome is `Cancelled`, and the channel is closed the same way.
+/// the opening forces it closed, and the outcome is `ParentEnded`. If the endpoint cancelled
+/// the caller's handle first, the outcome is `Cancelled`, and the channel is closed the same
+/// way.
 #[test]
 fn a_cancel_with_a_channel_for_an_ended_parent_is_cancelled() {
     let pair = pair();
     let cancels = Arc::new(AtomicBool::new(false));
-    let (link, _parent) = linked_cancelling(&pair, Then::Channel, &cancels);
+    let opened = Arc::new(Opened::default());
+    let (link, _parent) = linked_cancelling(&pair, Then::Channel, &cancels, &opened);
     link.closer().force_close(EndReason::Forced);
 
     let ended = link.open_bulk_with_cancel(None, &AttemptCancel::new());
@@ -425,7 +515,7 @@ fn a_cancel_with_a_channel_for_an_ended_parent_is_cancelled() {
         matches!(ended, Err(HandshakeError::ParentEnded)),
         "{ended:?}"
     );
-    assert_closed(&pair);
+    assert_forced_closed(&opened, 1);
 
     cancels.store(true, Ordering::SeqCst);
     let cancelled = link.open_bulk_with_cancel(None, &AttemptCancel::new());
@@ -433,5 +523,5 @@ fn a_cancel_with_a_channel_for_an_ended_parent_is_cancelled() {
         matches!(cancelled, Err(HandshakeError::Cancelled)),
         "{cancelled:?}"
     );
-    assert_closed(&pair);
+    assert_forced_closed(&opened, 2);
 }
