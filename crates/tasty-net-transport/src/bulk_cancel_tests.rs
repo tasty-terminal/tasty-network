@@ -3,12 +3,14 @@
 //! (docs/design/transport.md "시도 취소, 닫기, 회수"): a cancel before that step wins over a
 //! handshake that succeeded or failed, and one after it leaves the settled outcome.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use tasty_net_frame::StreamTag;
+use tasty_net_frame::{ReadFailure, StreamTag};
 use tasty_net_identity::{ConnectionToken, DeviceKey};
 
 use crate::cancel::AttemptCancel;
@@ -123,18 +125,25 @@ fn ordered_round_trip(link: &mut Link, parent: &mut Link) {
 }
 
 /// A cancel after the ACK was read and before the opening took its channel out of the attempt
-/// wins: `Cancelled`, no bulk channel for the caller, the accepting end's channel sees the
-/// close, and the link's ordered channel still carries frames both ways.
+/// wins: `Cancelled`, no bulk channel for the caller, the accepting end's bulk channel reads
+/// the peer's close (not a timeout), and the link's ordered channel still carries frames both
+/// ways. The hook takes the accepting end's outcome before it cancels, so the ACK was a
+/// success and the accepted channel was open until the cancel.
 #[test]
 fn a_cancel_after_a_successful_handshake_and_before_the_release_is_cancelled() {
     let pair = pair();
     let (mut link, mut parent) = linked_on(connect(&pair), &pair);
     let accepting = accept_one(&pair);
     let cancel = AttemptCancel::new();
+    let outcome: Rc<RefCell<Option<Result<Accepted, HandshakeError>>>> = Rc::default();
     {
         let cancel = cancel.clone();
+        let outcome = Rc::clone(&outcome);
         BEFORE_BULK_RELEASE.with(|hook| {
-            *hook.borrow_mut() = Some(Box::new(move || cancel.cancel()));
+            *hook.borrow_mut() = Some(Box::new(move || {
+                *outcome.borrow_mut() = Some(accepting.join().expect("acceptor"));
+                cancel.cancel();
+            }));
         });
     }
     let result = link.open_bulk_with_cancel(None, &cancel);
@@ -142,15 +151,14 @@ fn a_cancel_after_a_successful_handshake_and_before_the_release_is_cancelled() {
         matches!(result, Err(HandshakeError::Cancelled)),
         "{result:?}"
     );
-    // The accepting end wrote its ACK before the cancel; whether it got to hand the channel
-    // over, the channel is closed.
-    match accepting.join().expect("acceptor") {
-        Ok(Accepted::Bulk(mut accepted)) => {
-            let read = accepted.reader.read_frame();
-            assert!(read.is_err(), "the accepted bulk channel read {read:?}");
-        }
-        Ok(other) => panic!("expected a bulk channel: {other:?}"),
-        Err(_) => {}
+    let outcome = outcome.borrow_mut().take().expect("the hook ran");
+    let mut accepted = match outcome {
+        Ok(Accepted::Bulk(accepted)) => accepted,
+        other => panic!("expected a bulk channel: {other:?}"),
+    };
+    match accepted.reader.read_frame() {
+        Err(error) => assert_eq!(error.failure(), ReadFailure::PeerClosed, "{error:?}"),
+        Ok(frame) => panic!("the accepted bulk channel read {frame:?}"),
     }
     assert!(!link.closer.is_ending(), "the link raised an end");
     ordered_round_trip(&mut link, &mut parent);
