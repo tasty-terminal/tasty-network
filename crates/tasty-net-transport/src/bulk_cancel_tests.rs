@@ -160,9 +160,12 @@ fn a_cancel_after_a_successful_handshake_and_before_the_release_is_cancelled() {
 mod verdict {
     use tasty_net_ssh::ListenerVerdict;
 
+    use std::cell::Cell;
+    use std::rc::Rc;
+
     use super::*;
     use crate::channel::RawChannel;
-    use crate::handshake::AFTER_BULK_RELEASE;
+    use crate::handshake::{AFTER_BULK_RELEASE, EXPLAINED};
     use crate::transport::{ConnectError, Endpoint, EndpointHandle};
 
     /// The memory endpoint whose further channels carry a listener verdict that has a channel
@@ -203,9 +206,15 @@ mod verdict {
         (link, parent, closing, pair)
     }
 
+    /// How many failures the listener verdict took on this thread so far.
+    fn explained() -> u32 {
+        EXPLAINED.with(Cell::get)
+    }
+
     /// The peer closed the channel during the handshake and the verdict would explain it as
     /// an absent listener; a cancel before the release wins, so the outcome is `Cancelled`,
-    /// not the explained error.
+    /// not the explained error, and the verdict is not asked at all (asked first, it could
+    /// hold the cancelled opening for the verdict grace).
     #[test]
     fn a_cancel_before_the_release_comes_before_the_listener_verdict() {
         let (link, _parent, closing, _pair) = closing_peer();
@@ -216,24 +225,32 @@ mod verdict {
                 *hook.borrow_mut() = Some(Box::new(move || cancel.cancel()));
             });
         }
+        let before = explained();
         let result = link.open_bulk_with_cancel(None, &cancel);
         closing.join().expect("peer");
         assert!(
             matches!(result, Err(HandshakeError::Cancelled)),
             "{result:?}"
         );
+        assert_eq!(explained() - before, 0, "the verdict was asked");
     }
 
     /// The same failure with the cancel after the release: the error was settled first, and
-    /// the verdict still explains it.
+    /// the verdict still explains it. The verdict is asked once, after the release.
     #[test]
     fn a_cancel_after_the_release_keeps_the_explained_error() {
         let (link, _parent, closing, _pair) = closing_peer();
         let cancel = AttemptCancel::new();
+        let before = explained();
+        let at_release: Rc<Cell<Option<u32>>> = Rc::default();
         {
             let cancel = cancel.clone();
+            let at_release = Rc::clone(&at_release);
             AFTER_BULK_RELEASE.with(|hook| {
-                *hook.borrow_mut() = Some(Box::new(move || cancel.cancel()));
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    at_release.set(Some(explained() - before));
+                    cancel.cancel();
+                }));
             });
         }
         let result = link.open_bulk_with_cancel(None, &cancel);
@@ -242,5 +259,11 @@ mod verdict {
             matches!(result, Err(HandshakeError::RemoteListenerAbsent(_))),
             "{result:?}"
         );
+        assert_eq!(
+            at_release.get(),
+            Some(0),
+            "the verdict was asked before the release"
+        );
+        assert_eq!(explained() - before, 1, "the verdict was not asked once");
     }
 }

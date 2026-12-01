@@ -693,6 +693,8 @@ fn linger_close(ch: &mut RawChannel, limit: Duration) {
 /// channel the server refused to open first (that needs no wait), then an absent listener.
 #[cfg(feature = "ssh")]
 fn explain(ch: &RawChannel, error: HandshakeError) -> HandshakeError {
+    #[cfg(test)]
+    EXPLAINED.with(|explained| explained.set(explained.get() + 1));
     match error {
         HandshakeError::PeerClosed => {
             let dropped =
@@ -1229,6 +1231,10 @@ thread_local! {
     /// Runs right after a caller's bulk opening took its channel out of the attempt, before the
     /// outcome is explained or used.
     pub(crate) static AFTER_BULK_RELEASE: BulkHook = const { std::cell::RefCell::new(None) };
+    /// How many failures `explain` took on this thread: whether and when an opening asked its
+    /// listener verdict.
+    #[cfg(feature = "ssh")]
+    pub(crate) static EXPLAINED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
