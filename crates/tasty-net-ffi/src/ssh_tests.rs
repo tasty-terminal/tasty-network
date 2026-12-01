@@ -59,7 +59,7 @@ fn the_ssh_settings_show_the_bindings_values_and_the_apps() {
             ),
             input(
                 "ssh.overrides",
-                SshSettingValue::List {
+                SshSettingValue::Strings {
                     values: vec!["ServerAliveInterval=5".to_string()],
                 },
             ),
@@ -194,7 +194,7 @@ fn the_app_gives_up_to_63_overrides() {
     let list = |n: usize| {
         input(
             "ssh.overrides",
-            SshSettingValue::List {
+            SshSettingValue::Strings {
                 values: vec!["ServerAliveInterval=5".to_string(); n],
             },
         )

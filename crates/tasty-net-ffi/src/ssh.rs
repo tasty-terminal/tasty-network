@@ -67,7 +67,7 @@ pub enum SshSettingValue {
         value: String,
     },
     /// A list setting (`ssh.overrides`: `Keyword=Value` entries as `ssh -o` takes them).
-    List {
+    Strings {
         /// The entries, in order.
         values: Vec<String>,
     },
@@ -146,7 +146,7 @@ pub(crate) fn settings_of(setup: &SshSetup) -> Result<SshSettings, SetupFailure>
             SshSettingValue::Count { value } => settings.set(key, Value::Count(*value)),
             SshSettingValue::Bytes { value } => settings.set(key, Value::Bytes(*value)),
             SshSettingValue::Text { value } => settings.set_text(key, value),
-            SshSettingValue::List { values } => {
+            SshSettingValue::Strings { values } => {
                 if key == OVERRIDES && values.len() >= OVERRIDES_MAX {
                     return Err(refused(
                         key,
