@@ -373,8 +373,10 @@ impl Link {
     ///   it does right after the handshake's outcome is in and before that outcome is explained
     ///   or used: a cancel that comes first wins over a success and a failure alike. A cancel
     ///   after that does not touch the bulk channel this returns, nor change the error. A
-    ///   settled failure may still wait up to `tunnel.verdict_grace` for the SSH listener
-    ///   verdict, also when the parent link closed the channel first.
+    ///   failure settled first may still wait up to `tunnel.verdict_grace` for the SSH listener
+    ///   verdict: when the channel dropped during the handshake (also because the parent link
+    ///   closed it) and its verdict has no record of its own connection, as on the system
+    ///   backend (`tasty_net_ssh::ListenerVerdict::remote_listener_absent`).
     /// - That a later cancel does not touch the returned channel holds for what this opening
     ///   registers. A custom endpoint that registers its own channel with the handle and keeps
     ///   the registration in the channel has to release it when the channel is handed over.

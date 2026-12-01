@@ -260,7 +260,7 @@ P2P에서 두 endpoint 사이의 QUIC 연결 하나를 그 위의 모든 링크�
 | `tunnel.stderr_drain_poll` | 10 ms | 1 ms ~ 1 s | 그 대기 간격 |
 | `tunnel.stderr_max_line` | 1 KiB | 256 B ~ 64 KiB | 터널 stderr 한 줄을 판정할 때 남기는 길이. 판정할 줄(채널 연결 거절, `ForkAfterAuthentication` 거절)은 짧다. 잘린 줄로는 옵션 거절을 판정하지 않는다 |
 | `tunnel.stderr_relay_buffer` | 64 KiB | 256 B ~ 64 KiB | 터널 stderr에서 앱 stderr로 넘길 바이트가 쓰기를 기다리며 쌓이는 상한. 읽기와 줄 판정은 앱 stderr 쓰기를 기다리지 않는다(쓰기는 따로 도는 스레드가 한다). 앱 stderr가 읽히지 않아 쓰기가 막히면 상한을 넘는 바이트는 버리고, 처음 버릴 때 tracing debug를 남긴다 |
-| `tunnel.verdict_grace` | 500 ms | 0 ms ~ 10 s | 채널이 응답 없이 끊긴 뒤 ssh의 거절 줄을 기다리는 시간. ssh는 거절 줄을 쓰고 로컬 연결을 닫지만, 호출자가 중계 스레드보다 먼저 실패를 볼 수 있다. 판정은 기한 안에 본 수의 증가만 센다. 마지막 잠은 남은 시간으로 잘리고, 기한 직후 한 번 보는 순간에 도착한 줄은 세지 않는다. 기록은 수 하나라 터널이 오래 살아도 크기가 같다. 오류가 취소보다 먼저 정해진 `open_bulk_with_cancel`(위 "시도 취소, 닫기, 회수")도 이 대기를 그대로 거친다. 부모 링크가 로컬에서 먼저 닫아 handshake가 `PeerClosed`로 끝난 경우도 같다 |
+| `tunnel.verdict_grace` | 500 ms | 0 ms ~ 10 s | 채널이 응답 없이 끊긴 뒤 ssh의 거절 줄을 기다리는 시간. ssh는 거절 줄을 쓰고 로컬 연결을 닫지만, 호출자가 중계 스레드보다 먼저 실패를 볼 수 있다. 판정은 기한 안에 본 수의 증가만 센다. 마지막 잠은 남은 시간으로 잘리고, 기한 직후 한 번 보는 순간에 도착한 줄은 세지 않는다. 기록은 수 하나라 터널이 오래 살아도 크기가 같다. `open_bulk_with_cancel`(위 "시도 취소, 닫기, 회수")에서 오류가 취소보다 먼저 정해진 경우도 이 판정은 취소로 줄지 않는다. 기다림이 생기는 것은 handshake가 끊긴 연결로 끝나고, 그 채널의 판정이 연결별 기록 없이 이 수를 볼 때뿐이다. 시스템 백엔드의 채널은 늘 이 경우이고, 내장 백엔드의 채널은 연결을 지정하지 못했을 때만이다. 부모 링크가 로컬에서 먼저 닫아 끊긴 경우도 같다. 조건의 정본은 transport의 `explain`과 `ListenerVerdict::remote_listener_absent`다 |
 | `tunnel.verdict_poll` | 20 ms | 1 ms ~ 1 s | 그 대기 간격 |
 | `backoff.initial` | 500 ms | 1 ms ~ 1 min | `Backoff`의 처음 대기이자 `reset`이 돌아가는 값 |
 | `backoff.multiplier` | 2 | 1 ~ 10 | 단계마다 대기에 곱하는 수 |
