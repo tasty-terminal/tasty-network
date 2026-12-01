@@ -22,7 +22,8 @@ use tasty_net_ssh::{
 };
 use tasty_net_transport::EndReason;
 use tasty_net_transport::{
-    AcceptConfig, Accepted, MAX_HANDSHAKE_LINE, RawChannel, accept_handshake, read_first_line,
+    AcceptConfig, Accepted, FirstLineError, MAX_HANDSHAKE_LINE, RawChannel, accept_handshake,
+    read_first_line,
 };
 use tasty_net_transport::{
     AttemptCancel, Cause, ConnectError, ConnectOptions, ConnectionEvent, ConnectionId,
@@ -703,13 +704,15 @@ fn next_opening(far: &TcpListener) -> (RawChannel, Vec<u8>) {
     let deadline = Instant::now() + OPENING;
     far.set_nonblocking(true).expect("non-blocking accept");
     loop {
+        // Checked on every turn: channels that keep coming without a first line do not hold
+        // the far end past its bound either.
+        assert!(
+            Instant::now() < deadline,
+            "no channel sent a first line within {OPENING:?}"
+        );
         let stream = match far.accept() {
             Ok((stream, _)) => stream,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                assert!(
-                    Instant::now() < deadline,
-                    "no channel sent a first line within {OPENING:?}"
-                );
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             }
@@ -718,8 +721,13 @@ fn next_opening(far: &TcpListener) -> (RawChannel, Vec<u8>) {
         // An accepted socket may take the listener's mode.
         stream.set_nonblocking(false).expect("blocking channel");
         let mut channel = RawChannel::from_tcp(stream).expect("channel");
-        if let Ok(line) = read_first_line(&mut channel, MAX_HANDSHAKE_LINE, deadline) {
-            return (channel, line);
+        match read_first_line(&mut channel, MAX_HANDSHAKE_LINE, deadline) {
+            Ok(line) => return (channel, line),
+            // The read runs to the far end's own deadline.
+            Err(FirstLineError::TimedOut) => {
+                panic!("no channel sent a first line within {OPENING:?}")
+            }
+            Err(_) => {}
         }
     }
 }
