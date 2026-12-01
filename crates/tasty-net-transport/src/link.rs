@@ -369,15 +369,18 @@ impl Link {
     ///   loopback connect to the tunnel is not interrupted: the cancel is seen when it ends,
     ///   within `ssh_transport.local_connect_timeout`. A custom [`EndpointHandle`] wakes as far
     ///   as it heeds the handle it is given.
-    /// - The cancel stops having an effect once the handshake's outcome is in: a later cancel
-    ///   does not touch the bulk channel this returns, nor change an error already settled. A
+    /// - The cancel has an effect until this opening takes its channel out of the attempt, which
+    ///   it does right after the handshake's outcome is in and before that outcome is explained
+    ///   or used: a cancel that comes first wins over a success and a failure alike. A cancel
+    ///   after that does not touch the bulk channel this returns, nor change the error. A
     ///   settled failure may still wait up to `tunnel.verdict_grace` for the SSH listener
     ///   verdict, also when the parent link closed the channel first.
     /// - That a later cancel does not touch the returned channel holds for what this opening
     ///   registers. A custom endpoint that registers its own channel with the handle and keeps
     ///   the registration in the channel has to release it when the channel is handed over.
     /// - Use a new handle for each opening. Of several openings in progress under one handle, a
-    ///   cancel ends those whose outcome is not in yet; the others end with their own outcome.
+    ///   cancel ends those that have not taken their channel out yet; the others end with their
+    ///   own outcome.
     ///
     /// [`EndpointHandle`]: crate::EndpointHandle
     pub fn open_bulk_with_cancel(

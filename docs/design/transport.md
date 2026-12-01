@@ -26,7 +26,7 @@
 |---|---|
 | `take_ordered()` | 순서 채널의 `ChannelReader`·`ChannelWriter`를 한 번만 꺼낸다. 읽기 스레드와 쓰기 스레드가 따로 가진다 |
 | `open_bulk(ext)` | 부모 링크의 bulk 자격으로 bulk 채널을 연다([handshake v2](handshake.md) "bulk 자격") |
-| `open_bulk_with_cancel(ext, cancel)` | `open_bulk`와 같은 열기를 호출자의 `AttemptCancel` 아래에서 한다. 다른 스레드의 `cancel()`은 그 열기를 `HandshakeError::Cancelled`로 끝내고 그 열기의 채널만 강제 종료한다. 링크, 순서 채널, 이미 연 bulk 채널, 공유 SSH 터널·QUIC 연결은 남는다. 이미 취소된 핸들이면 곧 `Cancelled`다. handshake 결과가 정해진 뒤의 취소는 돌려준 채널도 먼저 정해진 오류도 바꾸지 않는다. 열기마다 새 핸들을 쓴다(아래 "시도 취소, 닫기, 회수"). `open_bulk(ext)`의 결과는 바뀌지 않는다 |
+| `open_bulk_with_cancel(ext, cancel)` | `open_bulk`와 같은 열기를 호출자의 `AttemptCancel` 아래에서 한다. 다른 스레드의 `cancel()`은 그 열기를 `HandshakeError::Cancelled`로 끝내고 그 열기의 채널만 강제 종료한다. 링크, 순서 채널, 이미 연 bulk 채널, 공유 SSH 터널·QUIC 연결은 남는다. 이미 취소된 핸들이면 곧 `Cancelled`다. 취소는 그 열기가 채널을 시도에서 뺄 때까지 효력이 있다. 빼는 때는 handshake 결과가 나온 직후, 그 결과를 판정하거나 쓰기 전이다. 그보다 먼저 온 취소는 성공이든 실패든 이긴다. 그 뒤의 취소는 돌려준 채널도 오류도 바꾸지 않는다. 열기마다 새 핸들을 쓴다(아래 "시도 취소, 닫기, 회수"). `open_bulk(ext)`의 결과는 바뀌지 않는다 |
 | `peer()` | handshake가 확인한 상대 정보: 기기 ID, 인스턴스 ID, 역할, capability 목록, 전송 종류. 전송 종류는 `TransportKind{Ssh, Tcp, P2p, Memory}`이고 이 쪽에서 본 값이다. SSH 경로의 받는 쪽은 루프백 listener가 받은 소켓이라 `Tcp`이고, 역할 표(아래 "역할")는 `Ssh`·`Tcp`에 같다 |
 | `closer()` | 복제 가능한 `LinkCloser`. 강제 종료와 끝 사유 확정 |
 | `Drop` | 그 링크의 모든 채널(이미 꺼낸 순서 채널의 반쪽 포함)을 양쪽으로 닫고 bulk 자격을 폐기하고, 내부 워커 스레드를 join하고, SSH 터널 참조를 놓는다. 그 터널의 마지막 참조였으면 터널 자식을 끝내고 회수한다(아래 "터널 수명과 재연결") |
