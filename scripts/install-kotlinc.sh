@@ -142,20 +142,25 @@ with open(f"{work}/jna.jar", "wb") as f:
 with open(f"{work}/otherjna.jar", "wb") as f:
     f.write(b"other")
 PY
-    # 이름#기대 종료 코드#준비(fresh·again·emptydir·broken·race)#zip#jar
+    # 이름#기대 종료 코드#준비(fresh·again·emptydir·broken·race)#zip#jar#고정값 변형
+    # 고정값 변형: none(받을 파일의 합 그대로), badzip(KOTLIN_SHA256만 다름), badsha256(JNA_SHA256만 다름),
+    # badsha1(JNA_SHA1만 다름). 대조 하나를 지우면 그 사례가 실패한다.
     local cases=(
-        "빈 PREFIX에 설치한다#0#fresh#good#jna"
-        "같은 판이 이미 있다#0#again#good#jna"
-        "목적지가 빈 폴더다#2#emptydir#good#jna"
-        "목적지에 jar가 없다#2#broken#good#jna"
-        "컴파일러가 다른 판이다#2#fresh#oldver#jna"
-        "컴파일러 실행 파일이 없다#2#fresh#nokotlinc#jna"
-        "jar의 해시가 다르다#2#fresh#good#otherjna"
-        "받는 사이 목적지가 생긴다#2#race#good#jna"
+        "빈 PREFIX에 설치한다#0#fresh#good#jna#none"
+        "같은 판이 이미 있다#0#again#good#jna#none"
+        "목적지가 빈 폴더다#2#emptydir#good#jna#none"
+        "목적지에 jar가 없다#2#broken#good#jna#none"
+        "컴파일러가 다른 판이다#2#fresh#oldver#jna#none"
+        "컴파일러 실행 파일이 없다#2#fresh#nokotlinc#jna#none"
+        "jar의 해시가 다르다#2#fresh#good#otherjna#none"
+        "받는 사이 목적지가 생긴다#2#race#good#jna#none"
+        "컴파일러 zip의 해시가 다르다#2#fresh#good#jna#badzip"
+        "jar의 SHA-256만 다르다#2#fresh#good#jna#badsha256"
+        "jar의 SHA-1만 다르다#2#fresh#good#jna#badsha1"
     )
-    local zipkind jar
+    local zipkind jar hashmod
     for c in "${cases[@]}"; do
-        IFS='#' read -r name want setup zipkind jar <<<"$c"
+        IFS='#' read -r name want setup zipkind jar hashmod <<<"$c"
         rm -rf "${work:?}/p"
         pfx="$work/p"
         mkdir -p "$pfx"
@@ -189,6 +194,9 @@ PY
             KOTLIN_SHA256=$(sum256 "$work/$zipkind.zip")
             JNA_SHA256=$(sum256 "$work/jna.jar")
             JNA_SHA1=$(sum1 "$work/jna.jar")
+            if [ "$hashmod" = badzip ]; then KOTLIN_SHA256=$(sum256 "$work/oldver.zip"); fi
+            if [ "$hashmod" = badsha256 ]; then JNA_SHA256=$(sum256 "$work/otherjna.jar"); fi
+            if [ "$hashmod" = badsha1 ]; then JNA_SHA1=$(sum1 "$work/otherjna.jar"); fi
             PREFIX="$pfx" install_main 2>/dev/null
         ) || got=$?
         if [ "$got" = 0 ] && { [ "$out" != "$dest" ] || [ ! -x "$dest/$KOTLINC_REL" ] || [ ! -f "$dest/jna.jar" ]; }; then
