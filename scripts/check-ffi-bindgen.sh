@@ -331,7 +331,7 @@ if ! symbols "$lib"; then
 fi
 if [[ $rc -eq 0 ]]; then
     echo "${TAG} 통과: ${LIB_NAME} 하나에서 tasty_net·tasty_link_test의 Kotlin·Swift가 생겼고" \
-        "생성 $([[ $LANG_CHECK == kotlin ]] && echo Kotlin || echo Swift)이 컴파일된다" >&2
+        "생성 코드($([[ $LANG_CHECK == kotlin ]] && echo Kotlin || echo Swift))가 컴파일된다" >&2
 fi
 rm -rf "${out:?}"
 exit "$rc"

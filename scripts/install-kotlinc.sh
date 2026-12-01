@@ -179,9 +179,10 @@ PY
         got=0
         out=$(
             fetch() {
+                # 패턴 앞 괄호: macOS bash 3.2는 $( ) 안 case의 닫는 괄호를 치환의 끝으로 읽는다.
                 case "$1" in
-                    *.zip) cp "$work/$zipkind.zip" "$2" ;;
-                    *) cp "$work/$jar.jar" "$2" ;;
+                    (*.zip) cp "$work/$zipkind.zip" "$2" ;;
+                    (*) cp "$work/$jar.jar" "$2" ;;
                 esac
                 if [ "$setup" = race ] && [ "${1##*.}" = jar ]; then mkdir "$dest"; fi
             }
