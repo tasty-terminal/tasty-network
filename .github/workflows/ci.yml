@@ -169,11 +169,27 @@ jobs:
         run: scripts/check.sh p2p-example-pair
       # The binding generation check (docs/design/mobile.md, rlib link contract): a
       # test cdylib carries tasty-net-ffi as an rlib next to its own export, and the
-      # pinned generator makes Kotlin and Swift from that one library. One OS is
-      # enough: the generated code does not depend on the host.
+      # pinned generator makes Kotlin and Swift from that one library. The generated
+      # Kotlin is compiled with the pinned kotlinc and JNA jar on the runner's JDK 21,
+      # and the generated Swift is type-checked on macOS, so a name that clashes with a
+      # built-in of either language fails here (docs/dev-guide/ci.md).
+      - name: Install Kotlin compiler (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          if [ -z "${JAVA_HOME_21_X64:-}" ]; then
+            echo "the runner image has no JAVA_HOME_21_X64" >&2
+            exit 1
+          fi
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          bash scripts/install-kotlinc.sh --self-test
+          home=$(PREFIX="$RUNNER_TEMP/kotlinc" bash scripts/install-kotlinc.sh | tail -n 1)
+          echo "FFI_KOTLIN_HOME=$home" >> "$GITHUB_ENV"
       - name: ffi bindgen (Linux)
         if: runner.os == 'Linux'
         run: scripts/check.sh ffi-bindgen
+      - name: ffi swift (macOS)
+        if: runner.os == 'macOS'
+        run: scripts/check.sh ffi-swift
 
   repo-checks:
     name: shellcheck, no-tasty-deps, p2p-isolation, no-hidden-constants

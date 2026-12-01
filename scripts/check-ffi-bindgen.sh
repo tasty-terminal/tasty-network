@@ -13,10 +13,17 @@
 #     uniffi_tasty_net_ffi_link_test_fn_)와 소문자·숫자·밑줄로만 된 함수 심벌(T)을 센다. 이름 일부만 맞는 줄과
 #     미정의 참조(U)는 세지 않는다. 정해 둔 심벌(TastyNet의 두 생성자, SSH 입구·세션 목록·설정 조회 메서드,
 #     SshKey 생성자, 시험 cdylib의 함수)이 꼭 있어야 한다. nm이 없거나 이 OS의 심벌 표를 읽을 줄 모르면 실패한다(건너뛰지 않는다)
+#   - 생성 코드가 실제로 컴파일된다. 기본 모드는 두 Kotlin 파일을 고정 판 kotlinc로 JNA jar 하나만 classpath에
+#     두고 컴파일한다(실행하지 않는다). 컴파일러와 jar는 scripts/install-kotlinc.sh가 놓은 폴더
+#     (FFI_KOTLIN_HOME, 없으면 그 스크립트의 --dest)에서 찾고, 없거나 java가 없으면 건너뛰지 않고 실패한다.
+#     --swift 모드는 Kotlin 대신 두 Swift 파일을 네임스페이스마다 생성 헤더·modulemap과 함께
+#     swiftc -typecheck한다. macOS 전용이고 다른 OS에서는 판정 불가(2)로 끝난다. 변형·필드 이름이 대상 언어의
+#     내장 이름(Kotlin의 List·Map·Result 등)과 부딪치면 여기서 실패한다
 #
-# 사용: bash scripts/check-ffi-bindgen.sh               빌드·생성·판정
+# 사용: bash scripts/check-ffi-bindgen.sh               빌드·생성·판정·Kotlin 컴파일
+#       bash scripts/check-ffi-bindgen.sh --swift       빌드·생성·판정·Swift 타입 검사(macOS 전용)
 #       bash scripts/check-ffi-bindgen.sh --self-test   판정 함수를 가짜 생성 폴더로 시험한다
-# 종료 코드: 통과 0, 실패 1(nm 없음 포함), 판정 불가(python3 없음) 2.
+# 종료 코드: 통과 0, 실패 1(nm·kotlinc·java 없음 포함), 판정 불가(python3 없음, macOS 밖의 --swift) 2.
 
 set -euo pipefail
 # cd가 CDPATH로 폴더를 찾으면 다른 폴더로 갈 수 있고 그 경로를 stdout에 찍는다. 이 스크립트의 cd는 주어진
@@ -236,9 +243,54 @@ return \"${LIB_NAME}\""
     return "$failed"
 }
 
+# 생성 폴더 $1의 두 Kotlin 파일을 컴파일한다. 통과 0, 실패 1.
+kotlin_compile() {
+    local out=$1 home kotlinc
+    home=${FFI_KOTLIN_HOME:-$(bash scripts/install-kotlinc.sh --dest)}
+    kotlinc="$home/kotlinc/bin/kotlinc"
+    if [[ ! -x "$kotlinc" || ! -f "$home/jna.jar" ]]; then
+        echo "${TAG} 실패: ${home}에 kotlinc나 jna.jar가 없다(bash scripts/install-kotlinc.sh로 놓는다," \
+            "다른 자리면 FFI_KOTLIN_HOME)" >&2
+        return 1
+    fi
+    if [[ -z "${JAVA_HOME:-}" ]] && ! command -v java >/dev/null 2>&1; then
+        echo "${TAG} 실패: java가 PATH에 없고 JAVA_HOME도 없다(kotlinc가 JVM에서 돈다)" >&2
+        return 1
+    fi
+    # -nowarn: 생성 코드의 경고는 판정에 쓰지 않는다. 오류는 그대로 찍힌다.
+    if ! run "$kotlinc" -nowarn -cp "$home/jna.jar" -d "$out/kotlin-classes" "$out/$NET_KT" "$out/$APP_KT"; then
+        echo "${TAG} 실패: 생성 Kotlin이 컴파일되지 않는다" >&2
+        return 1
+    fi
+    echo "${TAG} 생성 Kotlin 두 파일이 컴파일됐다" >&2
+}
+
+# 생성 폴더 $1의 두 Swift 파일을 네임스페이스마다 타입 검사한다. 통과 0, 실패 1.
+swift_typecheck() {
+    local out=$1 ns failed=0
+    for ns in tasty_net tasty_link_test; do
+        if ! run xcrun swiftc -typecheck -module-name "$ns" -I "$out" \
+            -Xcc "-fmodule-map-file=$out/${ns}FFI.modulemap" "$out/$ns.swift"; then
+            echo "${TAG} 실패: 생성 Swift ${ns}.swift가 타입 검사를 통과하지 못한다" >&2
+            failed=1
+        fi
+    done
+    [[ $failed -eq 0 ]] && echo "${TAG} 생성 Swift 두 파일이 타입 검사를 통과했다" >&2
+    return "$failed"
+}
+
 if [[ "${1:-}" == --self-test ]]; then
     self_test
     exit $?
+fi
+LANG_CHECK=kotlin
+if [[ "${1:-}" == --swift ]]; then
+    shift
+    LANG_CHECK=swift
+    if [[ "$(uname -s)" != Darwin ]]; then
+        echo "${TAG} 판정 불가: --swift는 macOS 전용이다(지금 $(uname -s)). CI는 macOS 잡에서 돌린다." >&2
+        exit 2
+    fi
 fi
 [[ $# -eq 0 ]] || { echo "${TAG} 모르는 인자: $*" >&2; exit 2; }
 
@@ -267,12 +319,19 @@ run "$target_dir/debug/uniffi-bindgen$exe" generate --language kotlin --language
 if [[ $rc -eq 0 ]]; then
     verdict "$out" || rc=1
 fi
+if [[ $rc -eq 0 ]]; then
+    case "$LANG_CHECK" in
+        kotlin) kotlin_compile "$out" || rc=1 ;;
+        swift) swift_typecheck "$out" || rc=1 ;;
+    esac
+fi
 if ! symbols "$lib"; then
     echo "${TAG} 실패: 라이브러리의 동적 심벌 표에 두 크레이트의 export가 다 있지 않다" >&2
     rc=1
 fi
 if [[ $rc -eq 0 ]]; then
-    echo "${TAG} 통과: ${LIB_NAME} 하나에서 tasty_net·tasty_link_test의 Kotlin·Swift가 생겼다" >&2
+    echo "${TAG} 통과: ${LIB_NAME} 하나에서 tasty_net·tasty_link_test의 Kotlin·Swift가 생겼고" \
+        "생성 $([[ $LANG_CHECK == kotlin ]] && echo Kotlin || echo Swift)이 컴파일된다" >&2
 fi
 rm -rf "${out:?}"
 exit "$rc"

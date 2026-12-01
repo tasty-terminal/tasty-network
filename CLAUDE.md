@@ -31,7 +31,8 @@
 | `bash scripts/check.sh p2p-example-pair` | 서버와 `p2p_peer` 예제 두 개를 루프백에 띄워 펀칭·echo와 세 프로세스 종료를 상한 안에서 확인(자체 시험 포함, `all`에 없고 CI의 clippy·test 잡이 부른다) |
 | `bash scripts/check.sh deny` | cargo deny의 licenses·bans·sources (`deny.toml`) |
 | `bash scripts/check.sh mobile-check <target>…` | (의존 쪽 검사 자체 시험 포함) 모바일 target마다 `scripts/mobile-crates.list`의 조합을 `cargo check --lib`하고 의존 쪽 검사(`scripts/check-mobile-deps.sh`). target·NDK·Xcode가 없으면 건너뛰고 알린다(`MOBILE_CHECK_REQUIRE=1`이면 실패, `all`에 없고 CI의 `mobile-android`·`mobile-ios` 잡이 부른다) |
-| `bash scripts/check.sh ffi-bindgen` | (판정 자체 시험 포함) 시험용 cdylib(`tasty-net-ffi`를 rlib으로 싣는다) 하나에서 고정판 생성기로 Kotlin·Swift를 라이브러리 모드로 만들고 두 네임스페이스·Kotlin 패키지·export 심벌을 확인(생성물은 버린다, `all`에 없고 CI의 Linux clippy·test 잡이 부른다) |
+| `bash scripts/check.sh ffi-bindgen` | (판정 자체 시험 포함) 시험용 cdylib(`tasty-net-ffi`를 rlib으로 싣는다) 하나에서 고정판 생성기로 Kotlin·Swift를 라이브러리 모드로 만들고 두 네임스페이스·Kotlin 패키지·export 심벌을 확인한 뒤 생성 Kotlin을 고정 판 kotlinc로 컴파일(컴파일러·JNA jar는 `scripts/install-kotlinc.sh`, java 필요, 없으면 실패. 생성물은 버린다, `all`에 없고 CI의 Linux clippy·test 잡이 부른다) |
+| `bash scripts/check.sh ffi-swift` | (판정 자체 시험 포함) `ffi-bindgen`과 같은 생성·판정 뒤 생성 Swift를 `swiftc -typecheck`(macOS 전용, 다른 OS는 판정 불가. `all`에 없고 CI의 macOS clippy·test 잡이 부른다) |
 
 단계 목록의 정본은 `bash scripts/check.sh help`다. `Cargo.lock`은 커밋한다. 의존을 해석하는 cargo 명령(clippy·test·check·tree·doc·metadata·deny·fetch)은 `--locked`로 돌린다. `cargo fmt`는 의존을 해석하지 않아 그 옵션이 없다.
 
