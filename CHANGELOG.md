@@ -4,6 +4,20 @@ One section per release tag. Each section has two parts: "Wire" lists changes to
 
 All crates share one workspace version and are not published to crates.io. Consumers depend on them through git with `rev` pinned to the commit of a tag.
 
+## v0.3.1
+
+### Wire
+
+- No change. Handshake `proto` 2, `caps`, ALPN and the frame format are the same as v0.3.0.
+
+### API
+
+No breaking change. Consumers change nothing.
+
+Additions:
+
+- `tasty-net-transport`: `Link::open_bulk_with_cancel(ext, cancel: &AttemptCancel)` opens a bulk channel under the caller's attempt cancel ([transport](docs/design/transport.md#시도-취소-닫기-회수)). `cancel()` from another thread ends that opening with `HandshakeError::Cancelled` and force closes only its channel: the link, its ordered channel, the bulk channels already open and the shared SSH tunnel or QUIC connection stay. A handle that is already cancelled gives `Cancelled` at once, and a cancel after the outcome is settled changes nothing. Use a new handle for each opening. Two waits stay bounded rather than cancelled: an SSH loopback connect to the tunnel, within `ssh_transport.local_connect_timeout`, and, for an error settled before the cancel, the system SSH listener verdict, within `tunnel.verdict_grace`. `Link::open_bulk(ext)` is unchanged.
+
 ## v0.3.0
 
 ### Wire
