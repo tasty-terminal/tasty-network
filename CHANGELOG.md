@@ -33,6 +33,9 @@ Breaking changes, each with what a consumer changes:
   Change: test doubles add the two methods. Calls on `TastyNet` itself need no change.
 - `tasty-net-ffi`: `SshTargetFailure` has the new variant `UnknownSshTarget { alias }` (returned by `ssh_inspect` for an alias that is not registered).
   Before: a Kotlin `when` or Swift `switch` could list every case. After: it needs the new case. Rust code needs no change (the enum is `#[non_exhaustive]`).
+- `tasty-net-ffi`: the binding variant `SshSettingValue::List { values }` is renamed to `SshSettingValue::Strings { values }`. This fixes generated Kotlin that did not compile: inside the generated sealed class the variant class `List` hid `kotlin.collections.List`, so its own field type `List<String>` failed (`No type arguments expected`).
+  Before: Rust `SshSettingValue::List { values }`, Kotlin `SshSettingValue.List(values)` (did not compile), Swift `.list(values:)`. After: Rust `SshSettingValue::Strings { values }`, Kotlin `SshSettingValue.Strings(values)`, Swift `.strings(values:)`. The field and its meaning (`ssh.overrides` entries, in order) are the same.
+  Change: Rust, Kotlin and Swift code that builds or matches this variant uses the new name.
 
 Update the generated Kotlin and Swift sources and the native library together, both from this version.
 
