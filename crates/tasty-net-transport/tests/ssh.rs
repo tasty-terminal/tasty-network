@@ -692,13 +692,32 @@ fn forwarded(table: &ConnectionTable) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The next channel `far` accepts that sends a first line, and that line. The tunnel's
-/// readiness check connects and closes without one; the fake forwards it too.
+/// How long the far end waits for a channel that sends its first line, all its accepts and
+/// reads together.
+const OPENING: Duration = Duration::from_secs(20);
+
+/// The next channel `far` accepts that sends a first line within [`OPENING`], and that line.
+/// The tunnel's readiness check connects and closes without one; the fake forwards it too. No
+/// such channel in time fails the calling thread instead of leaving it in an accept.
 fn next_opening(far: &TcpListener) -> (RawChannel, Vec<u8>) {
+    let deadline = Instant::now() + OPENING;
+    far.set_nonblocking(true).expect("non-blocking accept");
     loop {
-        let (stream, _) = far.accept().expect("a channel");
+        let stream = match far.accept() {
+            Ok((stream, _)) => stream,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "no channel sent a first line within {OPENING:?}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            Err(error) => panic!("a channel: {error:?}"),
+        };
+        // An accepted socket may take the listener's mode.
+        stream.set_nonblocking(false).expect("blocking channel");
         let mut channel = RawChannel::from_tcp(stream).expect("channel");
-        let deadline = Instant::now() + Duration::from_secs(10);
         if let Ok(line) = read_first_line(&mut channel, MAX_HANDSHAKE_LINE, deadline) {
             return (channel, line);
         }
@@ -768,13 +787,15 @@ fn a_cancelled_bulk_opening_leaves_the_tunnel_and_skips_the_verdict_wait() {
     };
     let result = link.open_bulk_with_cancel(None, &cancel);
     let returned = Instant::now();
-    let (_held, listed, cancelled_at) = holding.join().expect("holder");
-    // From the peer's cancel: the loopback connect and the peer's read before it do not count.
-    let took = returned.duration_since(cancelled_at);
+    // Checked before the far end is joined: an opening that failed without a channel for it
+    // fails here, and the far end gives up after its own bound.
     assert!(
         matches!(result, Err(HandshakeError::Cancelled)),
         "{result:?}"
     );
+    let (_held, listed, cancelled_at) = holding.join().expect("holder");
+    // From the peer's cancel: the loopback connect and the peer's read before it do not count.
+    let took = returned.duration_since(cancelled_at);
     assert!(
         took < grace / 2,
         "the opening returned {took:?} after the cancel: it waited for the listener verdict"
