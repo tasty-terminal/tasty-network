@@ -6,7 +6,7 @@ resolver = "3"
 
 [workspace.package]
 # One version for every crate in this repository (docs/design/versioning.md).
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 # Not lower than the minimum of the whole dependency graph: russh 0.65.4 (a dev dependency of
 # tasty-net-demo) declares 1.89 (docs/design/versioning.md). The pinned toolchain is in
