@@ -45,6 +45,17 @@ pub(super) fn endpoint_polling(
     peer: &DeviceKey,
     poll: Duration,
 ) -> P2pEndpoint {
+    endpoint_polling_set(server, seed, peer, poll, &[])
+}
+
+/// [`endpoint_polling`] with `settings` set after the poll interval.
+pub(super) fn endpoint_polling_set(
+    server: RendezvousServer,
+    seed: u8,
+    peer: &DeviceKey,
+    poll: Duration,
+    settings: &[(&str, Value)],
+) -> P2pEndpoint {
     let pairing = Arc::new(PairingList::new());
     pairing.add(peer.id());
     let mut config = P2pConfig::new(key(seed), pairing);
@@ -53,6 +64,9 @@ pub(super) fn endpoint_polling(
     config
         .settings
         .set("path.poll_interval", Value::Duration(poll));
+    for (key, value) in settings {
+        config.settings.set(key, *value);
+    }
     P2pEndpoint::bind(config).expect("bind")
 }
 

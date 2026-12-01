@@ -478,11 +478,23 @@ pub(crate) fn start_open(
     let registration = cancel
         .register(Arc::new(PunchCancel(signal.clone())) as Arc<dyn Cancellable>)
         .map_err(|_| ConnectError::Cancelled)?;
+    #[cfg(test)]
+    if let Some(note) = OPEN_SIGNAL.with(|hook| hook.borrow_mut().take()) {
+        note(&signal);
+    }
     Ok(PendingOpen {
         conn: conn.clone(),
         signal,
         _registration: registration,
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Takes the signal of the next stream open [`start_open`] starts on this thread, once the
+    /// attempt's cancel holds it: a test sees through it when the open waits.
+    pub(crate) static OPEN_SIGNAL: std::cell::RefCell<Option<Box<dyn FnOnce(&P2pCancel)>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// A stream open under an attempt's cancel (from [`start_open`]).

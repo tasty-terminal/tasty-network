@@ -1,6 +1,7 @@
 //! A caller's bulk opening on a shared QUIC connection ended by its cancel
 //! (docs/design/transport.md "시도 취소, 닫기, 회수"): the opening's stream is reset, not
-//! finished, and the connection, its ordered stream and the bulk channels already open stay.
+//! finished, and the connection, its ordered stream and the bulk channels already open stay;
+//! an opening that waits for a stream ends with the cancel.
 //! Two real P2P endpoints on loopback OS sockets and a rendezvous server in this process; the
 //! accepting side plays the bulk channels by hand.
 
@@ -11,10 +12,12 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use tasty_net_frame::{StreamTag, write_frame};
-use tasty_net_p2p::{EndpointPhase, P2pEndpoint};
+use tasty_net_p2p::settings::Value;
+use tasty_net_p2p::{EndpointPhase, P2pCancel, P2pEndpoint};
 use tasty_net_rendezvous::server::Server;
 
-use super::wait_tests::{PATIENCE, endpoint_polling, key, rendezvous};
+use super::stream::OPEN_SIGNAL;
+use super::wait_tests::{PATIENCE, endpoint_polling, endpoint_polling_set, key, rendezvous};
 use super::{P2pInbound, P2pListener, P2pTransport};
 use crate::cancel::{AFTER_LIST_TAKEN, AttemptCancel};
 use crate::channel::RawChannel;
@@ -84,12 +87,17 @@ impl Drop for Held {
 impl Held {
     /// The endpoints, the dialer's link and the accepting side's.
     fn start(seed: u8) -> (Self, Link, Link) {
+        Self::start_set(seed, &[])
+    }
+
+    /// [`Held::start`] with `b_settings` set on the accepting side's endpoint.
+    fn start_set(seed: u8, b_settings: &[(&str, Value)]) -> (Self, Link, Link) {
         let rt = tokio::runtime::Runtime::new().expect("runtime");
         let (server, info) = rendezvous(&rt);
         let (ka, kb) = (key(seed), key(seed + 1));
         let poll = Duration::from_millis(100);
         let a = endpoint_polling(info, seed, &kb, poll);
-        let b = endpoint_polling(info, seed + 1, &ka, poll);
+        let b = endpoint_polling_set(info, seed + 1, &ka, poll, b_settings);
         let listener = P2pListener::new(
             b.clone(),
             AcceptConfig::new(kb, "acceptor", None, Arc::new(TakesAll))
@@ -360,4 +368,75 @@ fn a_cancel_that_took_the_list_first_resets_a_failed_opening() {
     cancelling.join().expect("the cancelling thread");
     ordered_round_trip(&mut link, &mut parent);
     assert_eq!(held.bulk_channels(), 0);
+}
+
+/// Whether a call waits with `signal`. `tasty-net-p2p` registers the call's wake-up with the
+/// signal's `tokio::sync::Notify` in the wait's first poll, after the call checked the signal
+/// on entry. Read from the signal's `Debug`, where that `Notify`'s state has `WAITING` (1) in
+/// its low two bits while a wake-up is registered; a `Debug` without the state fails the test.
+fn waits_with(signal: &P2pCancel) -> bool {
+    let shown = format!("{signal:?}");
+    let state = shown
+        .split_once("Notify { state: ")
+        .and_then(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|digits| digits.parse::<usize>().ok())
+        .unwrap_or_else(|| panic!("no Notify state in the signal's Debug: {shown}"));
+    state & 0b11 == 1
+}
+
+/// A bulk opening that waits for a stream on a shared connection where the peer allows no
+/// more streams ends with the caller's cancel as `Cancelled`, and the ordered stream and the
+/// bulk channel opened before keep carrying frames. The cancel comes only once the stream open
+/// waits with its signal, past its check of the signal on entry, so only the wake-up can end it.
+#[test]
+fn a_cancel_ends_a_bulk_openings_wait_for_a_stream() {
+    // `a` may open two streams at a time to `b`: the ordered one and one bulk channel.
+    let (held, link, mut parent) =
+        Held::start_set(214, &[("quic.max_bidi_streams", Value::Count(2))]);
+    let (mut before, mut before_peer) = open_bulk(&held, &link);
+    let cancel = AttemptCancel::new();
+    let (signal_tx, signal) = mpsc::channel();
+    let (done_tx, done) = mpsc::channel();
+    {
+        let cancel = cancel.clone();
+        // Not joined: if the cancel does not end the wait it never returns, and the test fails
+        // below instead.
+        std::thread::spawn(move || {
+            OPEN_SIGNAL.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move |signal: &P2pCancel| {
+                    signal_tx.send(signal.clone()).expect("the open's signal");
+                }));
+            });
+            let result = link.open_bulk_with_cancel(None, &cancel).map(drop);
+            let _sent = done_tx.send((result, link));
+        });
+    }
+    let signal = signal
+        .recv_timeout(PATIENCE)
+        .expect("the bulk opening's stream open");
+    let started = Instant::now();
+    while !waits_with(&signal) {
+        assert!(
+            started.elapsed() < PATIENCE,
+            "the stream open did not wait with its signal"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        done.try_recv().is_err(),
+        "the bulk opening returned while its stream open waited"
+    );
+    cancel.cancel();
+    let mut link = match done.recv_timeout(PATIENCE) {
+        Ok((Err(HandshakeError::Cancelled), link)) => link,
+        Ok((other, _)) => panic!("expected a cancel, got {other:?}"),
+        Err(_) => panic!("the cancel did not end the bulk opening's wait for a stream"),
+    };
+    round_trip(
+        "the bulk channel opened before",
+        &mut before,
+        &mut before_peer,
+    );
+    ordered_round_trip(&mut link, &mut parent);
+    assert_eq!(held.bulk_channels(), 1);
 }
