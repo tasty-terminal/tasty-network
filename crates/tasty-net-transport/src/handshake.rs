@@ -1146,10 +1146,11 @@ pub(crate) fn dial_bulk(
     // channel out of the attempt here, before the outcome is explained or used. A cancel that
     // came first sets the channel on the forced close before it drops, so it does not take the
     // plain end (on P2P a plain drop finishes the stream first, then gives its place back at
-    // once if the peer's end was already read, or after draining to that end in the
-    // background); nothing of the outcome reaches the caller. On P2P the thread that marked
-    // the stream aborted first resets it and gives its place back: if that was the cancel's
-    // thread, this may end after the return.
+    // once if the peer's end was already read, or else after a background read of the peer's
+    // bytes ends at the peer's end, the drain cap or a read failure, whichever comes first);
+    // nothing of the outcome reaches the caller. On P2P the thread that marked the stream
+    // aborted first resets it and gives its place back: if that was the cancel's thread, this
+    // may end after the return.
     let _held = if caller {
         #[cfg(test)]
         BULK_ACK_OK.with(|ok| ok.set(Some(ack.is_ok())));
