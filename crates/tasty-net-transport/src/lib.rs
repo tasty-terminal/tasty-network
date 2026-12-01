@@ -6,7 +6,8 @@
 //!
 //! A consumer opens a channel with a [`Transport`], runs [`dial_handshake`] on it, takes the
 //! ordered channel's halves from the [`Link`], opens bulk channels with
-//! [`Link::open_bulk`], and ends with [`ChannelWriter::finish`] or [`LinkCloser::force_close`].
+//! [`Link::open_bulk`] (or [`Link::open_bulk_with_cancel`], which a cancel stops), and ends
+//! with [`ChannelWriter::finish`] or [`LinkCloser::force_close`].
 //! The accepting end reads the first line ([`read_first_line`]) and runs
 //! [`accept_handshake`], which calls the consumer's [`DomainPolicy`] only after the token,
 //! signature, self, TOFU, role and bulk credential checks passed.

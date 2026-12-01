@@ -2,7 +2,8 @@
 //!
 //! [`accept_handshake`] runs the checks in the order of "검사 순서" and calls the consumer's
 //! [`DomainPolicy`] only after all of them passed. The dialer side is [`dial_handshake`]
-//! (attach), [`dial_request`] (request channel) and [`Link::open_bulk`].
+//! (attach), [`dial_request`] (request channel) and [`Link::open_bulk`] /
+//! [`Link::open_bulk_with_cancel`].
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -38,7 +39,7 @@ use crate::settings::{
     ACCEPT_MAX_HANDSHAKES, ACCEPT_PROPOSAL_POLL, DEFAULT_MAX_HANDSHAKES, SMALLEST_TIMEOUT, Setting,
     count_of, default_duration, shown, shown_duration, socket_timeout,
 };
-use crate::transport::{Connection, DialAuth, TransportKind};
+use crate::transport::{ConnectError, Connection, DialAuth, TransportKind};
 use crate::wire::{
     Ack, Greeting, MAX_HANDSHAKE_LINE, OpenIn, OpenOut, PROTO, Path, Purpose, Reply, Signer,
     Transcript, check_token, encode_proof, parse_fields, parse_open_line, parse_proof, parse_reply,
@@ -1082,49 +1083,80 @@ fn dial_request_on(
     Ok((client, closer, peer))
 }
 
-/// The dialing side of a bulk channel under `link` ([`Link::open_bulk`]).
-pub(crate) fn dial_bulk(link: &Link, ext: Option<&str>) -> Result<BulkChannel, HandshakeError> {
+/// Whose cancel a bulk opening runs under.
+#[derive(Clone, Copy)]
+pub(crate) enum BulkCancel<'a> {
+    /// [`Link::open_bulk`]: a cancel of its own that the opening hands to the endpoint. Its
+    /// registration is dropped when the opening returns, as it always was.
+    Own,
+    /// [`Link::open_bulk_with_cancel`]: the caller's. A cancel ends the opening with
+    /// [`HandshakeError::Cancelled`] whatever step it was in, and once the handshake's outcome
+    /// is in, the channel is taken out of the attempt in one order with the cancel before the
+    /// outcome is used (docs/design/transport.md "시도 취소, 닫기, 회수").
+    Caller(&'a AttemptCancel),
+}
+
+/// The dialing side of a bulk channel under `link` ([`Link::open_bulk`],
+/// [`Link::open_bulk_with_cancel`]).
+pub(crate) fn dial_bulk(
+    link: &Link,
+    ext: Option<&str>,
+    whose: BulkCancel<'_>,
+) -> Result<BulkChannel, HandshakeError> {
+    let own;
+    let (cancel, caller) = match whose {
+        BulkCancel::Own => {
+            own = AttemptCancel::new();
+            (&own, false)
+        }
+        // A cancelled handle ends the opening before anything else, on every link and endpoint.
+        BulkCancel::Caller(cancel) if cancel.is_cancelled() => {
+            return Err(HandshakeError::Cancelled);
+        }
+        BulkCancel::Caller(cancel) => (cancel, true),
+    };
     let bulk = link.bulk.as_ref().ok_or(HandshakeError::NotBulkCapable)?;
     // The link's token and bulk credential, masked in every text of the peer this returns,
     // the opening's error included (a transport can put the peer's words in its error text).
     let secrets = Secrets::of_auth(&bulk.auth).with_credential(&bulk.credential);
-    let cancel = AttemptCancel::new();
-    let mut ch = bulk
-        .endpoint
-        .connect_more(&cancel)
-        .map_err(|e| HandshakeError::Connect(secrets.connect(e)))?;
+    let mut ch = match bulk.endpoint.connect_more(cancel) {
+        Ok(ch) => ch,
+        // No channel yet: the caller's cancel decides by its flag, whatever the open's error.
+        Err(e) if caller && (matches!(e, ConnectError::Cancelled) || cancel.is_cancelled()) => {
+            return Err(HandshakeError::Cancelled);
+        }
+        Err(e) => return Err(HandshakeError::Connect(secrets.connect(e))),
+    };
     // Adopted before the handshake: a parent that ends meanwhile closes this channel too.
     if !link.closer.adopt(&ch.control()) {
         shutdown_quietly(ch.control().as_ref());
+        if caller && cancel.is_cancelled() {
+            return Err(HandshakeError::Cancelled);
+        }
         return Err(HandshakeError::ParentEnded);
     }
-    let _registration = cancel
+    let registration = cancel
         .register_channel(ch.control())
         .map_err(|_| HandshakeError::Cancelled)?;
     let config = &bulk.config;
-    let mut io = Io {
-        ch: &mut ch,
-        deadline: deadline_after(config.timeouts.handshake_timeout())?,
-        cancel: &cancel,
+    let ack = bulk_handshake(&mut ch, bulk, ext, &secrets, cancel);
+    // `open_bulk` keeps the registration until it returns; the caller's opening takes the
+    // channel out of the attempt here, before the outcome is explained or used. A cancel that
+    // came first closes the channel by force before it drops (on P2P a plain drop would finish
+    // the stream instead), and nothing of the outcome reaches the caller.
+    let _held = if caller {
+        #[cfg(test)]
+        bulk_hook(&BEFORE_BULK_RELEASE);
+        if registration.release().is_err() {
+            shutdown_quietly(ch.control().as_ref());
+            return Err(HandshakeError::Cancelled);
+        }
+        #[cfg(test)]
+        bulk_hook(&AFTER_BULK_RELEASE);
+        None
+    } else {
+        Some(registration)
     };
-    let token = match &bulk.auth {
-        DialAuth::Token(token) => Some(token),
-        DialAuth::P2p { .. } => None,
-    };
-    let open = OpenOut {
-        purpose: Purpose::Bulk,
-        token,
-        device_id: None,
-        instance_id: &config.instance_id,
-        nonce: None,
-        holder: None,
-        caps: None,
-        ext,
-        bulk_credential: Some(bulk.credential),
-    };
-    let ack = checked_line(&open)
-        .and_then(|line| io.write_line(&line))
-        .and_then(|()| read_ack(&mut io, &secrets));
     let ack = ack.map_err(|e| secrets.error(explain(&ch, e)))?;
     let entry = ch.entry().cloned();
     let framed = ch
@@ -1149,6 +1181,61 @@ pub(crate) fn dial_bulk(link: &Link, ext: Option<&str>) -> Result<BulkChannel, H
         ext: ack.ext,
         _guard: Arc::new(std::sync::Mutex::new(None)),
     })
+}
+
+/// Message 1 and the ACK of a bulk channel on `ch`, which is registered with `cancel`.
+fn bulk_handshake(
+    ch: &mut RawChannel,
+    bulk: &BulkDial,
+    ext: Option<&str>,
+    secrets: &Secrets,
+    cancel: &AttemptCancel,
+) -> Result<Ack, HandshakeError> {
+    let config = &bulk.config;
+    let mut io = Io {
+        ch,
+        deadline: deadline_after(config.timeouts.handshake_timeout())?,
+        cancel,
+    };
+    let token = match &bulk.auth {
+        DialAuth::Token(token) => Some(token),
+        DialAuth::P2p { .. } => None,
+    };
+    let open = OpenOut {
+        purpose: Purpose::Bulk,
+        token,
+        device_id: None,
+        instance_id: &config.instance_id,
+        nonce: None,
+        holder: None,
+        caps: None,
+        ext,
+        bulk_credential: Some(bulk.credential),
+    };
+    checked_line(&open)
+        .and_then(|line| io.write_line(&line))
+        .and_then(|()| read_ack(&mut io, secrets))
+}
+
+/// A test hook of a caller's bulk opening, run once on the thread that set it.
+#[cfg(test)]
+pub(crate) type BulkHook = std::cell::RefCell<Option<Box<dyn FnOnce()>>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs right before a caller's bulk opening takes its channel out of the attempt, with
+    /// the handshake's outcome in.
+    pub(crate) static BEFORE_BULK_RELEASE: BulkHook = const { std::cell::RefCell::new(None) };
+    /// Runs right after a caller's bulk opening took its channel out of the attempt, before the
+    /// outcome is explained or used.
+    pub(crate) static AFTER_BULK_RELEASE: BulkHook = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn bulk_hook(hook: &'static std::thread::LocalKey<BulkHook>) {
+    if let Some(run) = hook.with(|hook| hook.borrow_mut().take()) {
+        run();
+    }
 }
 
 /// Runs the accepting side of handshake v2 on a channel whose first line the consumer read

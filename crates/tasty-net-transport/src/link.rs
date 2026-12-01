@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 
 use tasty_net_identity::DeviceId;
 
+use crate::cancel::AttemptCancel;
 use crate::channel::{ChannelConfig, ChannelControl, ChannelReader, ChannelShared, ChannelWriter};
 use crate::end::{EndReason, GuardSlot, LinkCloser};
-use crate::handshake::{DialConfig, dial_bulk};
+use crate::handshake::{BulkCancel, DialConfig, dial_bulk};
 use crate::heartbeat::HeartbeatPolicy;
 use crate::link_id::LinkId;
 use crate::reject::HandshakeError;
@@ -354,7 +355,37 @@ impl Link {
     /// attach link can; the accepting end receives bulk channels through
     /// [`accept_handshake`](crate::accept_handshake).
     pub fn open_bulk(&self, ext: Option<&str>) -> Result<BulkChannel, HandshakeError> {
-        dial_bulk(self, ext)
+        dial_bulk(self, ext, BulkCancel::Own)
+    }
+
+    /// [`Link::open_bulk`] under the caller's attempt cancel: [`AttemptCancel::cancel`] from
+    /// another thread ends this opening with [`HandshakeError::Cancelled`], whatever step it
+    /// was in, and force closes only the channel of this opening. The link, its ordered
+    /// channel, the bulk channels already open and the shared SSH tunnel or QUIC connection
+    /// stay.
+    ///
+    /// - A handle that is already cancelled gives `Cancelled` at once, on any link and endpoint.
+    /// - While the channel is being opened, the cancel wakes a P2P stream open at once. An SSH
+    ///   loopback connect to the tunnel is not interrupted: the cancel is seen when it ends,
+    ///   within `ssh_transport.local_connect_timeout`. A custom [`EndpointHandle`] wakes as far
+    ///   as it heeds the handle it is given.
+    /// - The cancel stops having an effect once the handshake's outcome is in: a later cancel
+    ///   does not touch the bulk channel this returns, nor change an error already settled. A
+    ///   settled failure may still wait up to `tunnel.verdict_grace` for the SSH listener
+    ///   verdict, also when the parent link closed the channel first.
+    /// - That a later cancel does not touch the returned channel holds for what this opening
+    ///   registers. A custom endpoint that registers its own channel with the handle and keeps
+    ///   the registration in the channel has to release it when the channel is handed over.
+    /// - Use a new handle for each opening. Of several openings in progress under one handle, a
+    ///   cancel ends those whose outcome is not in yet; the others end with their own outcome.
+    ///
+    /// [`EndpointHandle`]: crate::EndpointHandle
+    pub fn open_bulk_with_cancel(
+        &self,
+        ext: Option<&str>,
+        cancel: &AttemptCancel,
+    ) -> Result<BulkChannel, HandshakeError> {
+        dial_bulk(self, ext, BulkCancel::Caller(cancel))
     }
 
     /// The peer.
