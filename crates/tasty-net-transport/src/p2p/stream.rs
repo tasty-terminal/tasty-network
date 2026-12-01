@@ -489,12 +489,15 @@ pub(crate) fn start_open(
     })
 }
 
+/// A test hook that takes the signal of a stream open, run once on the thread that set it.
+#[cfg(test)]
+pub(crate) type OpenSignalHook = std::cell::RefCell<Option<Box<dyn FnOnce(&P2pCancel)>>>;
+
 #[cfg(test)]
 thread_local! {
     /// Takes the signal of the next stream open [`start_open`] starts on this thread, once the
     /// attempt's cancel holds it: a test sees through it when the open waits.
-    pub(crate) static OPEN_SIGNAL: std::cell::RefCell<Option<Box<dyn FnOnce(&P2pCancel)>>> =
-        const { std::cell::RefCell::new(None) };
+    pub(crate) static OPEN_SIGNAL: OpenSignalHook = const { std::cell::RefCell::new(None) };
 }
 
 /// A stream open under an attempt's cancel (from [`start_open`]).
