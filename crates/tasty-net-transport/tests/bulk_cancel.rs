@@ -3,7 +3,9 @@
 //! handle ends it before anything else, a cancel after the call returned touches nothing, and
 //! `Link::open_bulk` keeps its own result (docs/design/transport.md "시도 취소, 닫기, 회수").
 
+use std::io::Read;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -12,10 +14,10 @@ use tasty_net_frame::StreamTag;
 use tasty_net_identity::{ConnectionToken, DeviceKey};
 use tasty_net_transport::{
     AcceptConfig, Accepted, AttachRequest, AttemptCancel, BulkChannel, BulkRequest, ConnectError,
-    Connection, DialAuth, DialConfig, DomainAccept, DomainPolicy, DomainReject, Endpoint,
-    EndpointHandle, HandshakeError, Holder, Link, LinkTimeouts, Listener, MAX_HANDSHAKE_LINE,
-    MemoryListener, MemoryTransport, PeerInfo, RawChannel, Transport, accept_handshake,
-    dial_handshake, memory_transport, read_first_line,
+    Connection, DialAuth, DialConfig, DomainAccept, DomainPolicy, DomainReject, EndReason,
+    Endpoint, EndpointHandle, HandshakeError, Holder, Link, LinkTimeouts, Listener,
+    MAX_HANDSHAKE_LINE, MemoryListener, MemoryTransport, PeerInfo, RawChannel, Transport,
+    accept_handshake, dial_handshake, memory_transport, read_first_line,
 };
 
 /// Long enough that an opening that ends well before it was ended by the cancel.
@@ -313,4 +315,123 @@ fn an_endpoint_cancel_is_nested_for_open_bulk_and_cancelled_for_the_caller() {
         matches!(caller, Err(HandshakeError::Cancelled)),
         "{caller:?}"
     );
+}
+
+/// What a [`CancelsFirst`] endpoint gives after it cancelled the handle of a further channel.
+#[derive(Clone, Copy)]
+enum Then {
+    /// An I/O error, as an endpoint that fails on its own way out.
+    Io,
+    /// A memory channel anyway, as an endpoint that heeds the handle late.
+    Channel,
+}
+
+/// An endpoint that cancels the handle each further channel open is given (while `cancels`
+/// is set) and then gives what `then` says.
+struct CancelsFirst {
+    inner: Endpoint,
+    then: Then,
+    cancels: Arc<AtomicBool>,
+}
+
+impl EndpointHandle for CancelsFirst {
+    fn connect_more(&self, cancel: &AttemptCancel) -> Result<RawChannel, ConnectError> {
+        if self.cancels.load(Ordering::SeqCst) {
+            cancel.cancel();
+        }
+        match self.then {
+            Then::Io => Err(ConnectError::Io(std::io::Error::other(
+                "the endpoint failed",
+            ))),
+            // The memory endpoint refuses a cancelled handle; the channel is opened anyway.
+            Then::Channel => self.inner.connect_more(&AttemptCancel::new()),
+        }
+    }
+
+    fn auth(&self) -> Option<DialAuth> {
+        self.inner.auth()
+    }
+}
+
+/// A dialer's link over a [`CancelsFirst`] endpoint, and the accepting end's.
+fn linked_cancelling(pair: &Pair, then: Then, cancels: &Arc<AtomicBool>) -> (Link, Link) {
+    let conn = pair
+        .transport
+        .connect(&(), &AttemptCancel::new())
+        .expect("connect");
+    let conn = Connection {
+        channel: conn.channel,
+        endpoint: Endpoint::new(Arc::new(CancelsFirst {
+            inner: conn.endpoint,
+            then,
+            cancels: Arc::clone(cancels),
+        })),
+    };
+    linked_on(conn, pair)
+}
+
+/// An endpoint that cancelled the caller's handle and then failed with an I/O error: the
+/// caller's opening was cancelled, so it gets `Cancelled`; `open_bulk`, whose own handle the
+/// endpoint cancelled the same way, keeps the endpoint's error.
+#[test]
+fn an_endpoint_error_after_the_handle_was_cancelled_is_cancelled() {
+    let pair = pair();
+    let cancels = Arc::new(AtomicBool::new(true));
+    let (link, _parent) = linked_cancelling(&pair, Then::Io, &cancels);
+    let caller = link.open_bulk_with_cancel(None, &AttemptCancel::new());
+    assert!(
+        matches!(caller, Err(HandshakeError::Cancelled)),
+        "{caller:?}"
+    );
+    let own = link.open_bulk(None);
+    assert!(
+        matches!(own, Err(HandshakeError::Connect(ConnectError::Io(_)))),
+        "{own:?}"
+    );
+}
+
+/// Takes the channel the dialer opened and sees it closed: it reads its end, not a timeout.
+fn assert_closed(pair: &Pair) {
+    let mut channel = pair.listener.accept().expect("the opened channel");
+    channel
+        .control()
+        .set_read_timeout(Some(SOON))
+        .expect("read timeout");
+    match channel.read(&mut [0; 1]) {
+        Ok(0) => {}
+        Ok(n) => panic!("the channel carried {n} bytes"),
+        Err(error) => assert!(
+            !matches!(
+                error.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ),
+            "the channel stayed open: {error:?}"
+        ),
+    }
+}
+
+/// The parent link ended, and the endpoint hands out a channel anyway: the parent refuses it,
+/// the opening closes it, and the outcome is `ParentEnded`. If the endpoint cancelled the
+/// caller's handle first, the outcome is `Cancelled`, and the channel is closed the same way.
+#[test]
+fn a_cancel_with_a_channel_for_an_ended_parent_is_cancelled() {
+    let pair = pair();
+    let cancels = Arc::new(AtomicBool::new(false));
+    let (link, _parent) = linked_cancelling(&pair, Then::Channel, &cancels);
+    link.closer().force_close(EndReason::Forced);
+
+    let ended = link.open_bulk_with_cancel(None, &AttemptCancel::new());
+    assert!(
+        matches!(ended, Err(HandshakeError::ParentEnded)),
+        "{ended:?}"
+    );
+    assert_closed(&pair);
+
+    cancels.store(true, Ordering::SeqCst);
+    let cancelled = link.open_bulk_with_cancel(None, &AttemptCancel::new());
+    assert!(
+        matches!(cancelled, Err(HandshakeError::Cancelled)),
+        "{cancelled:?}"
+    );
+    assert_closed(&pair);
 }
