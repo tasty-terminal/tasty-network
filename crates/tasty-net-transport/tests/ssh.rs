@@ -787,15 +787,22 @@ fn a_cancelled_bulk_opening_leaves_the_tunnel_and_skips_the_verdict_wait() {
     };
     let result = link.open_bulk_with_cancel(None, &cancel);
     let returned = Instant::now();
+    let cancelled_on_return = cancel.is_cancelled();
     // Checked before the far end is joined: an opening that failed without a channel for it
     // fails here, and the far end gives up after its own bound.
     assert!(
         matches!(result, Err(HandshakeError::Cancelled)),
         "{result:?}"
     );
+    assert!(
+        cancelled_on_return,
+        "the opening returned before the far end cancelled"
+    );
     let (_held, listed, cancelled_at) = holding.join().expect("holder");
     // From the peer's cancel: the loopback connect and the peer's read before it do not count.
-    let took = returned.duration_since(cancelled_at);
+    let took = returned
+        .checked_duration_since(cancelled_at)
+        .expect("the opening returned before the far end cancelled");
     assert!(
         took < grace / 2,
         "the opening returned {took:?} after the cancel: it waited for the listener verdict"

@@ -102,14 +102,21 @@ fn accept_one(pair: &Pair) -> JoinHandle<Result<Accepted, HandshakeError>> {
 /// When a peer cancelled: set right before its `cancel()`.
 type CancelledAt = Arc<Mutex<Option<Instant>>>;
 
-/// How long after the peer's cancel an opening that returned now came back.
-fn since_cancel(cancelled_at: &CancelledAt) -> Duration {
+/// How long after the peer's cancel an opening that returned now came back. An opening that
+/// came back before the cancel fails the test.
+fn since_cancel(cancel: &AttemptCancel, cancelled_at: &CancelledAt) -> Duration {
     let returned = Instant::now();
+    assert!(
+        cancel.is_cancelled(),
+        "the opening returned before the peer cancelled"
+    );
     let at = cancelled_at
         .lock()
         .expect("cancelled at")
         .expect("the peer cancelled");
-    returned.duration_since(at)
+    returned
+        .checked_duration_since(at)
+        .expect("the opening returned before the peer cancelled")
 }
 
 /// Accepts one channel, reads its message 1 and then cancels `cancel` without answering, noting
@@ -192,7 +199,7 @@ fn a_cancel_ends_one_bulk_opening_and_leaves_the_link() {
     let cancelled_at = CancelledAt::default();
     let holding = hold_and_cancel(&pair, &cancel, &cancelled_at);
     let result = link.open_bulk_with_cancel(None, &cancel);
-    let took = since_cancel(&cancelled_at);
+    let took = since_cancel(&cancel, &cancelled_at);
     assert!(
         matches!(result, Err(HandshakeError::Cancelled)),
         "{result:?}"

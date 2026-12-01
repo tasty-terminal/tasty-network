@@ -267,11 +267,17 @@ fn a_cancel_resets_only_its_bulk_stream_on_a_shared_connection() {
     };
     let result = link.open_bulk_with_cancel(None, &cancel);
     let returned = Instant::now();
+    assert!(
+        cancel.is_cancelled(),
+        "the opening returned before the peer cancelled"
+    );
     let at = cancelled_at
         .lock()
         .expect("cancelled at")
         .expect("the peer cancelled");
-    let took = returned.duration_since(at);
+    let took = returned
+        .checked_duration_since(at)
+        .expect("the opening returned before the peer cancelled");
     assert!(
         matches!(result, Err(HandshakeError::Cancelled)),
         "{result:?}"
