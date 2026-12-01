@@ -387,7 +387,13 @@ fn waits_with(signal: &P2pCancel) -> bool {
 /// A bulk opening that waits for a stream on a shared connection where the peer allows no
 /// more streams ends with the caller's cancel as `Cancelled`, and the ordered stream and the
 /// bulk channel opened before keep carrying frames. The cancel comes only once the stream open
-/// waits with its signal, past its check of the signal on entry, so only the wake-up can end it.
+/// waits with its signal, past its check of the signal on entry.
+///
+/// This test covers the adapter's wiring: the opening's own signal is registered with the
+/// caller's cancel, and the open waits with it past the entry check. That the signal wakes a
+/// wait already pending (`notify_waiters`) is `tasty-net-p2p`'s, and its own test
+/// `a_signal_set_while_a_stream_open_waits_ends_it` sets the signal only after the wait's first
+/// pending poll; the registered waiter seen here may come a moment before that poll.
 #[test]
 fn a_cancel_ends_a_bulk_openings_wait_for_a_stream() {
     // `a` may open two streams at a time to `b`: the ordered one and one bulk channel.
