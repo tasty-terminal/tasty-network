@@ -144,7 +144,8 @@ with open(f"{work}/otherjna.jar", "wb") as f:
 PY
     # 이름#기대 종료 코드#준비(fresh·again·emptydir·broken·race)#zip#jar#고정값 변형
     # 고정값 변형: none(받을 파일의 합 그대로), badzip(KOTLIN_SHA256만 다름), badsha256(JNA_SHA256만 다름),
-    # badsha1(JNA_SHA1만 다름). 대조 하나를 지우면 그 사례가 실패한다.
+    # badsha1(JNA_SHA1만 다름). badzip·badsha1은 zip SHA-256 대조·jar SHA-1 대조를 하나 지우면 실패한다.
+    # badsha256은 jar SHA-256 대조와 dest_ok의 jar SHA-256 조건을 함께 지워야 실패한다(둘이 같은 값을 본다).
     local cases=(
         "빈 PREFIX에 설치한다#0#fresh#good#jna#none"
         "같은 판이 이미 있다#0#again#good#jna#none"
