@@ -761,22 +761,24 @@ fn a_cancelled_bulk_opening_leaves_the_tunnel_and_skips_the_verdict_wait() {
         std::thread::spawn(move || {
             let (channel, _) = next_opening(&far);
             let during = forwarded(&table);
+            let cancelled_at = Instant::now();
             cancel.cancel();
-            (channel, during.len() == listed)
+            (channel, during.len() == listed, cancelled_at)
         })
     };
-    let started = Instant::now();
     let result = link.open_bulk_with_cancel(None, &cancel);
-    let took = started.elapsed();
+    let returned = Instant::now();
+    let (_held, listed, cancelled_at) = holding.join().expect("holder");
+    // From the peer's cancel: the loopback connect and the peer's read before it do not count.
+    let took = returned.duration_since(cancelled_at);
     assert!(
         matches!(result, Err(HandshakeError::Cancelled)),
         "{result:?}"
     );
     assert!(
         took < grace / 2,
-        "the cancelled opening took {took:?}: it waited for the listener verdict"
+        "the opening returned {took:?} after the cancel: it waited for the listener verdict"
     );
-    let (_held, listed) = holding.join().expect("holder");
     assert!(listed, "the opening's address was listed while it waited");
     assert_eq!(
         forwarded(&table),

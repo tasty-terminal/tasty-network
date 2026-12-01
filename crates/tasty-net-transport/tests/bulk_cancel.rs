@@ -4,7 +4,7 @@
 //! `Link::open_bulk` keeps its own result (docs/design/transport.md "시도 취소, 닫기, 회수").
 
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -96,15 +96,34 @@ fn accept_one(pair: &Pair) -> JoinHandle<Result<Accepted, HandshakeError>> {
     })
 }
 
-/// Accepts one channel, reads its message 1 and then cancels `cancel` without answering; the
-/// channel is held until the thread is joined.
-fn hold_and_cancel(pair: &Pair, cancel: &AttemptCancel) -> JoinHandle<RawChannel> {
+/// When a peer cancelled: set right before its `cancel()`.
+type CancelledAt = Arc<Mutex<Option<Instant>>>;
+
+/// How long after the peer's cancel an opening that returned now came back.
+fn since_cancel(cancelled_at: &CancelledAt) -> Duration {
+    let returned = Instant::now();
+    let at = cancelled_at
+        .lock()
+        .expect("cancelled at")
+        .expect("the peer cancelled");
+    returned.duration_since(at)
+}
+
+/// Accepts one channel, reads its message 1 and then cancels `cancel` without answering, noting
+/// when in `cancelled_at`; the channel is held until the thread is joined.
+fn hold_and_cancel(
+    pair: &Pair,
+    cancel: &AttemptCancel,
+    cancelled_at: &CancelledAt,
+) -> JoinHandle<RawChannel> {
     let listener = Arc::clone(&pair.listener);
     let cancel = cancel.clone();
+    let cancelled_at = Arc::clone(cancelled_at);
     std::thread::spawn(move || {
         let mut channel = listener.accept().expect("accept");
         read_first_line(&mut channel, MAX_HANDSHAKE_LINE, Instant::now() + SOON)
             .expect("message 1");
+        *cancelled_at.lock().expect("cancelled at") = Some(Instant::now());
         cancel.cancel();
         channel
     })
@@ -167,15 +186,18 @@ fn a_cancel_ends_one_bulk_opening_and_leaves_the_link() {
     let (mut before, mut before_peer) = open_bulk(&link, &pair);
 
     let cancel = AttemptCancel::new();
-    let holding = hold_and_cancel(&pair, &cancel);
-    let started = Instant::now();
+    let cancelled_at = CancelledAt::default();
+    let holding = hold_and_cancel(&pair, &cancel, &cancelled_at);
     let result = link.open_bulk_with_cancel(None, &cancel);
-    let took = started.elapsed();
+    let took = since_cancel(&cancelled_at);
     assert!(
         matches!(result, Err(HandshakeError::Cancelled)),
         "{result:?}"
     );
-    assert!(took < SOON, "the cancelled opening took {took:?}");
+    assert!(
+        took < SOON,
+        "the opening returned {took:?} after the cancel"
+    );
     let mut held = holding.join().expect("holder");
     // The cancelled channel is closed: the peer reads its end.
     let mut rest = Vec::new();

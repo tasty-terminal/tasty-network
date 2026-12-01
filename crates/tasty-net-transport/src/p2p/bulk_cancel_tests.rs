@@ -255,18 +255,31 @@ fn a_cancel_resets_only_its_bulk_stream_on_a_shared_connection() {
     assert_eq!(held.bulk_channels(), 1);
 
     let cancel = AttemptCancel::new();
+    // When the peer cancelled: the time to return counts from there.
+    let cancelled_at: Arc<Mutex<Option<Instant>>> = Arc::default();
     let holding = {
         let cancel = cancel.clone();
-        held.hold(move |_| cancel.cancel())
+        let cancelled_at = Arc::clone(&cancelled_at);
+        held.hold(move |_| {
+            *cancelled_at.lock().expect("cancelled at") = Some(Instant::now());
+            cancel.cancel();
+        })
     };
-    let started = Instant::now();
     let result = link.open_bulk_with_cancel(None, &cancel);
-    let took = started.elapsed();
+    let returned = Instant::now();
+    let at = cancelled_at
+        .lock()
+        .expect("cancelled at")
+        .expect("the peer cancelled");
+    let took = returned.duration_since(at);
     assert!(
         matches!(result, Err(HandshakeError::Cancelled)),
         "{result:?}"
     );
-    assert!(took < SOON, "the cancelled opening took {took:?}");
+    assert!(
+        took < SOON,
+        "the opening returned {took:?} after the cancel"
+    );
     assert_reset(&mut holding.join().expect("holder"));
 
     round_trip(
