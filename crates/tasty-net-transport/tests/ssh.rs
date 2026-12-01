@@ -15,11 +15,15 @@ use std::time::{Duration, Instant};
 
 use tasty_net_frame::StreamTag;
 use tasty_net_identity::{ConnectionRecord, ConnectionToken};
+use tasty_net_ssh::settings::Value as SshValue;
 use tasty_net_ssh::{
     BackendReason, PortDiscoveryConfig, PortMode, SpawnHook, SshBackendKind, SshLauncher,
     SshSettings, SshTarget,
 };
 use tasty_net_transport::EndReason;
+use tasty_net_transport::{
+    AcceptConfig, Accepted, MAX_HANDSHAKE_LINE, RawChannel, accept_handshake, read_first_line,
+};
 use tasty_net_transport::{
     AttemptCancel, Cause, ConnectError, ConnectOptions, ConnectionEvent, ConnectionId,
     ConnectionState, ConnectionTable, ConnectionTableConfig, Direction, EdgeTransport,
@@ -28,7 +32,7 @@ use tasty_net_transport::{
     Via, dial_handshake, dial_request,
 };
 
-use common::{client, echo_server, echo_server_reporting, token};
+use common::{EchoPolicy, client, echo_server, echo_server_reporting, token};
 use tasty_net_transport::settings::{Setting, SettingValue};
 
 const FAKE_ARGS_ENV: &str = "TASTY_NET_TRANSPORT_FAKE_SSH_ARGS";
@@ -669,6 +673,132 @@ fn a_tunnel_is_one_entry_with_its_links_and_channels() {
     assert_eq!(next.history[0].state, ConnectionState::Reconnecting);
     assert_eq!(next.links[0].link_id, again.link_id());
     assert_ne!(again.link_id(), link_ids[0], "a new link, a new ID");
+}
+
+/// The channel addresses on the `local_forward` segment of the one connected entry.
+fn forwarded(table: &ConnectionTable) -> Vec<String> {
+    let entries: Vec<_> = table
+        .connections()
+        .into_iter()
+        .filter(|e| e.state == ConnectionState::Connected)
+        .collect();
+    assert_eq!(entries.len(), 1, "{entries:#?}");
+    entries[0]
+        .segments
+        .iter()
+        .find(|s| s.name == "local_forward")
+        .and_then(|s| s.remote.clone())
+        .map(|r| r.split(FORWARDED_SEPARATOR).map(String::from).collect())
+        .unwrap_or_default()
+}
+
+/// The next channel `far` accepts that sends a first line, and that line. The tunnel's
+/// readiness check connects and closes without one; the fake forwards it too.
+fn next_opening(far: &TcpListener) -> (RawChannel, Vec<u8>) {
+    loop {
+        let (stream, _) = far.accept().expect("a channel");
+        let mut channel = RawChannel::from_tcp(stream).expect("channel");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        if let Ok(line) = read_first_line(&mut channel, MAX_HANDSHAKE_LINE, deadline) {
+            return (channel, line);
+        }
+    }
+}
+
+/// A bulk opening through a shared tunnel, cancelled while the far end holds it after its
+/// message 1, returns `Cancelled` well before a long `tunnel.verdict_grace`: the cancel came
+/// before the outcome, so no listener verdict is waited for. The tunnel, its entry and the
+/// ordered channel stay; the channel's address leaves the `local_forward` segment and no bulk
+/// channel is counted (docs/design/transport.md "시도 취소, 닫기, 회수").
+#[test]
+fn a_cancelled_bulk_opening_leaves_the_tunnel_and_skips_the_verdict_wait() {
+    let grace = Duration::from_secs(8);
+    let far = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = far.local_addr().expect("addr").port();
+    let config = AcceptConfig::new(
+        common::key(2),
+        "acceptor-1",
+        Some(token('a')),
+        Arc::new(EchoPolicy::default()),
+    )
+    .expect("instance ID")
+    .with_timeouts(common::timeouts());
+    let fake = FakeSsh::new("bulk-cancel");
+    fake.publish_record(port, token('a'), "instance-1");
+    let mut settings = SshSettings::new();
+    settings
+        .set("tunnel.verdict_grace", SshValue::Duration(grace))
+        .expect("verdict grace");
+    let table = ConnectionTable::default();
+    let transport = fake
+        .transport_with(settings)
+        .with_connections(table.clone());
+    let far = Arc::new(far);
+    // The far end answers the link's channel.
+    let accepting = {
+        let far = Arc::clone(&far);
+        std::thread::spawn(move || {
+            let (channel, line) = next_opening(&far);
+            accept_handshake(channel, &line, Vec::new(), &config, &AttemptCancel::new())
+        })
+    };
+    let cancel = AttemptCancel::new();
+    let conn = transport.connect(&target(), &cancel).expect("connect");
+    let mut link = dial_handshake(conn, &client(), Holder::Dialer, None, &cancel).expect("link");
+    let mut parent = match accepting.join().expect("acceptor") {
+        Ok(Accepted::Link(parent)) => *parent,
+        other => panic!("expected a link: {other:?}"),
+    };
+    let before = forwarded(&table);
+
+    // The far end reads the bulk opening's message 1, sees its address listed and cancels.
+    let cancel = AttemptCancel::new();
+    let holding = {
+        let far = Arc::clone(&far);
+        let cancel = cancel.clone();
+        let table = table.clone();
+        let listed = before.len() + 1;
+        std::thread::spawn(move || {
+            let (channel, _) = next_opening(&far);
+            let during = forwarded(&table);
+            cancel.cancel();
+            (channel, during.len() == listed)
+        })
+    };
+    let started = Instant::now();
+    let result = link.open_bulk_with_cancel(None, &cancel);
+    let took = started.elapsed();
+    assert!(
+        matches!(result, Err(HandshakeError::Cancelled)),
+        "{result:?}"
+    );
+    assert!(
+        took < grace / 2,
+        "the cancelled opening took {took:?}: it waited for the listener verdict"
+    );
+    let (_held, listed) = holding.join().expect("holder");
+    assert!(listed, "the opening's address was listed while it waited");
+    assert_eq!(
+        forwarded(&table),
+        before,
+        "the opening's address left the list"
+    );
+    assert_eq!(transport.live_tunnels(), 1);
+    let entries = table.connections();
+    assert_eq!(entries.len(), 1, "{entries:#?}");
+    assert_eq!(entries[0].state, ConnectionState::Connected);
+    assert_eq!(entries[0].bulk_channels, 0);
+
+    let (mut reader, writer) = link.take_ordered().expect("ordered");
+    let (mut peer_reader, peer_writer) = parent.take_ordered().expect("peer ordered");
+    writer
+        .write_frame(StreamTag::Data, b"ordered")
+        .expect("write");
+    assert_eq!(peer_reader.read_frame().expect("read").payload, b"ordered");
+    peer_writer
+        .write_frame(StreamTag::Data, b"back")
+        .expect("write");
+    assert_eq!(reader.read_frame().expect("read").payload, b"back");
 }
 
 /// A refused handshake ends both entries with its reason: the near one as the peer's

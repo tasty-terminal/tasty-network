@@ -156,6 +156,12 @@ impl P2pInbound {
             cancel,
         )
     }
+
+    /// The channel without the handshake, for a test that plays the accepting side by hand.
+    #[cfg(test)]
+    pub(crate) fn into_channel(self) -> RawChannel {
+        self.channel
+    }
 }
 
 /// The settings of a [`P2pListener`] (docs/design/transport.md "P2P 받는 쪽 대기 상한"): what is

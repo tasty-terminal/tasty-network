@@ -1,0 +1,294 @@
+//! A bulk opening under the caller's attempt cancel (`Link::open_bulk_with_cancel`) on the
+//! memory transport: the cancel ends that opening and closes only its channel, a cancelled
+//! handle ends it before anything else, a cancel after the call returned touches nothing, and
+//! `Link::open_bulk` keeps its own result (docs/design/transport.md "시도 취소, 닫기, 회수").
+
+use std::str::FromStr;
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use tasty_net_frame::StreamTag;
+use tasty_net_identity::{ConnectionToken, DeviceKey};
+use tasty_net_transport::{
+    AcceptConfig, Accepted, AttachRequest, AttemptCancel, BulkChannel, BulkRequest, ConnectError,
+    Connection, DialAuth, DialConfig, DomainAccept, DomainPolicy, DomainReject, Endpoint,
+    EndpointHandle, HandshakeError, Holder, Link, LinkTimeouts, Listener, MAX_HANDSHAKE_LINE,
+    MemoryListener, MemoryTransport, PeerInfo, RawChannel, Transport, accept_handshake,
+    dial_handshake, memory_transport, read_first_line,
+};
+
+/// Long enough that an opening that ends well before it was ended by the cancel.
+const HANDSHAKE: Duration = Duration::from_secs(30);
+/// What "soon" means for a cancelled opening.
+const SOON: Duration = Duration::from_secs(5);
+
+fn key(n: u8) -> DeviceKey {
+    DeviceKey::from_seed([n; 32])
+}
+
+fn token() -> ConnectionToken {
+    ConnectionToken::from_str(&"a".repeat(64)).expect("token")
+}
+
+fn timeouts() -> LinkTimeouts {
+    LinkTimeouts::new()
+        .with_read_timeout(HANDSHAKE)
+        .with_write_timeout(HANDSHAKE)
+        .with_handshake_timeout(HANDSHAKE)
+        .with_drain_cap(Duration::from_millis(300))
+}
+
+struct TakesAll;
+
+impl DomainPolicy for TakesAll {
+    fn accept_attach(&self, _request: &AttachRequest<'_>) -> Result<DomainAccept, DomainReject> {
+        Ok(DomainAccept::default())
+    }
+
+    fn accept_bulk(&self, _request: &BulkRequest<'_>) -> Result<DomainAccept, DomainReject> {
+        Ok(DomainAccept::default())
+    }
+
+    fn accept_request(&self, _peer: &PeerInfo) -> Result<(), DomainReject> {
+        Ok(())
+    }
+}
+
+fn acceptor() -> AcceptConfig {
+    AcceptConfig::new(key(2), "acceptor-1", Some(token()), Arc::new(TakesAll))
+        .expect("instance ID")
+        .with_timeouts(timeouts())
+}
+
+fn dialer() -> DialConfig {
+    DialConfig::new(key(1), "dialer-1")
+        .expect("instance ID")
+        .with_timeouts(timeouts())
+}
+
+/// A memory transport and the accepting end, whose one configuration knows the bulk
+/// credentials of its links.
+struct Pair {
+    transport: MemoryTransport,
+    listener: Arc<MemoryListener>,
+    accept: AcceptConfig,
+}
+
+fn pair() -> Pair {
+    let (transport, listener) = memory_transport();
+    Pair {
+        transport: transport.with_auth(DialAuth::Token(token())),
+        listener: Arc::new(listener),
+        accept: acceptor(),
+    }
+}
+
+/// Accepts one channel and runs the accepting handshake on it.
+fn accept_one(pair: &Pair) -> JoinHandle<Result<Accepted, HandshakeError>> {
+    let listener = Arc::clone(&pair.listener);
+    let config = pair.accept.clone();
+    std::thread::spawn(move || {
+        let mut channel = listener.accept().expect("accept");
+        let line = read_first_line(&mut channel, MAX_HANDSHAKE_LINE, Instant::now() + SOON)
+            .expect("first line");
+        accept_handshake(channel, &line, Vec::new(), &config, &AttemptCancel::new())
+    })
+}
+
+/// Accepts one channel, reads its message 1 and then cancels `cancel` without answering; the
+/// channel is held until the thread is joined.
+fn hold_and_cancel(pair: &Pair, cancel: &AttemptCancel) -> JoinHandle<RawChannel> {
+    let listener = Arc::clone(&pair.listener);
+    let cancel = cancel.clone();
+    std::thread::spawn(move || {
+        let mut channel = listener.accept().expect("accept");
+        read_first_line(&mut channel, MAX_HANDSHAKE_LINE, Instant::now() + SOON)
+            .expect("message 1");
+        cancel.cancel();
+        channel
+    })
+}
+
+/// A dialer's attach link and the accepting end's link.
+fn linked(pair: &Pair) -> (Link, Link) {
+    let conn = pair
+        .transport
+        .connect(&(), &AttemptCancel::new())
+        .expect("connect");
+    linked_on(conn, pair)
+}
+
+fn linked_on(conn: Connection, pair: &Pair) -> (Link, Link) {
+    let accepting = accept_one(pair);
+    let link = dial_handshake(conn, &dialer(), Holder::Dialer, None, &AttemptCancel::new())
+        .expect("attach");
+    match accepting.join().expect("acceptor") {
+        Ok(Accepted::Link(parent)) => (link, *parent),
+        other => panic!("expected a link: {other:?}"),
+    }
+}
+
+/// A bulk channel opened under `link` with a new handle, and the accepting end's.
+fn open_bulk(link: &Link, pair: &Pair) -> (BulkChannel, BulkChannel) {
+    let accepting = accept_one(pair);
+    let bulk = link
+        .open_bulk_with_cancel(None, &AttemptCancel::new())
+        .expect("bulk");
+    match accepting.join().expect("acceptor") {
+        Ok(Accepted::Bulk(accepted)) => (bulk, accepted),
+        other => panic!("expected a bulk channel: {other:?}"),
+    }
+}
+
+/// One frame each way between `a` and `b`.
+fn round_trip(what: &str, a: &mut BulkChannel, b: &mut BulkChannel) {
+    a.writer.write_frame(StreamTag::Data, b"ping").expect(what);
+    assert_eq!(
+        b.reader.read_frame().expect(what).payload,
+        b"ping",
+        "{what}"
+    );
+    b.writer.write_frame(StreamTag::Data, b"pong").expect(what);
+    assert_eq!(
+        a.reader.read_frame().expect(what).payload,
+        b"pong",
+        "{what}"
+    );
+}
+
+/// A cancel from another thread while the opening waits for the ACK ends it soon with
+/// `Cancelled`; the ordered channel, a bulk channel opened before and a new opening all work,
+/// and the link has no end raised. A cancel after an opening returned leaves its channel be.
+#[test]
+fn a_cancel_ends_one_bulk_opening_and_leaves_the_link() {
+    let pair = pair();
+    let (mut link, mut parent) = linked(&pair);
+    let (mut before, mut before_peer) = open_bulk(&link, &pair);
+
+    let cancel = AttemptCancel::new();
+    let holding = hold_and_cancel(&pair, &cancel);
+    let started = Instant::now();
+    let result = link.open_bulk_with_cancel(None, &cancel);
+    let took = started.elapsed();
+    assert!(
+        matches!(result, Err(HandshakeError::Cancelled)),
+        "{result:?}"
+    );
+    assert!(took < SOON, "the cancelled opening took {took:?}");
+    let mut held = holding.join().expect("holder");
+    // The cancelled channel is closed: the peer reads its end.
+    let mut rest = Vec::new();
+    std::io::Read::read_to_end(&mut held, &mut rest).expect("the end");
+
+    assert!(!link.closer().is_ending(), "the link raised an end");
+    let (mut reader, writer) = link.take_ordered().expect("ordered");
+    let (mut peer_reader, peer_writer) = parent.take_ordered().expect("peer ordered");
+    writer
+        .write_frame(StreamTag::Data, b"ordered")
+        .expect("write");
+    assert_eq!(peer_reader.read_frame().expect("read").payload, b"ordered");
+    peer_writer
+        .write_frame(StreamTag::Data, b"back")
+        .expect("write");
+    assert_eq!(reader.read_frame().expect("read").payload, b"back");
+    round_trip(
+        "the bulk channel opened before",
+        &mut before,
+        &mut before_peer,
+    );
+
+    // A new opening with a new handle works, and cancelling its handle afterwards touches
+    // nothing.
+    let accepting = accept_one(&pair);
+    let after_cancel = AttemptCancel::new();
+    let mut after = link
+        .open_bulk_with_cancel(None, &after_cancel)
+        .expect("a new bulk channel");
+    let mut after_peer = match accepting.join().expect("acceptor") {
+        Ok(Accepted::Bulk(accepted)) => accepted,
+        other => panic!("expected a bulk channel: {other:?}"),
+    };
+    after_cancel.cancel();
+    round_trip(
+        "the bulk channel whose handle was cancelled after",
+        &mut after,
+        &mut after_peer,
+    );
+    round_trip(
+        "the bulk channel opened before",
+        &mut before,
+        &mut before_peer,
+    );
+    assert!(!link.closer().is_ending(), "the link raised an end");
+}
+
+/// A handle that is already cancelled gives `Cancelled` at once: no channel reaches the
+/// listener (the next accepted channel is the next opening's), and on the accepting end's
+/// link, which opens no bulk channels, it is still `Cancelled` and not `NotBulkCapable`.
+#[test]
+fn a_cancelled_handle_opens_nothing() {
+    let pair = pair();
+    let (link, parent) = linked(&pair);
+    let cancelled = AttemptCancel::new();
+    cancelled.cancel();
+    let started = Instant::now();
+    assert!(matches!(
+        link.open_bulk_with_cancel(None, &cancelled),
+        Err(HandshakeError::Cancelled)
+    ));
+    assert!(started.elapsed() < SOON);
+    let (mut bulk, mut peer) = open_bulk(&link, &pair);
+    round_trip("the next opening", &mut bulk, &mut peer);
+    assert!(matches!(
+        parent.open_bulk_with_cancel(None, &cancelled),
+        Err(HandshakeError::Cancelled)
+    ));
+    assert!(matches!(
+        parent.open_bulk(None),
+        Err(HandshakeError::NotBulkCapable)
+    ));
+}
+
+/// An endpoint whose further channels fail with `ConnectError::Cancelled` whatever the handle.
+struct MoreCancelled {
+    inner: Endpoint,
+}
+
+impl EndpointHandle for MoreCancelled {
+    fn connect_more(&self, _cancel: &AttemptCancel) -> Result<RawChannel, ConnectError> {
+        Err(ConnectError::Cancelled)
+    }
+
+    fn auth(&self) -> Option<DialAuth> {
+        self.inner.auth()
+    }
+}
+
+/// The two contracts of a cancelled channel open: `open_bulk` keeps the nested
+/// `Connect(ConnectError::Cancelled)`, `open_bulk_with_cancel` gives `Cancelled`.
+#[test]
+fn an_endpoint_cancel_is_nested_for_open_bulk_and_cancelled_for_the_caller() {
+    let pair = pair();
+    let conn = pair
+        .transport
+        .connect(&(), &AttemptCancel::new())
+        .expect("connect");
+    let conn = Connection {
+        channel: conn.channel,
+        endpoint: Endpoint::new(Arc::new(MoreCancelled {
+            inner: conn.endpoint,
+        })),
+    };
+    let (link, _parent) = linked_on(conn, &pair);
+    let own = link.open_bulk(None);
+    assert!(
+        matches!(own, Err(HandshakeError::Connect(ConnectError::Cancelled))),
+        "{own:?}"
+    );
+    let caller = link.open_bulk_with_cancel(None, &AttemptCancel::new());
+    assert!(
+        matches!(caller, Err(HandshakeError::Cancelled)),
+        "{caller:?}"
+    );
+}

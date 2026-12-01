@@ -755,6 +755,53 @@ fn a_cancel_ends_the_wait_for_a_stream() {
     assert_eq!(pair.transport.live_connections(), 1);
 }
 
+/// A bulk opening that waits for a stream on a shared connection where the peer allows no
+/// more streams ends with the caller's cancel as `HandshakeError::Cancelled`, and the ordered
+/// stream and the bulk channel opened before keep carrying frames
+/// (docs/design/transport.md "시도 취소, 닫기, 회수").
+#[test]
+fn a_cancel_ends_a_bulk_openings_wait_for_a_stream() {
+    // `a` may open two streams at a time to `b`: the ordered one and one bulk channel.
+    let pair = Pair::start_set(
+        94,
+        Mode::Echo,
+        &[("quic.max_bidi_streams", P2pValue::Count(2))],
+    );
+    let link = pair.link(None).expect("the link takes a stream");
+    let mut before = link
+        .open_bulk_with_cancel(None, &AttemptCancel::new())
+        .expect("the bulk channel takes the other");
+    let cancel = AttemptCancel::new();
+    let (done_tx, done) = mpsc::channel();
+    {
+        let cancel = cancel.clone();
+        // Not joined: if the cancel does not end the wait it never returns, and the test fails
+        // below instead.
+        std::thread::spawn(move || {
+            let result = link.open_bulk_with_cancel(None, &cancel).map(drop);
+            let _sent = done_tx.send((result, link));
+        });
+    }
+    assert!(
+        done.recv_timeout(Duration::from_millis(300)).is_err(),
+        "the bulk opening did not wait for a stream"
+    );
+    cancel.cancel();
+    let link = match done.recv_timeout(PATIENCE) {
+        Ok((Err(HandshakeError::Cancelled), link)) => link,
+        Ok((other, _)) => panic!("expected a cancel, got {other:?}"),
+        Err(_) => panic!("the cancel did not end the bulk opening's wait for a stream"),
+    };
+    before
+        .writer
+        .write_frame(StreamTag::Data, b"before")
+        .expect("write");
+    assert_eq!(before.reader.read_frame().expect("echo").payload, b"before");
+    let mut link = Open::new(link);
+    link.round_trip(b"ordered");
+    assert_eq!(pair.transport.live_connections(), 1);
+}
+
 /// Two attempts of one transport to the same peer at once: each entry follows its own attempt,
 /// never the other's. The peer is silent, so both punches run for a while (the server's offer
 /// timeout) and the entries are copied at every poll meanwhile.

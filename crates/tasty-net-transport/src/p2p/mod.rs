@@ -20,6 +20,8 @@
 //!   paired with the P2P connection's number (`P2pConnectionInfo::id`); its links and
 //!   channels are rows and counts of that entry.
 
+#[cfg(test)]
+mod bulk_cancel_tests;
 mod conn;
 mod listener;
 #[cfg(test)]

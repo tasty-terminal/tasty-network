@@ -84,6 +84,10 @@ impl AttemptCancel {
             self.inner.cancelled.store(true, Ordering::SeqCst);
             std::mem::take(&mut *list)
         };
+        #[cfg(test)]
+        if let Some(run) = AFTER_LIST_TAKEN.with(|hook| hook.borrow_mut().take()) {
+            run();
+        }
         #[cfg(feature = "ssh")]
         self.inner.ssh.cancel();
         for (_, resource) in resources {
@@ -127,6 +131,14 @@ impl AttemptCancel {
     ) -> Result<Registration, Cancelled> {
         self.register(Arc::new(ChannelResource(channel)))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once in [`AttemptCancel::cancel`] on the thread that set it, after the cancel took
+    /// the registered resources and before it closes them.
+    pub(crate) static AFTER_LIST_TAKEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// A resource registered with an [`AttemptCancel`]. Dropping it removes the resource from the

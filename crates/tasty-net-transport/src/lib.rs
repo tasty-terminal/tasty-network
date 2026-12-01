@@ -55,6 +55,8 @@
 #![deny(unsafe_code)]
 
 mod bulk;
+#[cfg(test)]
+mod bulk_cancel_tests;
 mod cancel;
 mod channel;
 mod connection_table;
