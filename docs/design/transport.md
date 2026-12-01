@@ -26,6 +26,7 @@
 |---|---|
 | `take_ordered()` | 순서 채널의 `ChannelReader`·`ChannelWriter`를 한 번만 꺼낸다. 읽기 스레드와 쓰기 스레드가 따로 가진다 |
 | `open_bulk(ext)` | 부모 링크의 bulk 자격으로 bulk 채널을 연다([handshake v2](handshake.md) "bulk 자격") |
+| `open_bulk_with_cancel(ext, cancel)` | `open_bulk`와 같은 열기를 호출자의 `AttemptCancel` 아래에서 한다. 다른 스레드의 `cancel()`은 그 열기를 `HandshakeError::Cancelled`로 끝내고 그 열기의 채널만 강제 종료한다. 링크, 순서 채널, 이미 연 bulk 채널, 공유 SSH 터널·QUIC 연결은 남는다. 이미 취소된 핸들이면 곧 `Cancelled`다. handshake 결과가 정해진 뒤의 취소는 돌려준 채널도 먼저 정해진 오류도 바꾸지 않는다. 열기마다 새 핸들을 쓴다(아래 "시도 취소, 닫기, 회수"). `open_bulk(ext)`의 결과는 바뀌지 않는다 |
 | `peer()` | handshake가 확인한 상대 정보: 기기 ID, 인스턴스 ID, 역할, capability 목록, 전송 종류. 전송 종류는 `TransportKind{Ssh, Tcp, P2p, Memory}`이고 이 쪽에서 본 값이다. SSH 경로의 받는 쪽은 루프백 listener가 받은 소켓이라 `Tcp`이고, 역할 표(아래 "역할")는 `Ssh`·`Tcp`에 같다 |
 | `closer()` | 복제 가능한 `LinkCloser`. 강제 종료와 끝 사유 확정 |
 | `Drop` | 그 링크의 모든 채널(이미 꺼낸 순서 채널의 반쪽 포함)을 양쪽으로 닫고 bulk 자격을 폐기하고, 내부 워커 스레드를 join하고, SSH 터널 참조를 놓는다. 그 터널의 마지막 참조였으면 터널 자식을 끝내고 회수한다(아래 "터널 수명과 재연결") |
@@ -127,6 +128,7 @@ bulk 채널은 전송 구조상 언제나 부모 링크의 dialer가 열고 acce
 | 동작 | 계약 | 참고한 tasty 동작 |
 |---|---|---|
 | 시도 취소 `AttemptCancel` | 연결 시도마다 하나. 시도 중 만든 소켓·스트림과, 아직 다른 채널에 공개하지 않은 SSH 터널·QUIC 연결을 등록한다. `cancel()` 뒤 진행 중인 `connect`·handshake는 정해진 시간 안에 `Cancelled`로 돌아오고 등록된 자원은 닫히고 회수된다. 이미 공개된 터널·연결을 쓰는 시도는 자기 소켓·스트림만 소유한다(아래 "P2P의 닫기 범위"의 "연결 공유의 시작", "터널 수명과 재연결") | `tasty:crates/tasty-remote/src/outbound.rs` `register_socket` |
+| bulk 열기 취소 `Link::open_bulk_with_cancel` | bulk 열기도 이미 공개된 터널·연결 위의 시도라 자기 소켓·스트림만 등록한다. handshake 결과가 나오면 리스너 판정(`explain`)과 프레이밍보다 먼저 그 채널을 시도 취소와 한 순서로 시도에서 뺀다(`Registration::release`). 취소가 먼저면 결과는 handshake의 성공·실패와 관계없이 `Cancelled`이고 채널은 drop 전에 강제 종료된다(P2P는 finish가 아니라 reset). 빼기가 먼저면 결과는 그대로 정해지고 뒤의 취소는 닿지 않는다. 성공 인계를 취소와 한 순서로 정하는 것은 attach·요청 채널의 거는 쪽(`dial_open`)과 받는 쪽 인계(`hand_over`)에 공통이고, 실패까지 판정 앞에서 정하는 순서는 이 메서드에만 있다(`open_bulk`는 돌아올 때까지 등록을 쥔다). 연결 단계에서 취소가 깨우는 범위는 전송마다 다르다. P2P 스트림 열기 대기(상대의 동시 스트림 한도)는 곧 깬다. SSH 터널 로컬 포트로의 루프백 연결은 깨지 않고 끝난 뒤 취소를 본다(유효 `ssh_transport.local_connect_timeout` 이내). 메모리 끝점은 기다리지 않는다. 사용자 정의 `EndpointHandle`은 그 구현이 핸들을 따르는 만큼이다. 시험: `tests/bulk_cancel.rs`, `src/bulk_cancel_tests.rs`, `src/p2p/bulk_cancel_tests.rs`, `a_cancel_ends_a_bulk_openings_wait_for_a_stream`, `a_cancelled_bulk_opening_leaves_the_tunnel_and_skips_the_verdict_wait` | 없음(이 레포에서 더함) |
 | 쓰기 반쪽 닫기 `ChannelWriter::half_close` | 상대가 남은 프레임을 끝까지 읽은 뒤 EOF를 본다. TCP는 `shutdown(Write)`, QUIC는 송신 스트림 `finish` | `tasty:crates/tasty-remote/src/transport.rs` `Shutdown::Write` |
 | 강제 종료 `LinkCloser::force_close(reason)` | 그 링크의 모든 채널을 닫고 막혀 있는 읽기를 깨운다. TCP는 `shutdown(Both)` 뒤 Windows에서 진행 중 I/O 취소까지 한다. P2P는 그 링크의 스트림만 닫는다(아래 "P2P의 닫기 범위") | `tasty:crates/tasty-utils/src/socket_wake.rs` `shutdown_both_and_wake` |
 | 끝 사유 | 사유는 올라가기만 하고 한 번만 확정된다. 먼저 확정한 쪽의 사유가 최종이다. 깨우기는 두 가지로 나눈다. 소켓 I/O 깨우기(`shutdown_and_wake`)는 확정 결과와 관계없이 한다. 소비자에게 끝을 알리는 콜백은 확정에 이긴 쪽만 부른다 | `tasty:crates/tasty-remote/src/transport_end.rs` |
@@ -154,7 +156,7 @@ P2P에서 두 endpoint 사이의 QUIC 연결 하나를 그 위의 모든 링크�
 | 한 스트림의 handshake 거절 ACK | 그 스트림 | 정상 종료 | 같은 연결의 다른 링크·채널 |
 | 요청 채널 닫기 | 그 스트림 | 정상 종료 | 나머지 |
 | 부모 링크의 정상 종료(양쪽이 `half_close`를 마치고 reader가 끝남, 위 "종료 순서") | 그 링크의 순서 스트림과 그 링크를 부모로 연 bulk 스트림 | 순서 스트림은 정상 종료, 진행 중 bulk 스트림은 강제 종료(아래) | 같은 연결의 다른 링크·요청 채널 |
-| `LinkCloser::force_close`, `Link` drop, 시도 취소 | 그 링크(또는 시도)의 스트림 | 강제 종료 | 같은 연결의 다른 링크·요청 채널 |
+| `LinkCloser::force_close`, `Link` drop, 시도 취소(bulk 열기 취소 포함) | 그 링크(또는 시도)의 스트림 | 강제 종료 | 같은 연결의 다른 링크·요청 채널 |
 | 페어링 거절(`not_paired`) | QUIC 연결 전체와 그 위 모든 링크·채널. 종료 코드는 [handshake v2](handshake.md) "QUIC 종료 코드" | `Connection::close` | 없음 |
 | 연결 위 마지막 링크·채널이 닫힘, endpoint 종료 | QUIC 연결(코드 0 `closed`) | 아래 "연결을 닫는 때" | 없음 |
 
@@ -258,7 +260,7 @@ P2P에서 두 endpoint 사이의 QUIC 연결 하나를 그 위의 모든 링크�
 | `tunnel.stderr_drain_poll` | 10 ms | 1 ms ~ 1 s | 그 대기 간격 |
 | `tunnel.stderr_max_line` | 1 KiB | 256 B ~ 64 KiB | 터널 stderr 한 줄을 판정할 때 남기는 길이. 판정할 줄(채널 연결 거절, `ForkAfterAuthentication` 거절)은 짧다. 잘린 줄로는 옵션 거절을 판정하지 않는다 |
 | `tunnel.stderr_relay_buffer` | 64 KiB | 256 B ~ 64 KiB | 터널 stderr에서 앱 stderr로 넘길 바이트가 쓰기를 기다리며 쌓이는 상한. 읽기와 줄 판정은 앱 stderr 쓰기를 기다리지 않는다(쓰기는 따로 도는 스레드가 한다). 앱 stderr가 읽히지 않아 쓰기가 막히면 상한을 넘는 바이트는 버리고, 처음 버릴 때 tracing debug를 남긴다 |
-| `tunnel.verdict_grace` | 500 ms | 0 ms ~ 10 s | 채널이 응답 없이 끊긴 뒤 ssh의 거절 줄을 기다리는 시간. ssh는 거절 줄을 쓰고 로컬 연결을 닫지만, 호출자가 중계 스레드보다 먼저 실패를 볼 수 있다. 판정은 기한 안에 본 수의 증가만 센다. 마지막 잠은 남은 시간으로 잘리고, 기한 직후 한 번 보는 순간에 도착한 줄은 세지 않는다. 기록은 수 하나라 터널이 오래 살아도 크기가 같다 |
+| `tunnel.verdict_grace` | 500 ms | 0 ms ~ 10 s | 채널이 응답 없이 끊긴 뒤 ssh의 거절 줄을 기다리는 시간. ssh는 거절 줄을 쓰고 로컬 연결을 닫지만, 호출자가 중계 스레드보다 먼저 실패를 볼 수 있다. 판정은 기한 안에 본 수의 증가만 센다. 마지막 잠은 남은 시간으로 잘리고, 기한 직후 한 번 보는 순간에 도착한 줄은 세지 않는다. 기록은 수 하나라 터널이 오래 살아도 크기가 같다. 오류가 취소보다 먼저 정해진 `open_bulk_with_cancel`(위 "시도 취소, 닫기, 회수")도 이 대기를 그대로 거친다. 부모 링크가 로컬에서 먼저 닫아 handshake가 `PeerClosed`로 끝난 경우도 같다 |
 | `tunnel.verdict_poll` | 20 ms | 1 ms ~ 1 s | 그 대기 간격 |
 | `backoff.initial` | 500 ms | 1 ms ~ 1 min | `Backoff`의 처음 대기이자 `reset`이 돌아가는 값 |
 | `backoff.multiplier` | 2 | 1 ~ 10 | 단계마다 대기에 곱하는 수 |
