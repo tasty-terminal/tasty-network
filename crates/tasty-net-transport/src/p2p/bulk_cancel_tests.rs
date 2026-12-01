@@ -393,7 +393,25 @@ fn a_cancel_ends_a_bulk_openings_wait_for_a_stream() {
     // `a` may open two streams at a time to `b`: the ordered one and one bulk channel.
     let (held, link, mut parent) =
         Held::start_set(214, &[("quic.max_bidi_streams", Value::Count(2))]);
-    let (mut before, mut before_peer) = open_bulk(&held, &link);
+    // The bulk channel to keep takes the second stream. Its opening runs on a thread of its own
+    // and is waited for within a bound: if no stream is free it would wait without one, and
+    // the endpoints `held` closes as the test fails end that wait.
+    let (mut before, mut before_peer, link) = {
+        let accepting = held.next(|inbound| inbound.handshake(&AttemptCancel::new()));
+        let (opened_tx, opened) = mpsc::channel();
+        std::thread::spawn(move || {
+            let bulk = link.open_bulk_with_cancel(None, &AttemptCancel::new());
+            let _sent = opened_tx.send((bulk, link));
+        });
+        let (bulk, link) = opened
+            .recv_timeout(PATIENCE)
+            .expect("the bulk channel to keep did not open in time");
+        let bulk = bulk.expect("the bulk channel to keep");
+        match accepting.join().expect("acceptor") {
+            Ok(Accepted::Bulk(accepted)) => (bulk, accepted, link),
+            other => panic!("expected a bulk channel: {other:?}"),
+        }
+    };
     let cancel = AttemptCancel::new();
     let (signal_tx, signal) = mpsc::channel();
     let (done_tx, done) = mpsc::channel();
