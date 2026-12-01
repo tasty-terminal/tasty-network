@@ -763,7 +763,7 @@ fn a_cancel_ends_the_wait_for_a_stream() {
 fn a_cancel_ends_a_bulk_openings_wait_for_a_stream() {
     // `a` may open two streams at a time to `b`: the ordered one and one bulk channel.
     let pair = Pair::start_set(
-        94,
+        106,
         Mode::Echo,
         &[("quic.max_bidi_streams", P2pValue::Count(2))],
     );
