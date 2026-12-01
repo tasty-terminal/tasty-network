@@ -782,8 +782,14 @@ fn a_cancel_ends_a_bulk_openings_wait_for_a_stream() {
             let _sent = done_tx.send((result, link));
         });
     }
+    // The opening is in its wait for a stream once its open's wake-up is registered with the
+    // handle (the handle's `Debug` shows the count) and it has not returned: it went past the
+    // check of the handle on entry, so only the wake-up can end it.
+    wait_until("the bulk opening's wait for a stream", || {
+        format!("{cancel:?}").contains("registered: 1")
+    });
     assert!(
-        done.recv_timeout(Duration::from_millis(300)).is_err(),
+        done.try_recv().is_err(),
         "the bulk opening did not wait for a stream"
     );
     cancel.cancel();
