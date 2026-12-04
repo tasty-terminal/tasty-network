@@ -1352,19 +1352,14 @@ fn a_second_bind_on_the_same_key_directory_is_in_use() {
     let w = World::new();
     let s = w.server(1, server_settings());
     let n = w.net.nat(1, NatSpec::eim());
-    let dir = std::env::temp_dir().join(format!(
-        "tasty-net-p2p-key-dir-{}-{}",
-        std::process::id(),
-        line!()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = support::test_dir::TestDir::new("key-dir");
     let pairing = Arc::new(tasty_net_p2p::PairingList::new());
     let config = |key: tasty_net_identity::DeviceKey, host: u8| {
         let port = n.socket(host);
         let mut c = tasty_net_p2p::P2pConfig::new(key, pairing.clone());
         c.enabled = true;
         c.server = Some(s.info);
-        c.key_dir = Some(dir.clone());
+        c.key_dir = Some(dir.path().to_path_buf());
         c.packet_io = Some(Arc::new(support::MockIo(port)));
         c
     };
@@ -1385,8 +1380,21 @@ fn a_second_bind_on_the_same_key_directory_is_in_use() {
     let after = tasty_net_p2p::P2pEndpoint::bind(config(k2, 6)).expect("the lock is free at Off");
     after.close();
     drop(after);
-    let _removed = std::fs::remove_file(dir.join("p2p.lock"));
-    let _removed = std::fs::remove_dir(&dir);
+    // The endpoints go before the key directory: they are declared after it.
+}
+
+#[test]
+fn a_test_dir_goes_when_the_test_panics() {
+    let mut seen = None;
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let dir = support::test_dir::TestDir::new("panic");
+        std::fs::write(dir.join("p2p.lock"), "x").expect("write in the test folder");
+        seen = Some(dir.path().to_path_buf());
+        panic!("on purpose");
+    }));
+    assert!(caught.is_err());
+    let path = seen.expect("the folder was made");
+    assert!(!path.exists(), "{} is left", path.display());
 }
 
 /// The first close of a connection is the one sent and kept: a second close with another
