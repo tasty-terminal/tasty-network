@@ -97,9 +97,9 @@ mod tests {
                 }
             }
         }
-        // The scan sees the events: there are thirty-three (one in this file, two in
-        // cancel.rs, six in discovery.rs, five in exec.rs, one in output.rs, six in sftp.rs,
-        // one in spawn.rs, six in tunnel.rs, one in ../cancel.rs, four in ../discovery.rs).
-        assert!(events >= 33, "{events} events found");
+        // The scan sees the events: there are thirty (one in this file, two in cancel.rs, four
+        // in discovery.rs, five in exec.rs, one in output.rs, six in sftp.rs, one in spawn.rs,
+        // five in tunnel.rs, one in ../cancel.rs, four in ../discovery.rs).
+        assert!(events >= 30, "{events} events found");
     }
 }

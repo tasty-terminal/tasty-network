@@ -902,9 +902,10 @@ mod tests {
     /// tunnel), anything else appends its arguments to a log and prints a port. An `old` one
     /// refuses `SessionType` as OpenSSH 8.6 does (its check runs `-G -F none`).
     struct FakeSsh {
-        dir: PathBuf,
         script: PathBuf,
         log: PathBuf,
+        /// Holds the script and the log; both go with it.
+        _dir: crate::test_helper::TestDir,
     }
 
     impl FakeSsh {
@@ -913,14 +914,7 @@ mod tests {
         }
 
         fn with_check(name: &str, tunnel_user: &str, old: bool) -> Self {
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            static SEQ: AtomicUsize = AtomicUsize::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "tasty-net-ssh-connector-{}-{}-{name}",
-                std::process::id(),
-                SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir_all(&dir).expect("dir");
+            let dir = crate::test_helper::TestDir::new(&format!("connector-{name}"));
             let script = dir.join("ssh");
             let log = dir.join("args.log");
             let check = if old {
@@ -934,7 +928,11 @@ mod tests {
                 log = log.display()
             );
             write_executable(&script, &body);
-            Self { dir, script, log }
+            Self {
+                script,
+                log,
+                _dir: dir,
+            }
         }
 
         fn launcher(&self) -> SshLauncher {
@@ -943,14 +941,6 @@ mod tests {
 
         fn logged(&self) -> String {
             std::fs::read_to_string(&self.log).unwrap_or_default()
-        }
-    }
-
-    impl Drop for FakeSsh {
-        fn drop(&mut self) {
-            if let Err(e) = std::fs::remove_dir_all(&self.dir) {
-                eprintln!("could not remove the test folder: {e}");
-            }
         }
     }
 

@@ -56,21 +56,15 @@ enum Probe {
     Refuses,
 }
 
+/// A fake `ssh` in a folder of its own, which goes with it.
 struct FakeSsh {
-    dir: PathBuf,
+    dir: crate::test_helper::TestDir,
     script: PathBuf,
 }
 
 impl FakeSsh {
-    fn dir(name: &str) -> PathBuf {
-        static SEQ: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "tasty-net-ssh-exec-{}-{}-{name}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).expect("dir");
-        dir
+    fn dir(name: &str) -> crate::test_helper::TestDir {
+        crate::test_helper::TestDir::new(&format!("exec-{name}"))
     }
 
     #[cfg(unix)]
@@ -122,7 +116,7 @@ impl FakeSsh {
              if \"%command%\"==\"type-err\" (type \"%{FAKE_DIR}%\\payload\" 1>&2 & exit /b 0)\r\n\
              \"{exe}\" {FAKE_ENTRY} --exact --nocapture --test-threads=1 -- %*\r\n\
              exit /b %ERRORLEVEL%\r\n",
-            dir = literal(&dir),
+            dir = literal(dir.path()),
             exe = literal(&exe),
         );
         std::fs::write(&script, body).expect("the fake");
@@ -160,14 +154,6 @@ impl FakeSsh {
     /// A launcher of the fake with the default settings, for [`super::exec_with`].
     fn launcher(&self) -> SshLauncher {
         SshLauncher::new(&self.script)
-    }
-}
-
-impl Drop for FakeSsh {
-    fn drop(&mut self) {
-        if let Err(e) = std::fs::remove_dir_all(&self.dir) {
-            eprintln!("could not remove the test folder: {e}");
-        }
     }
 }
 

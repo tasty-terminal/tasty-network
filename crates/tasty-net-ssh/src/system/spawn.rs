@@ -481,13 +481,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_session_type_check_is_kept_per_program_path() {
-        static SEQ: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "tasty-net-ssh-session-type-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).expect("dir");
+        let dir = crate::test_helper::TestDir::new("session-type");
         let budget = std::time::Duration::from_secs(20);
         let (old, old_log) = checked_ssh(
             &dir,
@@ -523,9 +517,6 @@ mod tests {
         let late = SshLauncher::new(&new);
         assert!(late.knows_session_type(std::time::Duration::ZERO));
         assert_eq!(checks(&new_log).len(), 1);
-        if let Err(e) = std::fs::remove_dir_all(&dir) {
-            eprintln!("could not remove the test folder: {e}");
-        }
     }
 
     #[test]
@@ -555,13 +546,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_long_check_output_past_the_record_limit_still_knows_and_is_kept() {
-        static SEQ: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "tasty-net-ssh-session-type-long-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).expect("dir");
+        let dir = crate::test_helper::TestDir::new("session-type-long");
         let mut settings = crate::SshSettings::new();
         settings
             .set(
@@ -580,9 +565,6 @@ mod tests {
         assert!(launcher.knows_session_type(budget));
         assert!(launcher.knows_session_type(budget));
         assert_eq!(checks(&log).len(), 1, "the check ran again");
-        if let Err(e) = std::fs::remove_dir_all(&dir) {
-            eprintln!("could not remove the test folder: {e}");
-        }
     }
 
     /// The refusal is looked for in stderr as read, not in the detail: under the smallest
@@ -591,13 +573,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_refusal_past_the_detail_limit_still_does_not_know_and_is_kept() {
-        static SEQ: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "tasty-net-ssh-session-type-detail-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).expect("dir");
+        let dir = crate::test_helper::TestDir::new("session-type-detail");
         let mut settings = crate::SshSettings::new();
         settings
             .set(
@@ -616,9 +592,6 @@ mod tests {
         assert!(!launcher.knows_session_type(budget));
         assert!(!launcher.knows_session_type(budget));
         assert_eq!(checks(&log).len(), 1, "the check ran again");
-        if let Err(e) = std::fs::remove_dir_all(&dir) {
-            eprintln!("could not remove the test folder: {e}");
-        }
     }
 
     /// Whether `cmd` leaves the inherited descriptor state out of the child's environment.

@@ -605,8 +605,9 @@ pub(crate) fn write_test_script(path: &std::path::Path, script: &str) {
 #[cfg(all(test, feature = "system-ssh"))]
 pub(crate) mod test_helper {
     use std::io::Write;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     /// The variable that holds the helper's mode, for a fake that runs the helper itself.
@@ -717,23 +718,116 @@ pub(crate) mod test_helper {
         }
     }
 
+    /// Number in the next [`TestDir`] name.
+    static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+    /// Names tried before giving up when every one is already taken.
+    const DIR_TRIES: usize = 1000;
+
+    /// A new empty folder under the system temporary folder, made by this run, that goes on
+    /// drop, also when the test fails or panics.
+    ///
+    /// Its name is `tasty-net-ssh-<name>-<pid>-<n>`. A name that is already there is left alone
+    /// (it may belong to another run) and the next number is tried. A fake keeps its files in
+    /// one, so a write that fails removes only this run's folder.
+    pub(crate) struct TestDir {
+        path: PathBuf,
+    }
+
+    impl TestDir {
+        pub(crate) fn new(name: &str) -> TestDir {
+            let mut last = None;
+            for _ in 0..DIR_TRIES {
+                let path = std::env::temp_dir().join(format!(
+                    "tasty-net-ssh-{name}-{}-{}",
+                    std::process::id(),
+                    NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+                ));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => return TestDir { path },
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        last = Some((path, e));
+                    }
+                    Err(e) => panic!("make the test folder {}: {e}", path.display()),
+                }
+            }
+            match last {
+                Some((path, e)) => panic!("make the test folder {}: {e}", path.display()),
+                None => panic!("no test folder name was tried"),
+            }
+        }
+
+        pub(crate) fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl std::ops::Deref for TestDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl AsRef<Path> for TestDir {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TestDir {
+        /// A removal that fails fails the test; while the test is already panicking it is only
+        /// written to stderr (a second panic would abort).
+        fn drop(&mut self) {
+            match std::fs::remove_dir_all(&self.path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) if std::thread::panicking() => {
+                    eprintln!(
+                        "could not remove the test folder {}: {e}",
+                        self.path.display()
+                    );
+                }
+                Err(e) => panic!(
+                    "could not remove the test folder {}: {e}",
+                    self.path.display()
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn a_test_dir_goes_when_the_test_panics() {
+        let mut seen = None;
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let dir = TestDir::new("panic");
+            std::fs::write(dir.join("file"), "x").expect("write in the test folder");
+            seen = Some(dir.path().to_path_buf());
+            panic!("on purpose");
+        }));
+        assert!(caught.is_err());
+        let path = seen.expect("the folder was made");
+        assert!(!path.exists(), "{} is left", path.display());
+    }
+
     /// The grandchild an `orphan` helper leaves behind. [`Orphan::end`] (or drop) kills it by the
     /// PID the helper wrote and waits until it is gone, so no test leaves a process behind.
     pub(crate) struct Orphan {
         pid_file: PathBuf,
         ended: bool,
+        /// Holds the PID file and the names its writers use on the way; it goes after the
+        /// grandchild is ended (fields drop after [`Orphan`]'s own drop).
+        _dir: TestDir,
     }
 
     impl Orphan {
         pub(crate) fn new(name: &str) -> Self {
-            let pid_file = std::env::temp_dir().join(format!(
-                "tasty-net-ssh-orphan-{}-{name}.pid",
-                std::process::id()
-            ));
-            let _stale = std::fs::remove_file(&pid_file);
+            let dir = TestDir::new(&format!("orphan-{name}"));
             Self {
-                pid_file,
+                pid_file: dir.join("orphan.pid"),
                 ended: false,
+                _dir: dir,
             }
         }
 

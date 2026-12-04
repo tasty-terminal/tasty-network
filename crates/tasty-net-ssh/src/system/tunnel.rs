@@ -805,33 +805,22 @@ mod tests {
         const FREE_PORT_POLL: Duration = Duration::from_millis(5);
         const FORWARDER_TEST: &str = "system::tunnel::tests::fake::fake_ssh_forwarder_entry";
 
-        struct Script(PathBuf);
+        /// A fake `ssh` script in a folder of its own, which goes with it.
+        struct Script {
+            path: PathBuf,
+            _dir: crate::test_helper::TestDir,
+        }
 
         impl Script {
             fn new(name: &str, body: &str) -> Self {
-                static SEQ: AtomicUsize = AtomicUsize::new(0);
-                let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-                let path = std::env::temp_dir().join(format!(
-                    "tasty-net-ssh-tunnel-{}-{seq}-{name}",
-                    std::process::id()
-                ));
+                let dir = crate::test_helper::TestDir::new(&format!("tunnel-{name}"));
+                let path = dir.join("ssh");
                 crate::write_test_script(&path, body);
-                Self(path)
+                Self { path, _dir: dir }
             }
 
             fn path(&self) -> &Path {
-                &self.0
-            }
-        }
-
-        impl Drop for Script {
-            fn drop(&mut self) {
-                if let Err(e) = std::fs::remove_file(&self.0) {
-                    tracing::warn!(
-                        target: "tasty_net_ssh::tunnel::tests::fake",
-                        "fake ssh cleanup failed: {e}",
-                    );
-                }
+                &self.path
             }
         }
 
@@ -1412,14 +1401,11 @@ mod tests {
         /// exit by the deadline is killed and reaped and fails it too.
         #[test]
         fn a_port_someone_else_keeps_fails_the_fake_ssh_after_it_is_let_go() {
+            // First, so it goes last: the files below are removed before their folder.
+            let dir = crate::test_helper::TestDir::new("tunnel-let-go");
             let _ports = ports_to_myself();
-            let dir = std::env::temp_dir();
-            let id = std::process::id();
-            let gate = dir.join(format!("tasty-net-ssh-tunnel-{id}-let-go-gate"));
-            let mark = dir.join(format!("tasty-net-ssh-tunnel-{id}-let-go-bind"));
-            for stale in [&gate, &mark] {
-                remove_if_there(stale).expect("remove a stale file");
-            }
+            let gate = dir.join("let-go-gate");
+            let mark = dir.join("let-go-bind");
             let fake = forwarder();
             let (hook, taken) = port_taking_hook();
             let (holder, local) = reserve_local_port().expect("port");
@@ -1666,13 +1652,11 @@ mod tests {
         /// The second channel is seen to reach the new listener before that listener closes it.
         #[test]
         fn an_empty_remote_port_is_judged_absent_for_that_channel_only() {
+            // First, so it goes last: the files below are removed before their folder.
+            let dir = crate::test_helper::TestDir::new("tunnel-absent-remote");
             let _ports = ports_to_myself();
             let fake = forwarder();
-            let redirect = std::env::temp_dir().join(format!(
-                "tasty-net-ssh-tunnel-{}-absent-remote",
-                std::process::id()
-            ));
-            remove_if_there(&redirect).expect("remove a stale file");
+            let redirect = dir.join("absent-remote");
             let _remove = RemoveOnDrop(redirect.clone());
             let named = redirect.clone();
             let hook = SpawnHook::new(move |mut cmd| {

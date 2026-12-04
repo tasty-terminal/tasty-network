@@ -381,7 +381,6 @@ fn a_write_to_the_child_is_done_once_it_was_written() {
 #[cfg(unix)]
 mod scripted {
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     use super::*;
@@ -390,31 +389,18 @@ mod scripted {
 
     /// A fake `ssh` in a folder of its own, which goes with it.
     struct Scripted {
-        dir: PathBuf,
+        /// The folder; it goes with the fake.
+        _dir: crate::test_helper::TestDir,
         /// The program.
         script: PathBuf,
         /// Where the program wrote the path after `-E`.
         record: PathBuf,
     }
 
-    impl Drop for Scripted {
-        fn drop(&mut self) {
-            if let Err(e) = std::fs::remove_dir_all(&self.dir) {
-                eprintln!("could not remove the test folder: {e}");
-            }
-        }
-    }
-
     /// A fake `ssh`: `-G` (the session type check) succeeds; otherwise it writes the path after
     /// `-E` to `<dir>/<name>.log-path` and runs `body`, where `$log` is that path.
     fn fake_ssh(name: &str, body: &str) -> Scripted {
-        static SEQ: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "tasty-net-ssh-sftp-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_helper::TestDir::new("sftp");
         let script = dir.join(name);
         let record = dir.join(format!("{name}.log-path"));
         let text = format!(
@@ -428,7 +414,7 @@ mod scripted {
         );
         crate::write_test_script(&script, &text);
         Scripted {
-            dir,
+            _dir: dir,
             script,
             record,
         }
@@ -885,20 +871,14 @@ mod both {
     /// it writes the path after `-E` to `log-path` in its folder and runs the body for this
     /// system, where the folder is `$FAKE` (Unix) or `%FAKE%` (Windows).
     struct Fake {
-        dir: PathBuf,
+        /// The folder; it goes with the fake.
+        dir: crate::test_helper::TestDir,
         program: PathBuf,
     }
 
     impl Fake {
-        fn dir(name: &str) -> PathBuf {
-            static SEQ: AtomicUsize = AtomicUsize::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "tasty-net-ssh-sftp-both-{}-{}-{name}",
-                std::process::id(),
-                SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
-            dir
+        fn dir(name: &str) -> crate::test_helper::TestDir {
+            crate::test_helper::TestDir::new(&format!("sftp-both-{name}"))
         }
 
         #[cfg(unix)]
@@ -969,14 +949,6 @@ mod both {
             let log = PathBuf::from(text.trim());
             assert!(log.starts_with(std::env::temp_dir()), "{log:?}");
             comes(|| !log.exists())
-        }
-    }
-
-    impl Drop for Fake {
-        fn drop(&mut self) {
-            if let Err(e) = std::fs::remove_dir_all(&self.dir) {
-                eprintln!("could not remove the test folder: {e}");
-            }
         }
     }
 

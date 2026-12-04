@@ -2113,6 +2113,8 @@ mod tests {
         struct FakeSsh {
             script: PathBuf,
             log: PathBuf,
+            /// Holds the script and the log; both go with it.
+            _dir: crate::test_helper::TestDir,
         }
 
         impl FakeSsh {
@@ -2121,13 +2123,9 @@ mod tests {
             /// command. Both can read the remote command as `$tail`. The `SessionType` check
             /// (`-G`) succeeds and is not logged.
             fn new(name: &str, on_port: &str, on_file: &str) -> Self {
-                static SEQ: AtomicUsize = AtomicUsize::new(0);
-                let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-                let base = std::env::temp_dir().join(format!(
-                    "tasty-net-ssh-fake-{}-{seq}-{name}",
-                    std::process::id()
-                ));
-                let log = base.with_extension("log");
+                let dir = crate::test_helper::TestDir::new(&format!("fake-{name}"));
+                let base = dir.join("ssh");
+                let log = dir.join("calls.log");
                 let script = format!(
                     "#!/bin/sh\ncase \" $* \" in *\" -G \"*) exit 0;; esac\n\
                      while [ $# -gt 0 ]; do a=\"$1\"; shift; [ \"$a\" = fake-host ] && break; done\n\
@@ -2137,7 +2135,11 @@ mod tests {
                     log.display()
                 );
                 crate::write_test_script(&base, &script);
-                Self { script: base, log }
+                Self {
+                    script: base,
+                    log,
+                    _dir: dir,
+                }
             }
 
             fn launcher(&self) -> SshLauncher {
@@ -2151,21 +2153,6 @@ mod tests {
                     .lines()
                     .map(str::to_string)
                     .collect()
-            }
-        }
-
-        impl Drop for FakeSsh {
-            fn drop(&mut self) {
-                for p in [&self.script, &self.log] {
-                    if let Err(e) = std::fs::remove_file(p)
-                        && e.kind() != std::io::ErrorKind::NotFound
-                    {
-                        tracing::warn!(
-                            target: "tasty_net_ssh::discovery::tests::fake_ssh",
-                            "fake ssh cleanup failed: {e}",
-                        );
-                    }
-                }
             }
         }
 
@@ -2434,9 +2421,8 @@ mod tests {
         /// A remote shell reads a quoted explicit path with a space as one path.
         #[test]
         fn an_explicit_path_with_a_space_reaches_the_remote_shell_as_one_path() {
-            let dir =
-                std::env::temp_dir().join(format!("tasty-net-ssh-quoted {}", std::process::id()));
-            std::fs::create_dir_all(&dir).expect("dir");
+            // The folder name has a space.
+            let dir = crate::test_helper::TestDir::new("quoted ");
             let file = dir.join("net.port");
             std::fs::write(&file, "45127\n").expect("record");
             // The fake runs the remote command line with sh, as sshd hands it to the shell.
@@ -2445,12 +2431,6 @@ mod tests {
             c.explicit_port_file = Some(file.display().to_string());
             let found =
                 discover_remote_port(&fake.launcher(), &target(), PortMode::Auto, &c, decode_port);
-            if let Err(e) = std::fs::remove_dir_all(&dir) {
-                tracing::warn!(
-                    target: "tasty_net_ssh::discovery::tests::fake_ssh",
-                    "quoted test cleanup failed: {e}",
-                );
-            }
             assert_eq!(found.expect("cat reads the quoted path"), 45127);
             assert_eq!(fake.calls(), [format!("cat '{}'", file.display())]);
         }
