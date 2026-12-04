@@ -5,7 +5,13 @@
 #                                   + no-process-spawn + lint + test + transport-no-ssh + transport-no-p2p
 #   scripts/check.sh fmt            cargo fmt --all --check
 #   scripts/check.sh lint           cargo clippy (workspace, 모든 target, -D warnings)
-#   scripts/check.sh test [ARGS]    cargo test --workspace. ARGS는 cargo test에 그대로 넘긴다
+#   scripts/check.sh test [ARGS]    cargo test --workspace. ARGS는 cargo test에 그대로 넘긴다. cargo 시험 단계(test·
+#                                   cargo-test·transport-no-ssh·transport-no-p2p)는 모두 시험 임시 폴더 검사
+#                                   (scripts/check-test-tmpdir.sh)의 자체 시험 뒤 cargo test를 실행마다 새 전용
+#                                   임시 폴더에서 돌리고, 시험이 그 폴더에 항목을 남기면 이름을 찍고 실패한다
+#   scripts/check.sh cargo-test [ARGS]
+#                                   cargo test --locked ARGS(--workspace를 붙이지 않는다. 크레이트·feature를 고른
+#                                   시험을 같은 임시 폴더 검사로 돌린다)
 #   scripts/check.sh check          cargo check --workspace --all-targets
 #   scripts/check.sh transport-no-ssh
 #                                   그래프 판정 자체 시험 뒤 tasty-net-transport를 SSH 없이(--no-default-features)
@@ -45,7 +51,7 @@
 # 의존을 해석하는 cargo 명령(clippy·test·check·tree·doc·metadata·deny)은 --locked라 Cargo.lock을 바꾸지 않는다.
 # cargo fmt는 의존을 해석하지 않아 --locked가 없다.
 # Linux·macOS의 bash와 Windows의 Git Bash에서 돈다.
-# fmt·lint·test·check·all은 이 clone에서 .githooks가 돌지 않으면 stderr에 경고한다.
+# fmt·lint·test·cargo-test·check·all은 이 clone에서 .githooks가 돌지 않으면 stderr에 경고한다.
 set -euo pipefail
 # cd가 CDPATH로 폴더를 찾으면 다른 폴더로 갈 수 있고 그 경로를 stdout에 찍는다($(cd … && pwd)의 값은
 # 두 줄이 된다). 이 스크립트의 cd는 모두 주어진 경로 그대로 간다.
@@ -54,7 +60,7 @@ unset CDPATH
 cd "$(dirname "$0")/.."
 
 # 임시 경로 정리. 만든 경로는 곧바로 CLEANUP_PATHS에 넣고 EXIT trap이 지운다. INT·TERM·HUP·PIPE trap은 bash가
-# 전경 자식(cargo 등)이 끝난 뒤에 처리하므로, 이 스크립트 하나에만 신호가 와도
+# 전경 자식(시험 임시 폴더 검사 도우미와 그 cargo 등)이 끝난 뒤에 처리하므로, 이 스크립트 하나에만 신호가 와도
 # 자식이 정리를 마친 뒤 128+n으로 끝난다(all의 다음 단계는 돌지 않는다). 경로를 만들어 목록에 넣는 동안(등록
 # 구간) 온 신호는 기록만 하고 구간을 닫을 때 끝낸다. 진입할 때 이미 무시 중인 신호는 bash가 다시 잡지 못한다.
 # PIPE는 출력을 받는 쪽이 먼저 사라진 뒤(연결 끊김 등) bash가 자식이 신호로 끝났다는 줄을 쓰다가 받는다.
@@ -102,7 +108,18 @@ run() {
 
 cmd_fmt() { run cargo fmt --all --check; }
 cmd_lint() { run cargo clippy --workspace --all-targets --locked -- -D warnings; }
-cmd_test() { run cargo test --workspace --locked "$@"; }
+# cargo test를 시험 임시 폴더 검사(scripts/check-test-tmpdir.sh) 안에서 돌린다. 그 검사의 자체 시험은 한
+# 실행에서 한 번만 돌리고, 셸이 넘긴 임시 폴더를 Rust 시험이 실제로 쓰는지 보는 probe 사례를 켠다.
+TEST_TMPDIR_SELF_TESTED=0
+cargo_test() {
+    if [[ $TEST_TMPDIR_SELF_TESTED -eq 0 ]]; then
+        run env CHECK_TEST_TMPDIR_PROBE=1 bash scripts/check-test-tmpdir.sh --self-test
+        TEST_TMPDIR_SELF_TESTED=1
+    fi
+    run bash scripts/check-test-tmpdir.sh cargo test --locked "$@"
+}
+cmd_test() { cargo_test --workspace "$@"; }
+cmd_cargo_test() { cargo_test "$@"; }
 cmd_check() { run cargo check --workspace --all-targets --locked; }
 cmd_shell() {
     run bash scripts/check-shell-assets.sh --self-test
@@ -197,7 +214,7 @@ cmd_transport_no_ssh() {
     transport_graph_verdict
     echo "transport --no-default-features 그래프에 tasty-net-ssh 없음(대조: 기본 feature에는 있음)" >&2
     run cargo clippy --locked -p tasty-net-transport --no-default-features --all-targets -- -D warnings
-    run cargo test --locked -p tasty-net-transport --no-default-features
+    cargo_test -p tasty-net-transport --no-default-features
     # SSH 없는 문서도 남는 항목의 링크가 모두 풀린다(조건부 항목을 무조건 링크하지 않는다).
     RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" \
         run cargo doc --locked -p tasty-net-transport --no-default-features --no-deps
@@ -356,7 +373,7 @@ cmd_transport_no_p2p() {
     echo "transport 기본·--no-default-features 그래프에 P2P 묶음·tokio 없음, embedded-ssh 그래프에 P2P 묶음 없음," \
         "기본 tracing에 log feature 없음(대조: --features p2p에는 있음)" >&2
     run cargo clippy --locked -p tasty-net-transport --all-targets -- -D warnings
-    run cargo test --locked -p tasty-net-transport
+    cargo_test -p tasty-net-transport
     run cargo clippy --locked -p tasty-net-transport --no-default-features --features p2p --all-targets -- -D warnings
     # p2p가 꺼진 문서도, p2p만 켠 문서도 남는 항목의 링크가 모두 풀린다.
     RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" \
@@ -637,7 +654,7 @@ sub="${1:-all}"
 
 case "$sub" in
     # || 목록 안에서는 함수 안의 errexit가 꺼지므로 경고 출력 실패가 실행을 멈추지 않는다.
-    all | fmt | lint | test | check) ( warn_hooks ) || true ;;
+    all | fmt | lint | test | cargo-test | check) ( warn_hooks ) || true ;;
 esac
 
 case "$sub" in
@@ -656,6 +673,7 @@ case "$sub" in
     fmt) cmd_fmt ;;
     lint) cmd_lint ;;
     test) cmd_test "$@" ;;
+    cargo-test) cmd_cargo_test "$@" ;;
     check) cmd_check ;;
     transport-no-ssh) cmd_transport_no_ssh ;;
     transport-no-p2p) cmd_transport_no_p2p ;;
@@ -670,7 +688,7 @@ case "$sub" in
     ffi-bindgen) cmd_ffi_bindgen ;;
     ffi-swift) cmd_ffi_swift ;;
     -h | --help | help)
-        sed -n '2,47p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,54p' "$0" | sed 's/^# \{0,1\}//'
         ;;
     *)
         echo "모르는 단계: $sub (scripts/check.sh help)" >&2

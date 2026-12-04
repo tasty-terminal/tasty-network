@@ -22,7 +22,8 @@
 | `bash scripts/check.sh` | fmt, shellcheck, no-tasty-deps, p2p-isolation, no-hidden-constants, no-process-spawn, clippy, test, transport-no-ssh, transport-no-p2p |
 | `bash scripts/check.sh fmt` | `cargo fmt --all --check` |
 | `bash scripts/check.sh lint` | `cargo clippy --workspace --all-targets --locked -- -D warnings` |
-| `bash scripts/check.sh test` | `cargo test --workspace --locked` |
+| `bash scripts/check.sh test` | `cargo test --workspace --locked`. cargo 시험 단계(`test`·`cargo-test`·`transport-no-*`)는 모두 시험 임시 폴더 검사(`scripts/check-test-tmpdir.sh`, 자체 시험 포함)를 거쳐 실행마다 새 전용 임시 폴더에서 돌고, 시험이 거기 항목을 남기면 이름을 찍고 실패한다 |
+| `bash scripts/check.sh cargo-test [ARGS]` | `cargo test --locked ARGS`(`--workspace` 없음)를 같은 임시 폴더 검사로 돌린다. CI의 크레이트·feature 지정 시험 단계가 부른다 |
 | `bash scripts/check.sh transport-no-ssh` | (판정 자체 시험 포함) `tasty-net-transport`를 `--no-default-features`(SSH 없음)로 clippy·test·doc(깨진 문서 링크는 실패)하고, 그 `cargo tree`에 `tasty-net-ssh`가 없는지 확인(기본 feature 그래프와 대조) |
 | `bash scripts/check.sh transport-no-p2p` | (판정 자체 시험 포함) `p2p`가 꺼진 `tasty-net-transport`의 일반 의존 그래프에 `tasty-net-p2p`·quinn·rustls 등(내장 SSH가 없으면 tokio도)과 tracing의 `log` feature가 없는지 확인(`--features p2p` 그래프와 대조)하고, 기본 조합의 clippy·test·doc과 `--no-default-features --features p2p`의 clippy·doc을 돌린다 |
 | `bash scripts/check.sh p2p-isolation` | P2P 크레이트의 workspace 안 의존 범위(자체 시험 포함) |
