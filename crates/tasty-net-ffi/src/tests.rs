@@ -1934,22 +1934,70 @@ fn the_close_words_of_a_peer_are_masked_in_a_channel_failure() {
 
 static DIRS: AtomicU64 = AtomicU64::new(0);
 
-/// A new directory under the system temporary directory, removed on drop.
+/// Names tried before giving up when every one is already taken.
+const DIR_TRIES: usize = 1000;
+
+/// A new empty directory under the system temporary directory, made by this run, removed on
+/// drop, also when the test fails or panics.
+///
+/// Its name is `tasty-net-ffi-test-<pid>-<n>`. A name that is already there is left alone (it
+/// may belong to another run) and the next number is tried. The device key goes in `keys`
+/// under it, which the setup makes.
 pub(crate) struct TempDir(pub(crate) std::path::PathBuf);
 
 impl TempDir {
     pub(crate) fn new() -> Self {
-        let n = DIRS.fetch_add(1, Ordering::SeqCst);
-        let path =
-            std::env::temp_dir().join(format!("tasty-net-ffi-test-{}-{n}", std::process::id()));
-        Self(path)
+        let mut last = None;
+        for _ in 0..DIR_TRIES {
+            let n = DIRS.fetch_add(1, Ordering::SeqCst);
+            let path =
+                std::env::temp_dir().join(format!("tasty-net-ffi-test-{}-{n}", std::process::id()));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last = Some((path, e)),
+                Err(e) => panic!("make the test directory {}: {e}", path.display()),
+            }
+        }
+        match last {
+            Some((path, e)) => panic!("make the test directory {}: {e}", path.display()),
+            None => panic!("no test directory name was tried"),
+        }
     }
 }
 
 impl Drop for TempDir {
+    /// A removal that fails fails the test; while the test is already panicking it is only
+    /// written to stderr (a second panic would abort).
     fn drop(&mut self) {
-        let _removed = std::fs::remove_dir_all(&self.0);
+        match std::fs::remove_dir_all(&self.0) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) if std::thread::panicking() => {
+                eprintln!(
+                    "could not remove the test directory {}: {e}",
+                    self.0.display()
+                );
+            }
+            Err(e) => panic!(
+                "could not remove the test directory {}: {e}",
+                self.0.display()
+            ),
+        }
     }
+}
+
+#[test]
+fn a_test_dir_goes_when_the_test_panics() {
+    let mut seen = None;
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let dir = TempDir::new();
+        std::fs::write(dir.0.join("file"), "x").expect("write in the test directory");
+        seen = Some(dir.0.clone());
+        panic!("on purpose");
+    }));
+    assert!(caught.is_err());
+    let path = seen.expect("the directory was made");
+    assert!(!path.exists(), "{} is left", path.display());
 }
 
 pub(crate) fn config(dir: &TempDir) -> TastyNetConfig {

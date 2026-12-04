@@ -170,7 +170,8 @@ fn the_query_through_tasty_net_reads_without_connecting() {
         net.ssh_inspect(Some("none".to_string()), SshPurposeInput::Sftp),
         Err(SshTargetFailure::UnknownSshTarget { alias }) if alias == "none"
     ));
-    let without = TastyNet::new(config(&TempDir::new()), None).expect("new");
+    let without_dir = TempDir::new();
+    let without = TastyNet::new(config(&without_dir), None).expect("new");
     assert!(matches!(
         without.ssh_inspect(None, SshPurposeInput::Discovery),
         Err(SshTargetFailure::NoSshSetup)
