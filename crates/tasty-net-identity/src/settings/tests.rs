@@ -220,6 +220,16 @@ fn the_retry_settings_apply_to_a_new_directory() {
     let root = tempfile::tempdir().unwrap();
     let parent = root.path().join("parent");
     std::fs::create_dir(&parent).unwrap();
+    /// Sets the parent back to 0700 when it goes, so a failure before the end still leaves a
+    /// directory the temporary directory can remove. Declared after it, it goes first.
+    struct RestoreMode(std::path::PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _restored =
+                std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let _restore = RestoreMode(parent.clone());
     std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o500)).unwrap();
     if std::fs::create_dir(parent.join("probe")).is_ok() {
         // Running with privileges that bypass the mode; the case cannot be made here.

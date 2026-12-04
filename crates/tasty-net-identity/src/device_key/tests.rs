@@ -756,8 +756,21 @@ mod dir_sync {
 #[cfg(unix)]
 mod unix {
     use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::PathBuf;
 
     use super::*;
+
+    /// Sets the directory back to 0700 when it goes, so a test that took the owner's read or
+    /// write bits away and then fails before it set them back still leaves a directory its
+    /// temporary directory can remove. Declared after that temporary directory, it goes first.
+    /// Errors are ignored: the directory may not exist.
+    struct RestoreMode(PathBuf);
+
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _restored = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
 
     fn mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().permissions().mode() & 0o7777
@@ -789,6 +802,7 @@ mod unix {
 
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("a").join("keys");
+        let _restore = RestoreMode(dir.clone());
         let inner = Rc::new(Cell::new(None));
         {
             let (dir, inner) = (dir.clone(), Rc::clone(&inner));
@@ -812,11 +826,13 @@ mod unix {
     #[test]
     fn an_existing_directory_gets_the_missing_owner_bits_only_when_it_is_otherwise_private() {
         let dir = tempfile::tempdir().unwrap();
+        let _restore_dir = RestoreMode(dir.path().to_path_buf());
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
         DeviceKey::load_or_create(dir.path()).unwrap();
         assert_eq!(mode(dir.path()), 0o700);
 
         let wide = tempfile::tempdir().unwrap();
+        let _restore_wide = RestoreMode(wide.path().to_path_buf());
         fs::set_permissions(wide.path(), fs::Permissions::from_mode(0o555)).unwrap();
         let narrowed = secret_file::prepare_dir(wide.path(), &IdentitySettings::default());
         // Restore the owner bits so the temporary directory can be removed.
@@ -878,6 +894,7 @@ mod unix {
         }
         let dir = root.path().join("keys");
         fs::create_dir(&dir).unwrap();
+        let _restore = RestoreMode(dir.clone());
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
         {
             let dir = dir.clone();
@@ -994,6 +1011,7 @@ mod unix {
             (0o333, ErrorKind::PermissionDenied),
         ] {
             let dir = root.path().join(format!("keys-{changed:o}"));
+            let _restore = RestoreMode(dir.clone());
             {
                 let dir = dir.clone();
                 fault::after_mkdir(&dir.clone(), move || {
