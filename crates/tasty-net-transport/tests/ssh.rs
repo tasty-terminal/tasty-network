@@ -73,6 +73,8 @@ struct FakeSsh {
     pids: Arc<Mutex<Vec<u32>>>,
     /// The preparing and go files of a gated fake.
     gate: Option<(PathBuf, PathBuf)>,
+    /// Holds every file above; it goes with the fake.
+    _dir: TestDir,
     /// Held for the life of the fake (a test), declared last so it is released after the
     /// fake's files are gone. A new tunnel's local port is reserved and released before ssh
     /// binds it, so two tests starting tunnels at once can meet on one port: one test's
@@ -103,17 +105,12 @@ impl FakeSsh {
 
     fn build(name: &str, gated: bool) -> Self {
         let one_at_a_time = one_at_a_time();
-        static SEQ: AtomicUsize = AtomicUsize::new(0);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let base = std::env::temp_dir().join(format!(
-            "tasty-net-transport-fake-ssh-{}-{seq}-{name}",
-            std::process::id()
-        ));
-        let script = base.with_extension("sh");
-        let record = base.with_extension("record");
-        let tunnels = base.with_extension("tunnels");
-        let user = base.with_extension("user");
-        let gate = gated.then(|| (base.with_extension("preparing"), base.with_extension("go")));
+        let dir = TestDir::new(&format!("fake-ssh-{name}"));
+        let script = dir.join("ssh.sh");
+        let record = dir.join("record");
+        let tunnels = dir.join("tunnels");
+        let user = dir.join("user");
+        let gate = gated.then(|| (dir.join("preparing"), dir.join("go")));
         let (preparing, go) = match &gate {
             Some((preparing, go)) => (preparing.display().to_string(), go.display().to_string()),
             None => (String::new(), String::new()),
@@ -145,6 +142,7 @@ impl FakeSsh {
             user,
             pids: Arc::new(Mutex::new(Vec::new())),
             gate,
+            _dir: dir,
             _one_at_a_time: one_at_a_time,
         }
     }
@@ -229,20 +227,84 @@ impl FakeSsh {
     }
 }
 
-impl Drop for FakeSsh {
-    fn drop(&mut self) {
-        let gate = self.gate.iter().flat_map(|(a, b)| [a, b]);
-        for path in [&self.script, &self.record, &self.tunnels, &self.user]
-            .into_iter()
-            .chain(gate)
-        {
-            if let Err(e) = std::fs::remove_file(path)
-                && e.kind() != io::ErrorKind::NotFound
-            {
-                eprintln!("fake ssh cleanup failed: {e}");
+/// Number in the next [`TestDir`] name.
+static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+/// Names tried before giving up when every one is already taken.
+const DIR_TRIES: usize = 1000;
+
+/// A new empty folder under the system temporary folder, made by this run, that goes on drop,
+/// also when the test fails or panics.
+///
+/// Its name is `tasty-net-transport-<name>-<pid>-<n>`. A name that is already there is left
+/// alone (it may belong to another run) and the next number is tried.
+struct TestDir {
+    path: PathBuf,
+}
+
+impl TestDir {
+    fn new(name: &str) -> TestDir {
+        let mut last = None;
+        for _ in 0..DIR_TRIES {
+            let path = std::env::temp_dir().join(format!(
+                "tasty-net-transport-{name}-{}-{}",
+                std::process::id(),
+                NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return TestDir { path },
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last = Some((path, e)),
+                Err(e) => panic!("make the test folder {}: {e}", path.display()),
             }
         }
+        match last {
+            Some((path, e)) => panic!("make the test folder {}: {e}", path.display()),
+            None => panic!("no test folder name was tried"),
+        }
     }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+}
+
+impl Drop for TestDir {
+    /// A removal that fails fails the test; while the test is already panicking it is only
+    /// written to stderr (a second panic would abort).
+    fn drop(&mut self) {
+        match std::fs::remove_dir_all(&self.path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) if std::thread::panicking() => {
+                eprintln!(
+                    "could not remove the test folder {}: {e}",
+                    self.path.display()
+                );
+            }
+            Err(e) => panic!(
+                "could not remove the test folder {}: {e}",
+                self.path.display()
+            ),
+        }
+    }
+}
+
+#[test]
+fn a_test_dir_goes_when_the_test_panics() {
+    let mut seen = None;
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let dir = TestDir::new("panic");
+        std::fs::write(dir.join("file"), "x").expect("write in the test folder");
+        seen = Some(dir.path().to_path_buf());
+        panic!("on purpose");
+    }));
+    assert!(caught.is_err());
+    let path = seen.expect("the folder was made");
+    assert!(!path.exists(), "{} is left", path.display());
 }
 
 /// Whether `pid` still exists (a reaped child does not).

@@ -1537,11 +1537,7 @@ mod tunnel_key_tests {
 
     #[test]
     fn a_tunnel_is_shared_only_under_the_same_system_program() {
-        let dir = std::env::temp_dir().join(format!(
-            "tasty-net-transport-tunnel-key-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("dir");
+        let dir = crate::ssh::test_dir::TestDir::new("tunnel-key");
         let first = program(&dir, "ssh-one");
         let second = program(&dir, "ssh-two");
         assert_eq!(key(&system(&first)), key(&system(&first)));
@@ -1553,9 +1549,6 @@ mod tunnel_key_tests {
                 .set_text("ssh.backend", "embedded")
                 .expect("backend");
             assert_ne!(key(&system(&first)), key(&SshConnector::new(settings)));
-        }
-        if let Err(e) = std::fs::remove_dir_all(&dir) {
-            eprintln!("could not remove {}: {e}", dir.display());
         }
     }
 
@@ -1647,11 +1640,7 @@ mod discovery_error_tests {
 
     #[test]
     fn a_cancel_comes_before_a_refusal_of_the_discovery_purpose() {
-        let dir = std::env::temp_dir().join(format!(
-            "tasty-net-transport-discovery-error-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("dir");
+        let dir = crate::ssh::test_dir::TestDir::new("discovery-error");
         let error = refused_discovery(&dir);
         assert!(error.config_refused().is_some(), "{error:?}");
         assert!(matches!(
@@ -1662,9 +1651,6 @@ mod discovery_error_tests {
             discovery_error(refused_discovery(&dir), true, None),
             ConnectError::Cancelled
         ));
-        if let Err(e) = std::fs::remove_dir_all(&dir) {
-            eprintln!("could not remove {}: {e}", dir.display());
-        }
     }
 
     /// A local network check that refuses every connection.
@@ -1678,11 +1664,7 @@ mod discovery_error_tests {
 
     #[test]
     fn a_local_network_error_is_a_backend_error_with_its_own_cause_and_no_retry() {
-        let dir = std::env::temp_dir().join(format!(
-            "tasty-net-transport-local-network-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("dir");
+        let dir = crate::ssh::test_dir::TestDir::new("local-network");
         let file = dir.join("config");
         // A private address: the check is asked, refuses, and no socket is opened.
         std::fs::write(
@@ -1742,9 +1724,6 @@ mod discovery_error_tests {
         // A refused resolution keeps its own cause.
         let refused = ConnectError::Backend(SshBackendError::UserRequired { host: "h".into() });
         assert_eq!(Cause::of_connect(&refused).as_str(), "ssh_config_refused");
-        if let Err(e) = std::fs::remove_dir_all(&dir) {
-            eprintln!("could not remove {}: {e}", dir.display());
-        }
     }
 
     /// A local network check that allows after a while and counts the answers.
@@ -1760,11 +1739,7 @@ mod discovery_error_tests {
 
     #[test]
     fn the_tunnel_open_sees_the_attempt_cancel_while_the_local_network_check_is_waited_for() {
-        let dir = std::env::temp_dir().join(format!(
-            "tasty-net-transport-local-network-cancel-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("dir");
+        let dir = crate::ssh::test_dir::TestDir::new("local-network-cancel");
         let file = dir.join("config");
         std::fs::write(
             &file,
@@ -1821,9 +1796,6 @@ mod discovery_error_tests {
             assert!(Instant::now() < limit, "the check did not return");
             std::thread::sleep(Duration::from_millis(20));
         }
-        if let Err(e) = std::fs::remove_dir_all(&dir) {
-            eprintln!("could not remove {}: {e}", dir.display());
-        }
     }
 }
 
@@ -1865,17 +1837,6 @@ mod ended_tunnel_tests {
         std::thread::sleep(Duration::from_secs(60));
     }
 
-    /// A file this test made, removed when the test ends, a failed one too.
-    struct Removed(PathBuf);
-
-    impl Drop for Removed {
-        fn drop(&mut self) {
-            if let Err(e) = std::fs::remove_file(&self.0) {
-                eprintln!("could not remove {}: {e}", self.0.display());
-            }
-        }
-    }
-
     /// Writes the fake ssh script with a separate `sh`, so this process never holds a write
     /// fd a child of another test thread could inherit (running it would fail with ETXTBSY).
     fn fake_ssh(path: &Path) {
@@ -1904,13 +1865,12 @@ mod ended_tunnel_tests {
     /// handshake, with the token, never starts).
     #[test]
     fn a_channel_to_a_tunnel_that_ended_meanwhile_sends_nothing() {
-        let script = std::env::temp_dir().join(format!(
-            "tasty-net-transport-ended-tunnel-{}",
-            std::process::id()
-        ));
+        // The fake goes in a folder of this run, which goes when the test ends, a failed one
+        // too.
+        let dir = crate::ssh::test_dir::TestDir::new("ended-tunnel");
+        let script = dir.join("ssh");
         fake_ssh(&script);
-        let script = Removed(script);
-        let launcher = SshLauncher::new(&script.0);
+        let launcher = SshLauncher::new(&script);
         let tunnel = SshTunnel::establish(&launcher, &SshTarget::parse("fake-host"), 4100)
             .expect("the fake ssh says it listens");
         let port = tunnel.local_port();
@@ -1956,5 +1916,98 @@ mod ended_tunnel_tests {
             Err(e) => panic!("reading what the channel sent: {e}"),
         }
         assert!(got.is_empty(), "the channel sent {} bytes", got.len());
+    }
+}
+
+/// Temporary test folders that go when the test ends, also when it fails or panics.
+#[cfg(all(test, any(feature = "system-ssh", feature = "embedded-ssh")))]
+mod test_dir {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Number in the next folder name.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    /// Names tried before giving up when every one is already taken.
+    const TRIES: usize = 1000;
+
+    /// A new empty folder under the system temporary folder, made by this run.
+    ///
+    /// Its name is `tasty-net-transport-<name>-<pid>-<n>`. A name that is already there is left
+    /// alone (it may belong to another run) and the next number is tried. The folder goes on
+    /// drop.
+    pub(crate) struct TestDir {
+        path: PathBuf,
+    }
+
+    impl TestDir {
+        pub(crate) fn new(name: &str) -> TestDir {
+            let mut last = None;
+            for _ in 0..TRIES {
+                let path = std::env::temp_dir().join(format!(
+                    "tasty-net-transport-{name}-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => return TestDir { path },
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        last = Some((path, e));
+                    }
+                    Err(e) => panic!("make the test folder {}: {e}", path.display()),
+                }
+            }
+            match last {
+                Some((path, e)) => panic!("make the test folder {}: {e}", path.display()),
+                None => panic!("no test folder name was tried"),
+            }
+        }
+
+        pub(crate) fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl std::ops::Deref for TestDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TestDir {
+        /// A removal that fails fails the test; while the test is already panicking it is only
+        /// written to stderr (a second panic would abort).
+        fn drop(&mut self) {
+            match std::fs::remove_dir_all(&self.path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) if std::thread::panicking() => {
+                    eprintln!(
+                        "could not remove the test folder {}: {e}",
+                        self.path.display()
+                    );
+                }
+                Err(e) => panic!(
+                    "could not remove the test folder {}: {e}",
+                    self.path.display()
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn a_test_dir_goes_when_the_test_panics() {
+        let mut seen = None;
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let dir = TestDir::new("panic");
+            std::fs::write(dir.join("file"), "x").expect("write in the test folder");
+            seen = Some(dir.path().to_path_buf());
+            panic!("on purpose");
+        }));
+        assert!(caught.is_err());
+        let path = seen.expect("the folder was made");
+        assert!(!path.exists(), "{} is left", path.display());
     }
 }
