@@ -13,6 +13,20 @@ fn args(cmd: &std::process::Command) -> Vec<String> {
         .collect()
 }
 
+/// The path after `-E` as the command has it (not through a lossy string, so a path that is
+/// not UTF-8 is the real one), and whether that file was there when the command was spawned.
+fn log_arg(cmd: &std::process::Command) -> Option<(PathBuf, bool)> {
+    let mut args = cmd.get_args();
+    while let Some(arg) = args.next() {
+        if arg == std::ffi::OsStr::new("-E") {
+            let path = PathBuf::from(args.next()?);
+            let there = path.exists();
+            return Some((path, there));
+        }
+    }
+    None
+}
+
 #[test]
 fn the_child_runs_the_sftp_subsystem_with_its_log_and_no_connection_sharing() {
     let forced = [
@@ -110,7 +124,10 @@ fn the_sftp_child_does_not_inherit_the_descriptor_state() {
             })
             .map(|(_, value)| value.map(|v| v.to_os_string()))
             .collect();
-        record.lock().unwrap().push((fd_state, args(&cmd)));
+        record
+            .lock()
+            .unwrap()
+            .push((fd_state, args(&cmd), log_arg(&cmd)));
         Err(io::Error::other("not started"))
     });
     let launcher = SshLauncher::new("ssh").with_spawn_hook(hook);
@@ -127,9 +144,45 @@ fn the_sftp_child_does_not_inherit_the_descriptor_state() {
     assert!(started.is_err(), "the hook starts nothing");
     let seen = seen.lock().unwrap();
     // The SessionType check, then the SFTP child.
-    let (fd_state, args) = seen.last().expect("the SFTP child reached the hook");
+    let (fd_state, args, log) = seen.last().expect("the SFTP child reached the hook");
     assert!(args.iter().any(|a| a == "-s"), "{args:?}");
     assert_eq!(*fd_state, [None], "{args:?}");
+    // The log file was made for the child and went when it did not start.
+    let (log, there) = log.as_ref().expect("the SFTP child has its log");
+    assert!(*there, "{}", log.display());
+    assert!(!log.exists(), "{}", log.display());
+}
+
+/// The log file is made before the SFTP child is spawned; a child that does not start takes
+/// it with it.
+#[cfg(unix)]
+#[test]
+fn the_log_file_goes_when_the_sftp_child_does_not_start() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&seen);
+    let hook = crate::SpawnHook::new(move |cmd: std::process::Command| {
+        record.lock().unwrap().push((args(&cmd), log_arg(&cmd)));
+        Err(io::Error::other("not started"))
+    });
+    let launcher = SshLauncher::new("ssh").with_spawn_hook(hook);
+    let selected = SelectedBackend::system(
+        crate::backend::BackendReason::Configured,
+        PathBuf::from("ssh"),
+    );
+    let started = sftp(
+        &launcher,
+        &Embedded::default(),
+        &SshTarget::parse("me@box"),
+        selected,
+    );
+    assert!(started.is_err(), "the hook starts nothing");
+    let seen = seen.lock().unwrap();
+    // The SessionType check, then the SFTP child.
+    let (args, log) = seen.last().expect("the SFTP child reached the hook");
+    assert!(args.iter().any(|a| a == "-s"), "{args:?}");
+    let (log, there) = log.as_ref().expect("the SFTP child has its log");
+    assert!(*there, "{}", log.display());
+    assert!(!log.exists(), "{}", log.display());
 }
 
 /// A log path that is not UTF-8 (Unix paths are bytes) reaches `ssh` as it is, so `ssh`
@@ -1032,6 +1085,24 @@ mod both {
         fn settle(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    /// Output pipes that do not open end the open before a child starts, as a session error.
+    /// The log file made before them goes too; its name is not known here, so that is seen by
+    /// a run under an empty temporary folder that ends with none of these logs left.
+    #[cfg(unix)]
+    #[test]
+    fn output_pipes_that_do_not_open_end_the_open_before_a_child() {
+        let fake = Fake::new("no-pipes", "exit 0", "exit /b 0");
+        let failing = |_timeout| -> io::Result<OutputPipes> { Err(io::Error::other("no pipes")) };
+        match fake.open_with(failing).unwrap_err() {
+            SftpError::Backend(SshBackendError::Session { detail }) => {
+                assert!(detail.contains("output pipes did not open"), "{detail}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // No child ran: it would have written the path after `-E`.
+        assert!(!fake.dir.join("log-path").exists());
     }
 
     /// A read of either output that fails otherwise than with its end loses what is left in
