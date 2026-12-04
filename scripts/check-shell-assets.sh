@@ -9,6 +9,48 @@ REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"
 [ -n "$REPO_ROOT" ] || { echo "[shell-assets] 판정 불가: git 저장소가 아니다." >&2; exit 2; }
 cd "$REPO_ROOT"
 
+# 임시 경로 정리(자체 시험의 폴더). 만든 경로는 곧바로 CLEANUP_PATHS에 넣고 EXIT trap이 지운다(정상·실패·
+# 중단 모두). INT·TERM·HUP·PIPE trap은 bash가 전경 자식이 끝난 뒤에 처리하므로, 자식이 그 폴더에 다 쓴 뒤 128+n으로
+# 끝난다. 경로를 만들어 목록에 넣는 동안(등록 구간) 온 신호는 기록만 하고 구간을 닫을 때 끝낸다. 진입할 때
+# 이미 무시 중인 신호는 bash가 다시 잡지 못한다.
+# PIPE는 출력을 받는 쪽이 먼저 사라진 뒤(연결 끊김 등) bash가 자식이 신호로 끝났다는 줄을 쓰다가 받는다.
+# 잡지 않으면 bash가 EXIT trap을 돌지 않고 끝난다.
+CLEANUP_PATHS=()
+REG_OPEN=0
+REG_SIG=0
+cleanup() {
+    local p
+    for p in ${CLEANUP_PATHS[@]+"${CLEANUP_PATHS[@]}"}; do
+        rm -rf -- "${p:?}" || :
+    done
+}
+on_signal() {
+    if [ "$REG_OPEN" -eq 1 ]; then
+        REG_SIG=$1
+        return 0
+    fi
+    exit $((128 + $1))
+}
+reg_close() {
+    REG_OPEN=0
+    if [ "$REG_SIG" -ne 0 ]; then exit $((128 + REG_SIG)); fi
+}
+# mktemp 인자로 경로 하나를 만들어 정리 목록에 넣고 MADE에 둔다. 만들지 못하면 1. 명령 치환의 서브셸은 세
+# 신호를 무시로 바꾼 뒤 mktemp를 부르므로, 신호가 프로세스 그룹 전체에 와도 mktemp는 만든 경로를 끝까지 낸다.
+make_temp() {
+    local rc=0
+    REG_OPEN=1
+    MADE=$(trap '' INT TERM HUP; mktemp "$@") || rc=$?
+    if [ "$rc" -eq 0 ] && [ -n "$MADE" ]; then CLEANUP_PATHS+=("$MADE"); else rc=1; fi
+    reg_close
+    return "$rc"
+}
+trap cleanup EXIT
+trap 'on_signal 1' HUP
+trap 'on_signal 2' INT
+trap 'on_signal 15' TERM
+trap 'on_signal 13' PIPE
+
 # macOS의 bash 3.2는 UTF-8 로케일에서 $이름 바로 뒤의 ASCII 밖 글자 바이트를 이름의 일부로 읽어, set -u면
 # unbound variable로 끝나고 아니면 빈 값을 펼친다. 그래서 그 자리는 ${이름}으로 쓴다. 바이트로 읽으려고
 # C 로케일에서 파일마다 모든 줄을 본다. 주석·따옴표·here-doc은 따라가지 않는다. 그래서 bash가
@@ -66,7 +108,8 @@ scan_var_nonascii() {
 # 자체 시험: 임시 파일마다 scan_var_nonascii가 찾은 줄 수를 기대값과 비교한다(awk가 실패하면 rc2).
 self_test() {
     local tmp failed=0 c name want body got n=0 d='$'
-    tmp=$(mktemp -d "${TMPDIR:-/tmp}/shell-assets-test.XXXXXX") || { echo "[shell-assets] 판정 불가: 임시 폴더" >&2; return 2; }
+    make_temp -d "${TMPDIR:-/tmp}/shell-assets-test.XXXXXX" || { echo "[shell-assets] 판정 불가: 임시 폴더" >&2; return 2; }
+    tmp=$MADE
     # 이름#찾을 줄 수#내용(\n은 줄바꿈, \t는 탭, printf %b로 쓴다). 사례의 $는 ${d}로 만들어
     # 이 파일 자신이 판정에 걸리지 않게 한다.
     local cases=(

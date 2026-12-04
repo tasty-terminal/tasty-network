@@ -57,9 +57,33 @@ dest_ok() {
     fi
 }
 
+# 끝날 때 지울 것: 설치의 임시 폴더(INSTALL_TMP)와 자체 시험의 폴더(SELF_TEST_TMP). install_main을 서브셸에서
+# 부르는 자체 시험은 그 서브셸 안에서 SELF_TEST_TMP를 비운다(서브셸의 EXIT trap이 자체 시험 폴더를 지우지 않게).
 INSTALL_TMP=""
+SELF_TEST_TMP=""
 cleanup() {
     if [ -n "$INSTALL_TMP" ]; then rm -rf -- "${INSTALL_TMP:?}"; fi
+    if [ -n "$SELF_TEST_TMP" ]; then rm -rf -- "${SELF_TEST_TMP:?}"; fi
+}
+
+# 자체 시험의 신호 처리. 자체 시험은 시작할 때 EXIT trap(cleanup)과 INT·TERM·HUP·PIPE trap을 건다. bash는 trap이 걸린
+# 신호를 전경 자식(python·install_main 서브셸)이 끝난 뒤에 처리하므로, 자식이 자체 시험 폴더에 다 쓴 뒤
+# 128+n으로 끝나고 EXIT trap이 그 폴더를 지운다. 폴더를 만들어 SELF_TEST_TMP에 넣는 동안(등록 구간) 온 신호는
+# 기록만 하고 구간을 닫을 때 끝낸다. 진입할 때 이미 무시 중인 신호는 bash가 다시 잡지 못한다.
+# PIPE는 출력을 받는 쪽이 먼저 사라진 뒤(연결 끊김 등) bash가 자식이 신호로 끝났다는 줄을 쓰다가 받는다.
+# 잡지 않으면 bash가 EXIT trap을 돌지 않고 끝난다.
+REG_OPEN=0
+REG_SIG=0
+on_signal() {
+    if [ "$REG_OPEN" -eq 1 ]; then
+        REG_SIG=$1
+        return 0
+    fi
+    exit $((128 + $1))
+}
+reg_close() {
+    REG_OPEN=0
+    if [ "$REG_SIG" -ne 0 ]; then exit $((128 + REG_SIG)); fi
 }
 
 install_main() {
@@ -125,7 +149,18 @@ self_test() {
     command -v python3 >/dev/null 2>&1 || { say "자체 시험에는 python3가 필요하다."; return 2; }
     command -v unzip >/dev/null 2>&1 || command -v bsdtar >/dev/null 2>&1 \
         || { say "자체 시험에는 unzip이나 bsdtar가 필요하다."; return 2; }
-    work=$(mktemp -d "${TMPDIR:-/tmp}/install-kotlinc-test.XXXXXX")
+    trap cleanup EXIT
+    trap 'on_signal 1' HUP
+    trap 'on_signal 2' INT
+    trap 'on_signal 15' TERM
+    trap 'on_signal 13' PIPE
+    # 명령 치환의 서브셸은 세 신호를 무시로 바꾼 뒤 mktemp를 부르므로, 신호가 프로세스 그룹 전체에 와도 mktemp는
+    # 만든 경로를 끝까지 내고 그 경로는 SELF_TEST_TMP에 들어간 뒤 지워진다.
+    REG_OPEN=1
+    work=$(trap '' INT TERM HUP; mktemp -d "${TMPDIR:-/tmp}/install-kotlinc-test.XXXXXX") || work=""
+    SELF_TEST_TMP=$work
+    reg_close
+    [ -n "$work" ] || { say "자체 시험 판정 불가: 임시 폴더를 만들지 못했다."; return 2; }
     # zip 종류: good(고정 판), oldver(다른 판), nokotlinc(실행 파일 없음)
     python3 -I - "$work" "$KOTLIN_VERSION" "$KOTLINC_REL" <<'PY'
 import sys, zipfile
@@ -184,6 +219,7 @@ PY
         esac
         got=0
         out=$(
+            SELF_TEST_TMP=""
             fetch() {
                 # 패턴 앞 괄호: macOS bash 3.2는 $( ) 안 case의 닫는 괄호를 치환의 끝으로 읽는다.
                 case "$1" in

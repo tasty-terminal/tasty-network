@@ -53,6 +53,48 @@ unset CDPATH
 
 cd "$(dirname "$0")/.."
 
+# 임시 경로 정리. 만든 경로는 곧바로 CLEANUP_PATHS에 넣고 EXIT trap이 지운다. INT·TERM·HUP·PIPE trap은 bash가
+# 전경 자식(cargo 등)이 끝난 뒤에 처리하므로, 이 스크립트 하나에만 신호가 와도
+# 자식이 정리를 마친 뒤 128+n으로 끝난다(all의 다음 단계는 돌지 않는다). 경로를 만들어 목록에 넣는 동안(등록
+# 구간) 온 신호는 기록만 하고 구간을 닫을 때 끝낸다. 진입할 때 이미 무시 중인 신호는 bash가 다시 잡지 못한다.
+# PIPE는 출력을 받는 쪽이 먼저 사라진 뒤(연결 끊김 등) bash가 자식이 신호로 끝났다는 줄을 쓰다가 받는다.
+# 잡지 않으면 bash가 EXIT trap을 돌지 않고 끝난다.
+CLEANUP_PATHS=()
+REG_OPEN=0
+REG_SIG=0
+cleanup() {
+    local p
+    for p in ${CLEANUP_PATHS[@]+"${CLEANUP_PATHS[@]}"}; do
+        rm -rf -- "${p:?}" || :
+    done
+}
+on_signal() {
+    if [[ $REG_OPEN -eq 1 ]]; then
+        REG_SIG=$1
+        return 0
+    fi
+    exit $((128 + $1))
+}
+reg_close() {
+    REG_OPEN=0
+    if [[ $REG_SIG -ne 0 ]]; then exit $((128 + REG_SIG)); fi
+}
+# mktemp 인자로 경로 하나를 만들어 정리 목록에 넣고 MADE에 둔다. 만들지 못하면 1. 명령 치환의 서브셸은 세
+# 신호를 무시로 바꾼 뒤 mktemp를 부르므로, 신호가 프로세스 그룹 전체에 와도 mktemp는 만든 경로를 끝까지 낸다.
+make_temp() {
+    local rc=0
+    REG_OPEN=1
+    MADE=$(trap '' INT TERM HUP; mktemp "$@") || rc=$?
+    if [[ $rc -eq 0 && -n "$MADE" ]]; then CLEANUP_PATHS+=("$MADE"); else rc=1; fi
+    reg_close
+    return "$rc"
+}
+trap cleanup EXIT
+trap 'on_signal 1' HUP
+trap 'on_signal 2' INT
+trap 'on_signal 15' TERM
+trap 'on_signal 13' PIPE
+
 run() {
     echo "+ $*" >&2
     "$@"
@@ -468,8 +510,13 @@ mobile_check_self_test() {
     # 조합 목록: 사전 검사(조합이 있는가)와 target마다의 루프가 같은 조합을 보는지 본다. 마지막 줄에 LF가
     # 없는 목록을 넣는다.
     # 이름|목록 내용(printf 형식)|루프가 돌린 조합(;로 나눈다)
+    # 이 함수는 || 안에서 불려 errexit가 꺼지므로 만들기·지우기 실패를 직접 받는다.
     local tmp list
-    tmp=$(mktemp -d "${TMPDIR:-/tmp}/mobile-check-test.XXXXXX")
+    if ! make_temp -d "${TMPDIR:-/tmp}/mobile-check-test.XXXXXX"; then
+        echo "mobile-check: 자체 시험 판정 불가: 임시 폴더를 만들지 못했다" >&2
+        return 1
+    fi
+    tmp=$MADE
     cases=(
         "마지막 줄에 LF가 없는 목록|tasty-net-frame\\ntasty-net-p2p|tasty-net-frame;tasty-net-p2p"
         "주석·빈 줄·feature 인자가 있고 마지막 줄에 LF가 없는 목록|# c\\n\\ntasty-net-frame\\n  # x\\ntasty-net-transport --no-default-features|tasty-net-frame;tasty-net-transport --no-default-features"
@@ -507,7 +554,10 @@ mobile_check_self_test() {
             failed=1
         fi
     done
-    rm -rf "${tmp:?}"
+    if ! rm -rf "${tmp:?}" || [[ -e "$tmp" ]]; then
+        echo "mobile-check: 자체 시험 실패: 임시 폴더 ${tmp}를 지우지 못했다" >&2
+        failed=1
+    fi
     return "$failed"
 }
 cmd_mobile_check() {

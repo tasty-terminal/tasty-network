@@ -44,6 +44,43 @@ run() {
     "$@"
 }
 
+# 임시 경로 정리. 만든 경로는 곧바로 CLEANUP_PATHS에 넣고 EXIT trap이 지운다(정상·실패·중단 모두).
+# INT·TERM·HUP·PIPE trap은 bash가 전경 자식(생성기·kotlinc·swiftc)이 끝난 뒤에 처리하므로, 자식이 생성 폴더에 다
+# 쓴 뒤 128+n으로 끝난다. 경로를 만들어 목록에 넣는 동안(등록 구간) 온 신호는 기록만 하고 구간을 닫을 때
+# 끝낸다. 진입할 때 이미 무시 중인 신호는 bash가 다시 잡지 못한다.
+# PIPE는 출력을 받는 쪽이 먼저 사라진 뒤(연결 끊김 등) bash가 자식이 신호로 끝났다는 줄을 쓰다가 받는다.
+# 잡지 않으면 bash가 EXIT trap을 돌지 않고 끝난다.
+CLEANUP_PATHS=()
+REG_OPEN=0
+REG_SIG=0
+cleanup() {
+    local p
+    for p in ${CLEANUP_PATHS[@]+"${CLEANUP_PATHS[@]}"}; do
+        rm -rf -- "${p:?}" || :
+    done
+}
+on_signal() {
+    if [[ $REG_OPEN -eq 1 ]]; then
+        REG_SIG=$1
+        return 0
+    fi
+    exit $((128 + $1))
+}
+reg_close() {
+    REG_OPEN=0
+    if [[ $REG_SIG -ne 0 ]]; then exit $((128 + REG_SIG)); fi
+}
+# mktemp 인자로 경로 하나를 만들어 정리 목록에 넣고 MADE에 둔다. 만들지 못하면 1. 명령 치환의 서브셸은 세
+# 신호를 무시로 바꾼 뒤 mktemp를 부르므로, 신호가 프로세스 그룹 전체에 와도 mktemp는 만든 경로를 끝까지 낸다.
+make_temp() {
+    local rc=0
+    REG_OPEN=1
+    MADE=$(trap '' INT TERM HUP; mktemp "$@") || rc=$?
+    if [[ $rc -eq 0 && -n "$MADE" ]]; then CLEANUP_PATHS+=("$MADE"); else rc=1; fi
+    reg_close
+    return "$rc"
+}
+
 # 생성 폴더 $1 판정. 통과 0, 실패 1. 실패마다 한 줄을 stderr에 찍는다.
 verdict() {
     local out=$1 failed=0 f
@@ -127,13 +164,19 @@ symbols() {
         echo "${TAG} 실패: nm이 PATH에 없다(binutils가 필요하다)" >&2
         return 1
     fi
-    list=$(mktemp "${TMPDIR:-/tmp}/ffi-bindgen-nm.XXXXXX")
+    # 이 함수는 if ! 안에서 불려 errexit가 꺼지므로 만들기·지우기 실패를 직접 받는다. 지우지 못한 파일은 정리
+    # 목록에 남아 EXIT trap이 다시 지운다.
+    if ! make_temp "${TMPDIR:-/tmp}/ffi-bindgen-nm.XXXXXX"; then
+        echo "${TAG} 실패: 심벌 표를 읽을 임시 파일을 만들지 못했다" >&2
+        return 1
+    fi
+    list=$MADE
     case "$(uname -s)" in
         Darwin) lead=_; nm -gU "$lib" >"$list" 2>/dev/null || rc=1 ;;
         Linux) lead=""; nm -D --defined-only "$lib" >"$list" 2>/dev/null || rc=1 ;;
         *)
             echo "${TAG} 실패: 이 OS($(uname -s))의 동적 심벌 표는 읽지 않는다" >&2
-            rm -f "${list:?}"
+            rm -f "${list:?}" || echo "${TAG} 실패: 임시 파일 ${list}을 지우지 못했다" >&2
             return 1
             ;;
     esac
@@ -142,13 +185,20 @@ symbols() {
     elif ! symbols_verdict "$list" "$lead"; then
         rc=1
     fi
-    rm -f "${list:?}"
+    if ! rm -f "${list:?}"; then
+        echo "${TAG} 실패: 임시 파일 ${list}을 지우지 못했다" >&2
+        rc=1
+    fi
     return "$rc"
 }
 
 self_test() {
     local tmp failed=0 name want got
-    tmp=$(mktemp -d "${TMPDIR:-/tmp}/ffi-bindgen-test.XXXXXX")
+    if ! make_temp -d "${TMPDIR:-/tmp}/ffi-bindgen-test.XXXXXX"; then
+        echo "${TAG} 자체 시험 실패: 임시 폴더를 만들지 못했다" >&2
+        return 1
+    fi
+    tmp=$MADE
     # 이름|기대(0 통과, 1 실패)|만들 파일(;로 나눈다, 파일:내용)
     local good_net="package uniffi.tasty_net
 public interface SshPrompt {
@@ -279,6 +329,12 @@ swift_typecheck() {
     return "$failed"
 }
 
+trap cleanup EXIT
+trap 'on_signal 1' HUP
+trap 'on_signal 2' INT
+trap 'on_signal 15' TERM
+trap 'on_signal 13' PIPE
+
 if [[ "${1:-}" == --self-test ]]; then
     self_test
     exit $?
@@ -309,7 +365,8 @@ case "$(uname -s)" in
 esac
 
 run cargo build --locked -p tasty-net-ffi-link-test --lib --bin uniffi-bindgen
-out=$(mktemp -d "${TMPDIR:-/tmp}/ffi-bindgen.XXXXXX")
+make_temp -d "${TMPDIR:-/tmp}/ffi-bindgen.XXXXXX"
+out=$MADE
 rc=0
 # --no-format: 생성기가 ktlint 같은 다른 프로그램을 부르지 않게 한다.
 # 생성기는 라이브러리 모드에서 크레이트의 uniffi.toml을 찾으려고 안에서 cargo metadata를 --locked 없이 부른다.
