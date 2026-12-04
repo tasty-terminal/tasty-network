@@ -2,8 +2,9 @@
 //! check this crate does and the `Include` depth limit (docs/design/ssh-backends.md
 //! "지시어 분류", "옵션 적용 순서").
 
+mod support;
+
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tasty_net_ssh_config::options::{Flag, ProvidedBy, StrictHostKey};
 use tasty_net_ssh_config::{
@@ -11,17 +12,11 @@ use tasty_net_ssh_config::{
     Origin, RefusalKind, Resolution, ResolveContext,
 };
 
-static NEXT: AtomicUsize = AtomicUsize::new(0);
+use support::TestDir;
 
-/// A new empty folder for one test.
-fn folder() -> PathBuf {
-    let n = NEXT.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("tasty-net-ssh-config-{}-{n}", std::process::id()));
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).expect("remove an old test folder");
-    }
-    std::fs::create_dir_all(&dir).expect("create the test folder");
-    dir
+/// A new empty folder for one test. It goes when the guard does: keep it to the end of the test.
+fn folder() -> TestDir {
+    TestDir::new("resolve")
 }
 
 fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
@@ -38,25 +33,33 @@ fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
     p
 }
 
-/// The owner of the files this test writes: the `CHECKPERM` of included files compares the
-/// owner with the local uid.
+/// The owner of `path`, a file or folder this test wrote: the `CHECKPERM` of included files
+/// compares the owner of each file with the local uid.
 #[cfg(unix)]
-fn file_owner() -> Option<u32> {
+fn file_owner(path: &Path) -> Option<u32> {
     use std::os::unix::fs::MetadataExt as _;
-    Some(std::fs::metadata(folder()).expect("test folder").uid())
+    Some(std::fs::metadata(path).expect("test file").uid())
 }
 
 #[cfg(not(unix))]
-fn file_owner() -> Option<u32> {
+fn file_owner(_path: &Path) -> Option<u32> {
     None
 }
 
-fn context(command_line: Vec<CommandLineValue>) -> ResolveContext {
+/// The context of a test that reads files it wrote under `owner`: the local uid is their owner.
+fn context(owner: &Path, command_line: Vec<CommandLineValue>) -> ResolveContext {
+    ResolveContext {
+        local_uid: file_owner(owner),
+        ..context_without_files(command_line)
+    }
+}
+
+/// The context of a test that reads no configuration file: no local uid.
+fn context_without_files(command_line: Vec<CommandLineValue>) -> ResolveContext {
     ResolveContext {
         command_line,
         local_user: Some("tester".to_string()),
         home: Some("/home/tester".to_string()),
-        local_uid: file_owner(),
         local_hostname: Some("client.example.com".to_string()),
         ..ResolveContext::default()
     }
@@ -69,7 +72,7 @@ fn resolve_with(config: &str, target: &str, command_line: Vec<CommandLineValue>)
         files: ConfigFiles::Only(path),
     })
     .expect("load the configuration");
-    set.resolve(target, &context(command_line))
+    set.resolve(target, &context(&dir, command_line))
 }
 
 fn resolve(config: &str, target: &str) -> Resolution {
@@ -155,9 +158,19 @@ fn an_unreadable_folder_is_an_open_error() {
     use std::os::unix::fs::PermissionsExt as _;
     const NO_READ: u32 = 0o300;
     const OPEN: u32 = 0o755;
+    /// Opens the folder again on drop, also after a panic, so the test folder can be removed.
+    struct RestoreMode(std::path::PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _restored =
+                std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(OPEN));
+        }
+    }
     let dir = folder();
     let sub = dir.join("sub");
     std::fs::create_dir_all(&sub).expect("a folder");
+    // Declared after `dir`, so it drops first.
+    let _restore = RestoreMode(sub.clone());
     std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(NO_READ)).expect("mode");
     // A user who can open it anyway (root) cannot see the case.
     if std::fs::File::open(&sub).is_ok() {
@@ -169,7 +182,7 @@ fn an_unreadable_folder_is_an_open_error() {
         files: ConfigFiles::Only(top),
     })
     .expect("load")
-    .resolve("web", &context(Vec::new()));
+    .resolve("web", &context(&dir, Vec::new()));
     std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(OPEN)).expect("mode");
     let f = r.refusal.expect("a refusal");
     assert_eq!(f.kind, RefusalKind::ConfigError);
@@ -198,7 +211,7 @@ fn include_refusal_names_its_own_line() {
         files: ConfigFiles::Only(top.clone()),
     })
     .expect("load")
-    .resolve("web", &context(Vec::new()));
+    .resolve("web", &context(&dir, Vec::new()));
     let f = r.refusal.expect("a refusal");
     assert_eq!(f.kind, RefusalKind::ConfigError);
     assert_eq!(f.keyword.as_deref(), Some("include"));
@@ -212,13 +225,13 @@ fn include_refusal_names_its_own_line() {
 fn a_user_file_of_another_owner_is_refused() {
     let dir = folder();
     let path = write(&dir, "config", "Port 2201\n");
-    let owner = file_owner().expect("the file owner");
+    let owner = file_owner(&path).expect("the file owner");
     // A file owned by root passes for every local uid.
     if owner == 0 {
         return;
     }
     let run = |uid: u32| {
-        let mut ctx = context(Vec::new());
+        let mut ctx = context(&dir, Vec::new());
         ctx.local_uid = Some(uid);
         ConfigSet::load(ConfigInputs {
             files: ConfigFiles::Default {
@@ -268,7 +281,7 @@ fn a_refused_file_is_not_read() {
         .expect("open the fifo");
     end.write_all(b"Port 1\n").expect("write the fifo");
     let (tx, rx) = std::sync::mpsc::channel();
-    let ctx = context(Vec::new());
+    let ctx = context(&dir, Vec::new());
     let path = fifo.clone();
     std::thread::spawn(move || {
         let r = ConfigSet::load(ConfigInputs {
@@ -332,7 +345,7 @@ fn files_that_pass_are_read_from_fifos() {
         format!("Port 2201\nInclude {}\n", inner.display()),
     );
     let (tx, rx) = std::sync::mpsc::channel();
-    let ctx = context(Vec::new());
+    let ctx = context(&dir, Vec::new());
     std::thread::spawn(move || {
         let r = ConfigSet::load(ConfigInputs {
             files: ConfigFiles::Only(top),
@@ -437,7 +450,7 @@ fn a_distribution_keyword_in_an_included_crypto_policy_is_not_refused() {
         files: ConfigFiles::Only(top),
     })
     .expect("load")
-    .resolve("web", &context(Vec::new()));
+    .resolve("web", &context(&dir, Vec::new()));
     assert_eq!(refusal_kind(&r), None, "{:?}", r.refusal);
     assert_eq!(
         notes_of(&r, "gssapikexalgorithms"),
@@ -753,7 +766,7 @@ fn include_chain(files: usize) -> Resolution {
         files: ConfigFiles::Only(top),
     })
     .expect("load")
-    .resolve("web", &context(Vec::new()))
+    .resolve("web", &context(&dir, Vec::new()))
 }
 
 // Unix only: `Include` sees only `/` as a separator (portable OpenSSH), so a Windows temporary
@@ -797,7 +810,7 @@ fn include_cycle_stops_at_the_limit() {
         files: ConfigFiles::Only(top),
     })
     .expect("load")
-    .resolve("web", &context(Vec::new()));
+    .resolve("web", &context(&dir, Vec::new()));
     assert_eq!(refusal_kind(&r), Some(RefusalKind::ConfigError));
     let message = r.refusal.map(|r| r.message).unwrap_or_default();
     assert!(
@@ -975,7 +988,10 @@ fn jump_command_passes_config_none() {
         files: ConfigFiles::None,
     })
     .expect("no files");
-    let r = set.resolve("web", &context(vec![option("ProxyJump=hop", "target")]));
+    let r = set.resolve(
+        "web",
+        &context_without_files(vec![option("ProxyJump=hop", "target")]),
+    );
     assert_eq!(refusal_kind(&r), None);
     assert_eq!(
         r.options.proxy_command.as_deref(),
@@ -1016,7 +1032,7 @@ fn include_of_a_folder_reads_nothing() {
         files: ConfigFiles::Only(top),
     })
     .expect("load")
-    .resolve("web", &context(Vec::new()));
+    .resolve("web", &context(&dir, Vec::new()));
     assert_eq!(refusal_kind(&r), None);
     assert_eq!(r.options.port, Some(2222));
 }
@@ -1029,7 +1045,7 @@ fn relative_include_goes_under_the_ssh_folder() {
     std::fs::create_dir_all(home.join(".ssh")).expect("the ssh folder");
     write(&home, ".ssh/sub.conf", "Port 2222\n");
     let top = write(&home, "config", "Include sub.conf\n");
-    let mut ctx = context(Vec::new());
+    let mut ctx = context(&home, Vec::new());
     ctx.home = Some(home.display().to_string());
     let r = ConfigSet::load(ConfigInputs {
         files: ConfigFiles::Only(top),
@@ -1047,11 +1063,12 @@ fn a_backslash_in_the_home_is_a_plain_character() {
     // `globtilde` adds the home after the quoted characters are protected, so its `\` is
     // not an escape. Both the home and the ssh folder are put in that way.
     for ssh_dir in [false, true] {
-        let home = folder().join("back\\slash");
+        let base = folder();
+        let home = base.join("back\\slash");
         std::fs::create_dir_all(home.join(".ssh")).expect("the ssh folder");
         write(&home, ".ssh/sub.conf", "Port 2222\n");
         let top = write(&home, "config", "Include sub.conf\n");
-        let mut ctx = context(Vec::new());
+        let mut ctx = context(&home, Vec::new());
         ctx.home = Some(home.display().to_string());
         if ssh_dir {
             ctx.ssh_dir = Some(home.join(".ssh").display().to_string());
@@ -1068,11 +1085,11 @@ fn a_backslash_in_the_home_is_a_plain_character() {
 
 #[test]
 fn paths_under_an_unknown_home() {
-    let mut ctx = context(Vec::new());
-    ctx.home = None;
     let run = |config: &str| {
         let dir = folder();
         let top = write(&dir, "config", config);
+        let mut ctx = context(&dir, Vec::new());
+        ctx.home = None;
         ConfigSet::load(ConfigInputs {
             files: ConfigFiles::Only(top),
         })
@@ -1120,7 +1137,7 @@ fn a_line_ends_at_its_first_nul() {
         files: ConfigFiles::Only(top.clone()),
     })
     .expect("load")
-    .resolve("web", &context(Vec::new()));
+    .resolve("web", &context(&dir, Vec::new()));
     let f = bad.refusal.expect("a refusal");
     assert_eq!(f.origin, Some(Origin::File { path: top, line: 2 }));
 }
@@ -1135,9 +1152,9 @@ fn include_of_another_users_home() {
 
 #[test]
 fn environment_and_tokens() {
-    let mut ctx = context(Vec::new());
-    ctx.env.insert("NAME".to_string(), "value".to_string());
     let dir = folder();
+    let mut ctx = context(&dir, Vec::new());
+    ctx.env.insert("NAME".to_string(), "value".to_string());
     let top = write(
         &dir,
         "config",
@@ -1176,7 +1193,7 @@ fn missing_config_file() {
     })
     .expect("a missing user file is skipped");
     assert_eq!(
-        refusal_kind(&none.resolve("web", &context(Vec::new()))),
+        refusal_kind(&none.resolve("web", &context(&dir, Vec::new()))),
         None
     );
 }
@@ -1332,13 +1349,16 @@ fn a_scoped_link_local_list_entry_is_judged_with_the_address_given() {
 fn key_files_keep_order_origin_and_expansion() {
     let dir = folder();
     let key = write(&dir, "key", "").display().to_string();
-    let mut ctx = context(vec![
-        CommandLineValue {
-            value: CommandLine::Identity(key.clone()),
-            label: "target".to_string(),
-        },
-        option("IdentityFile=/o/%r", "override"),
-    ]);
+    let mut ctx = context(
+        &dir,
+        vec![
+            CommandLineValue {
+                value: CommandLine::Identity(key.clone()),
+                label: "target".to_string(),
+            },
+            option("IdentityFile=/o/%r", "override"),
+        ],
+    );
     ctx.env
         .insert("TASTY_KEYS".to_string(), "/keys".to_string());
     let path = write(
@@ -1437,7 +1457,7 @@ fn default_key_files_are_marked_default() {
     // Without a home the default files cannot be named: they are kept without a path.
     let dir = folder();
     let path = write(&dir, "config", "");
-    let mut ctx = context(Vec::new());
+    let mut ctx = context(&dir, Vec::new());
     ctx.home = None;
     let r = ConfigSet::load(ConfigInputs {
         files: ConfigFiles::Only(path),
@@ -1524,7 +1544,7 @@ fn a_tilde_from_a_variable_is_expanded_for_the_lookup() {
         "config",
         "Host web\n  UserKnownHostsFile ${KH_PATH}\n",
     );
-    let mut ctx = context(Vec::new());
+    let mut ctx = context(&dir, Vec::new());
     ctx.env.insert("KH_PATH".to_string(), "~/kh".to_string());
     let r = ConfigSet::load(ConfigInputs {
         files: ConfigFiles::Only(path),
@@ -1559,4 +1579,18 @@ fn known_hosts_files_and_query() {
     assert_eq!(alias.host_key_query().name, "other");
     let plain = resolve("", "web");
     assert_eq!(plain.host_key_query().name, "web");
+}
+
+#[test]
+fn a_test_dir_goes_when_the_test_panics() {
+    let mut seen = None;
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let dir = folder();
+        write(&dir, "config", "Port 2201\n");
+        seen = Some(dir.path().to_path_buf());
+        panic!("on purpose");
+    }));
+    assert!(caught.is_err());
+    let path = seen.expect("the folder was made");
+    assert!(!path.exists(), "{} is left", path.display());
 }

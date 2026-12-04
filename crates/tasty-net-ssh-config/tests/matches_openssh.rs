@@ -28,6 +28,8 @@
 //! `HOME`, and the host name from `gethostname`. The test asks the reference client for them
 //! (`~`, `%u`, `%l` and `%i` of a probe configuration) and gives the same values to the port.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 
 use tasty_net_ssh_config::settings::OPENSSH_VERSION;
@@ -82,9 +84,7 @@ struct Local {
 /// Ask the reference client for the passwd name and home, the host name and the uid.
 fn local_values(ssh: &Path) -> Local {
     const MARK: &str = "@@";
-    let dir =
-        std::env::temp_dir().join(format!("tasty-net-ssh-config-probe-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("probe folder");
+    let dir = support::TestDir::new("probe");
     let config = dir.join("config");
     std::fs::write(
         &config,
@@ -394,13 +394,7 @@ fn matches_ssh_g() {
     let local = local_values(&ssh);
 
     let source = manifest_dir().join("tests/fixtures");
-    let root = std::env::temp_dir().join(format!(
-        "tasty-net-ssh-config-fixtures-{}",
-        std::process::id()
-    ));
-    if root.exists() {
-        std::fs::remove_dir_all(&root).expect("remove an old fixture copy");
-    }
+    let root = support::TestDir::new("fixtures");
     copy_fixtures(&source, &root);
     let mut fixtures: Vec<PathBuf> = std::fs::read_dir(&root)
         .expect("tests/fixtures")
@@ -472,7 +466,7 @@ fn matches_ssh_g() {
     for f in &failures {
         println!("  {f}");
     }
-    std::fs::remove_dir_all(&root).expect("remove the fixture copy");
+    root.remove().expect("remove the fixture copy");
     assert!(cases > 0, "no comparison case under {}", source.display());
     assert!(failures.is_empty(), "{} differences", failures.len());
 }

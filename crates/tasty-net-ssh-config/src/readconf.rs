@@ -2546,15 +2546,11 @@ mod tests {
     fn a_folder_opens_as_an_empty_file() {
         // On every OS: Unix opens the folder and reading it ends at once; Windows does not
         // open it.
-        let dir = std::env::temp_dir().join(format!(
-            "tasty-net-ssh-config-folder-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("a folder");
-        let opened = OpenFile::open(&dir).expect("a folder opens");
+        let dir = crate::test_dir::TestDir::new("folder");
+        let opened = OpenFile::open(dir.path()).expect("a folder opens");
         assert_eq!(opened.read(), "");
         let missing = OpenFile::open(&dir.join("missing")).expect_err("no such file");
         assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
-        std::fs::remove_dir_all(&dir).expect("remove the folder");
+        dir.remove().expect("remove the folder");
     }
 }

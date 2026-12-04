@@ -33,6 +33,8 @@ mod resolve;
 mod result;
 mod scaled;
 pub mod settings;
+#[cfg(test)]
+mod test_dir;
 
 pub use hostfile::{HostKeyEntry, HostKeyQuery, HostKeyVerdict, KnownHosts, LineKey, Marker};
 /// OpenSSH `match_pattern`, for a user of a [`Resolution`] that matches a pattern of it as

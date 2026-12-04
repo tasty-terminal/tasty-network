@@ -507,6 +507,8 @@ fn matches(name: &[Char], pat: &[Char]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::test_dir::TestDir;
 
     fn m(p: &str, n: &str) -> bool {
         let quoted: Vec<Char> = p.bytes().map(Char::from).collect();
@@ -554,9 +556,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn lists_files_sorted() {
-        let dir =
-            std::env::temp_dir().join(format!("tasty-ssh-config-glob-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("d")).unwrap();
+        let dir = TestDir::new("glob");
+        std::fs::create_dir(dir.join("d")).unwrap();
         for f in ["b.conf", "a.conf", ".h.conf", "d/c.conf", "1.conf"] {
             std::fs::write(dir.join(f), "").unwrap();
         }
@@ -585,7 +586,6 @@ mod tests {
         assert_eq!(got("[[:digit:]]*"), full(&["1.conf"]));
         // An escaped pattern character is literal.
         assert!(got("\\*.conf").is_empty());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // Unix only: the folders are named with `/`.
@@ -596,9 +596,8 @@ mod tests {
         const WIDE: usize = 200;
         // The canonical folder: a symbolic link on the way (macOS `/var`) would count in the
         // length the kernel checks.
-        let root = std::fs::canonicalize(std::env::temp_dir())
-            .unwrap()
-            .join(format!("tasty-ssh-config-glen-{}", std::process::id()));
+        let folder = TestDir::new("glen");
+        let root = std::fs::canonicalize(folder.path()).unwrap();
         // Folders deep enough that a name of more than `PART` bytes reaches the bound.
         let mut dir = root.clone();
         while PATH_MAX - NAME_ROOM - (dir.as_os_str().len() + 1) > WIDE {
@@ -621,7 +620,6 @@ mod tests {
         std::fs::write(&longest, "").unwrap();
         assert_eq!(glob(&longest), Ok(vec![PathBuf::from(&longest)]));
         assert_eq!(glob(&literal(PATH_MAX)), Ok(Vec::new()));
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     // Unix only: the folders are named with `/`.
@@ -629,9 +627,8 @@ mod tests {
     #[test]
     fn home_cut_at_path_max() {
         const PART: usize = 100;
-        let root = std::fs::canonicalize(std::env::temp_dir())
-            .unwrap()
-            .join(format!("tasty-ssh-config-gtil-{}", std::process::id()));
+        let folder = TestDir::new("gtil");
+        let root = std::fs::canonicalize(folder.path()).unwrap();
         // A folder whose path is `PATH_MAX - 3` bytes, so `<folder>/f` is `PATH_MAX - 1`.
         let want = PATH_MAX - 3;
         let mut dir = root.as_os_str().to_str().unwrap().to_string();
@@ -653,6 +650,5 @@ mod tests {
         );
         // The written pattern, not the one with the home, decides `GLOB_NOMATCH`.
         assert_eq!(glob_tilde(&home, "fgh", PATH_MAX), Ok(Vec::new()));
-        std::fs::remove_dir_all(&root).unwrap();
     }
 }

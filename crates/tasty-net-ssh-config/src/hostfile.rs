@@ -1419,6 +1419,7 @@ impl KnownHosts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
     fn string(v: &[u8]) -> Vec<u8> {
         let mut out = u32::try_from(v.len()).unwrap().to_be_bytes().to_vec();
@@ -1479,36 +1480,12 @@ mod tests {
         blob(&[kind, curve, &point])
     }
 
-    fn hosts(text: &str) -> (tempdir::Dir, KnownHosts) {
-        let dir = tempdir::Dir::new();
-        let path = dir.0.join("known_hosts");
+    fn hosts(text: &str) -> (TestDir, KnownHosts) {
+        let dir = TestDir::new("hostfile");
+        let path = dir.join("known_hosts");
         std::fs::write(&path, text).unwrap();
         let kh = KnownHosts::load(&[path]);
         (dir, kh)
-    }
-
-    mod tempdir {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static N: AtomicUsize = AtomicUsize::new(0);
-        pub(super) struct Dir(pub(super) std::path::PathBuf);
-        impl Dir {
-            pub(super) fn new() -> Dir {
-                let p = std::env::temp_dir().join(format!(
-                    "tasty-net-ssh-config-hostfile-{}-{}",
-                    std::process::id(),
-                    N.fetch_add(1, Ordering::SeqCst)
-                ));
-                std::fs::create_dir_all(&p).unwrap();
-                Dir(p)
-            }
-        }
-        impl Drop for Dir {
-            fn drop(&mut self) {
-                if let Err(e) = std::fs::remove_dir_all(&self.0) {
-                    eprintln!("remove {}: {e}", self.0.display());
-                }
-            }
-        }
     }
 
     fn q(name: &str) -> HostKeyQuery {
@@ -1620,7 +1597,7 @@ mod tests {
             line("ssh-ed25519", &a),
         );
         let (dir, kh) = hosts(&text);
-        let file = dir.0.join("known_hosts");
+        let file = dir.join("known_hosts");
         let at = |line| (file.clone(), line);
         // The first line has the key.
         assert_eq!(
@@ -1689,7 +1666,7 @@ mod tests {
             k = line("ssh-ed25519", &a)
         );
         let (dir, kh) = hosts(&text);
-        let file = dir.0.join("known_hosts");
+        let file = dir.join("known_hosts");
         assert_eq!(
             kh.check(&q("host.example"), &cert(5)),
             HostKeyVerdict::Match {
@@ -1723,7 +1700,7 @@ mod tests {
         assert_eq!(
             kh.check(&q("x"), &a),
             HostKeyVerdict::Revoked {
-                file: dir.0.join("known_hosts"),
+                file: dir.join("known_hosts"),
                 line: 1
             }
         );
@@ -1740,7 +1717,7 @@ mod tests {
         assert_eq!(
             kh.check(&q("host.example"), &cert(4)),
             HostKeyVerdict::Revoked {
-                file: dir.0.join("known_hosts"),
+                file: dir.join("known_hosts"),
                 line: 2
             }
         );
@@ -1748,7 +1725,7 @@ mod tests {
         assert_eq!(
             kh.check(&q("host.example"), &key),
             HostKeyVerdict::Match {
-                file: dir.0.join("known_hosts"),
+                file: dir.join("known_hosts"),
                 line: 1
             }
         );
@@ -1760,7 +1737,7 @@ mod tests {
         assert_eq!(
             kh.check(&q("host.example"), &cert(4)),
             HostKeyVerdict::Match {
-                file: dir.0.join("known_hosts"),
+                file: dir.join("known_hosts"),
                 line: 1
             }
         );
@@ -1773,7 +1750,7 @@ mod tests {
         assert_eq!(
             kh.check(&q("host.example"), &cert(4)),
             HostKeyVerdict::Revoked {
-                file: dir.0.join("known_hosts"),
+                file: dir.join("known_hosts"),
                 line: 2
             }
         );
@@ -1789,7 +1766,7 @@ mod tests {
              @revoked 10.0.0.9 {ka}\n"
         );
         let (dir, kh) = hosts(&text);
-        let file = dir.0.join("known_hosts");
+        let file = dir.join("known_hosts");
         let web = HostKeyQuery::for_host("web.example", 2222, None);
         let matched = HostKeyVerdict::Match {
             file: file.clone(),
@@ -1825,7 +1802,7 @@ mod tests {
         assert_eq!(
             kh.check_with_address(&web, Some("10.0.0.8"), &cert(4)),
             HostKeyVerdict::Match {
-                file: dir.0.join("known_hosts"),
+                file: dir.join("known_hosts"),
                 line: 1
             }
         );
@@ -1834,7 +1811,7 @@ mod tests {
         assert_eq!(
             kh.check_with_address(&plain, Some("10.0.0.7"), &ed25519_blob(4)),
             HostKeyVerdict::Match {
-                file: dir.0.join("known_hosts"),
+                file: dir.join("known_hosts"),
                 line: 1
             }
         );
@@ -1897,12 +1874,12 @@ mod tests {
 
     #[test]
     fn missing_files_are_skipped() {
-        let dir = tempdir::Dir::new();
-        let kh = KnownHosts::load(&[dir.0.join("none")]);
+        let dir = TestDir::new("hostfile");
+        let kh = KnownHosts::load(&[dir.join("none")]);
         assert_eq!(kh.files().count(), 0);
-        let path = dir.0.join("known_hosts");
+        let path = dir.join("known_hosts");
         std::fs::write(&path, "").unwrap();
-        let kh = KnownHosts::load(&[dir.0.join("none"), path]);
+        let kh = KnownHosts::load(&[dir.join("none"), path]);
         assert_eq!(kh.files().count(), 1, "the file that exists is opened");
     }
 
@@ -2165,14 +2142,14 @@ mod tests {
         assert_eq!(
             kh2.check_with_address(&web, Some("10.0.0.7"), &cert(4)),
             HostKeyVerdict::Match {
-                file: dir2.0.join("known_hosts"),
+                file: dir2.join("known_hosts"),
                 line: 1
             }
         );
         assert_eq!(
             kh2.check(&q("other.example"), &cert(4)),
             HostKeyVerdict::Revoked {
-                file: dir2.0.join("known_hosts"),
+                file: dir2.join("known_hosts"),
                 line: 3
             }
         );
@@ -2241,7 +2218,7 @@ mod tests {
             o = line("ssh-ed25519", &b)
         );
         let (dir, kh) = hosts(&text);
-        let file = dir.0.join("known_hosts");
+        let file = dir.join("known_hosts");
         let at = |host: &str, port: u16, alias: Option<&str>, key: &[u8]| {
             kh.check(&HostKeyQuery::for_host(host, port, alias), key)
         };
@@ -2298,8 +2275,8 @@ mod tests {
         second: &str,
         key: &[u8],
     ) -> (Vec<(PathBuf, usize)>, HostKeyVerdict, [PathBuf; 2]) {
-        let dir = tempdir::Dir::new();
-        let paths = [dir.0.join("first"), dir.0.join("second")];
+        let dir = TestDir::new("hostfile");
+        let paths = [dir.join("first"), dir.join("second")];
         std::fs::write(&paths[0], first).unwrap();
         std::fs::write(&paths[1], second).unwrap();
         let kh = KnownHosts::load(&paths);
@@ -2354,8 +2331,8 @@ mod tests {
         text.extend_from_slice(line("ssh-ed25519", &a).as_bytes());
         text.push(b'\n');
         text.extend_from_slice(format!("ok.example {}\n", line("ssh-ed25519", &a)).as_bytes());
-        let dir = tempdir::Dir::new();
-        let path = dir.0.join("known_hosts");
+        let dir = TestDir::new("hostfile");
+        let path = dir.join("known_hosts");
         std::fs::write(&path, &text).unwrap();
         let kh = KnownHosts::load(&[path]);
         // `from_utf8_lossy` would make the byte U+FFFD.

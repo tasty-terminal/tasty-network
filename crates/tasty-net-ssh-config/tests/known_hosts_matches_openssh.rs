@@ -22,6 +22,8 @@
 //! `TASTY_OPENSSH_REF_REQUIRED` is not empty and is skipped otherwise. Windows does not
 //! compare.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
@@ -158,14 +160,7 @@ fn matches_ssh_keygen_f() {
         "reference client version differs: want {OPENSSH_VERSION}, got {version:?}"
     );
 
-    let dir = std::env::temp_dir().join(format!(
-        "tasty-net-ssh-config-known-hosts-{}",
-        std::process::id()
-    ));
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).expect("remove an old copy");
-    }
-    std::fs::create_dir_all(&dir).expect("a temporary folder");
+    let dir = support::TestDir::new("known-hosts");
 
     // The keys: made here, never real host keys.
     let mut keys: Vec<(String, String)> = Vec::new();
@@ -350,7 +345,7 @@ fn matches_ssh_keygen_f() {
             );
         }
     }
-    std::fs::remove_dir_all(&dir).expect("remove the temporary folder");
+    dir.remove().expect("remove the temporary folder");
     println!(
         "ssh-keygen -F comparison: {queries} names, {listed_f} lines listed by -F, {listed_l} by -l -F, \
          {rejected_alike} names rejected alike, {without_port} port-less lookups, {} differences",

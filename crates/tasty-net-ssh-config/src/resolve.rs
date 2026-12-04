@@ -1492,11 +1492,7 @@ mod tests {
     #[test]
     fn an_include_of_path_max_bytes_is_skipped_before_the_home() {
         // `glob.c:200` judges the written length before the home of `~user` is looked up.
-        let dir = std::env::temp_dir().join(format!(
-            "tasty-net-ssh-config-long-include-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("a folder");
+        let dir = crate::test_dir::TestDir::new("long-include");
         let top = dir.join("config");
         let ctx = ResolveContext {
             local_user: Some("tester".to_string()),
@@ -1522,18 +1518,14 @@ mod tests {
         let f = short.refusal.expect("a refusal");
         assert_eq!(f.kind, RefusalKind::Undeterminable);
         assert_eq!(f.keyword.as_deref(), Some("include"));
-        std::fs::remove_dir_all(&dir).expect("remove the folder");
+        dir.remove().expect("remove the folder");
     }
 
     #[test]
     fn an_include_cut_at_a_nul_is_judged_by_its_head() {
         // Only the part before the NUL is the line, so a short `~user` Include with a long
         // tail after a NUL needs the home of the user like the same line without the tail.
-        let dir = std::env::temp_dir().join(format!(
-            "tasty-net-ssh-config-nul-include-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("a folder");
+        let dir = crate::test_dir::TestDir::new("nul-include");
         let top = dir.join("config");
         let ctx = ResolveContext {
             local_user: Some("tester".to_string()),
@@ -1555,6 +1547,6 @@ mod tests {
         assert_eq!(f.kind, RefusalKind::Undeterminable);
         assert_eq!(f.keyword.as_deref(), Some("include"));
         assert_eq!(f.origin, Some(Origin::File { path: top, line: 1 }));
-        std::fs::remove_dir_all(&dir).expect("remove the folder");
+        dir.remove().expect("remove the folder");
     }
 }
