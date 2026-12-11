@@ -49,19 +49,11 @@
 | SSH 백엔드 | 시스템 ssh와 내장(russh) 둘. `ssh.backend` `auto`(기본, OpenSSH를 찾으면 시스템, 못 찾으면 내장)·`system`·`embedded`. OS로 나누지 않음. 내장은 OpenSSH 파일을 같은 뜻으로 읽고, 구현하지 않은 지시어는 보이며 보안에 걸린 것은 거부. feature `system-ssh`·`embedded-ssh`(두 단계). 내장 = russh + OpenSSH 10.6p2 해석 이식(`tasty-net-ssh-config`, `BSD-2-Clause AND ISC AND SSH-short`). 모르는 지시어는 거부. exec·SFTP 포함 | [SSH 백엔드](ssh-backends.md) |
 | 동작 수준 | D1~D10(세 OS CI, SSH 정방향·역할 반전, P2P, rendezvous 서버, 원격 전체 시험, tasty 의존 없음, P2P 격리, 연결 목록, 설정값 노출). 다른 망 펀칭 실험은 넣지 않음(P1) | [동작 수준 기준](done-criteria.md) |
 
-## 남은 결정
-
-이 레포가 정하지 않는 것, 또는 사용자 확인이 필요한 것.
+## 사용자와 다른 레포가 정한 것
 
 | 항목 | 상태 | 누구 몫 |
 |---|---|---|
 | 한쪽만 새 버전인 두 기기 사이 attach가 안 되는 점(v1 거절) | 결정됨(2026-11-27): 마이그레이션 미지원, 허용 설정·호환 계층·안내 작업 없음. 거절 사유 문구로만 알린다 | 사용자 |
 | 펀칭 실험 기기·망·공인 서버 준비와 일정 | 결정됨(2026-11-27, Q1): hub rendezvous 배포 때 준비, 그 전엔 같은 망·로컬 서버로만 확인. 조건은 [P2P](p2p.md#필요한-조건-hub-rendezvous-배포-때) | 사용자 |
 | 다른 서버를 쓰는 두 기기, 직접 경로 전 데이터 보류(Q3·Q4) | 결정됨(2026-11-27): 같은 서버의 기기끼리만 연결되고 다른 서버면 `PeerNotFound`. 중계 경로가 없어 데이터는 언제나 직접 경로로만 간다([P2P](p2p.md#정책)) | 사용자 |
-| hub rendezvous의 접근 정책(누구의 기기 ID를 받을지) | 미정 | hub |
-| tasty 기본 rendezvous 서버 주소와 서버 공개키 | 미정. hub rendezvous 배포 때 정함 | hub, tasty |
-| 판단필요: hub rendezvous에 두 번째 공인 IP를 둘지 | hub rendezvous 배포 때 결정(Q1). 두 번째 IP가 없으면 주소 의존 매핑 NAT를 가르지 못해 `independent_port_only`로 보고 시도한다(실패하면 연결 실패). 있으면 주소 의존 매핑 NAT를 `dependent`로 가른다. 두 기기가 모두 `dependent`일 때만 호스트 후보만 시도한다(한쪽만이면 모든 후보로 시도). 추천: 처음에는 IP 하나 + 포트 둘로 시작하고 펀칭 실험(P1)에서 주소 의존 매핑의 비율을 보고 정한다([P2P](p2p.md#nat-판별)) | hub, 사용자 |
-| 판단필요: 서버 신뢰 방식 | hub rendezvous 배포 때 결정(Q1). 지금 설계는 서버 공개키 고정(raw public key)이다. 대안은 도메인 인증서(WebPKI)다. 키 고정은 공용 인증 기관에 기대지 않고 기기 사이와 같은 코드를 쓰지만, 서버 키를 바꾸면 tasty 설정의 공개키도 바꿔야 한다. 추천: 키 고정. 키 교체 절차(새 키를 미리 설정에 더해 두는 두 키 허용)는 hub rendezvous 배포 때 정한다([rendezvous](rendezvous.md#기기-인증)) | hub, tasty |
-| 토폴로지 원격 응답에 실을 workspace 메타데이터 범위(이름·ID) | 미정 | tasty 제품 결정 |
-| 페어링 메시지를 나르는 경로와 승인 화면 | 미정 | tasty 제품 결정 |
 | D11(모바일 target 빌드 검사)과 내장 SSH 백엔드 attach 시험을 동작 수준 기준에 넣을지 | 결정됨(director 2931): D11은 넣는다. 내장 SSH attach는 [모바일 공개 전 기준](done-criteria.md#모바일-공개-전-기준)으로 따로 두고, 그 기준 전에는 내장 폴백을 켠 릴리스를 내지 않는다([내장 폴백 활성 기준](done-criteria.md#내장-폴백-활성-기준)). D11의 CI 잡은 `mobile-android`·`mobile-ios`다([모바일](mobile.md#d-기준과의-관계)) | director |
