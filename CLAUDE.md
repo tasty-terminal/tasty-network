@@ -15,27 +15,7 @@
 
 ## 빌드·검사
 
-검사 명령은 `scripts/check.sh` 하나다. git 훅과 CI가 같은 단계를 부른다.
-
-| 명령 | 하는 일 |
-|---|---|
-| `bash scripts/check.sh` | fmt, shellcheck, no-tasty-deps, p2p-isolation, no-hidden-constants, no-process-spawn, clippy, test, transport-no-ssh, transport-no-p2p |
-| `bash scripts/check.sh fmt` | `cargo fmt --all --check` |
-| `bash scripts/check.sh lint` | `cargo clippy --workspace --all-targets --locked -- -D warnings` |
-| `bash scripts/check.sh test` | `cargo test --workspace --locked`. cargo 시험 단계(`test`·`cargo-test`·`transport-no-*`)는 모두 시험 임시 폴더 검사(`scripts/check-test-tmpdir.sh`, 자체 시험 포함)를 거쳐 실행마다 새 전용 임시 폴더에서 돌고, 시험이 거기 항목을 남기면 이름을 찍고 실패한다 |
-| `bash scripts/check.sh cargo-test [ARGS]` | `cargo test --locked ARGS`(`--workspace` 없음)를 같은 임시 폴더 검사로 돌린다. CI의 크레이트·feature 지정 시험 단계가 부른다 |
-| `bash scripts/check.sh transport-no-ssh` | (판정 자체 시험 포함) `tasty-net-transport`를 `--no-default-features`(SSH 없음)로 clippy·test·doc(깨진 문서 링크는 실패)하고, 그 `cargo tree`에 `tasty-net-ssh`가 없는지 확인(기본 feature 그래프와 대조) |
-| `bash scripts/check.sh transport-no-p2p` | (판정 자체 시험 포함) `p2p`가 꺼진 `tasty-net-transport`의 일반 의존 그래프에 `tasty-net-p2p`·quinn·rustls 등(내장 SSH가 없으면 tokio도)과 tracing의 `log` feature가 없는지 확인(`--features p2p` 그래프와 대조)하고, 기본 조합의 clippy·test·doc과 `--no-default-features --features p2p`의 clippy·doc을 돌린다 |
-| `bash scripts/check.sh p2p-isolation` | P2P 크레이트의 workspace 안 의존 범위(자체 시험 포함) |
-| `bash scripts/check.sh no-hidden-constants` | 설정 모듈 밖 숨은 동작값 없음과 설정 표 키 대조(자체 시험 포함, 목록 `scripts/no-hidden-constants.list`) |
-| `bash scripts/check.sh no-process-spawn` | 모바일 대상 라이브러리 코드에 다른 프로그램 실행(`std::process`의 실행 항목, `CommandExt`, `tokio::process`) 없음(자체 시험 포함) |
-| `bash scripts/check.sh p2p-example-pair` | 서버와 `p2p_peer` 예제 두 개를 루프백에 띄워 펀칭·echo와 세 프로세스 종료를 상한 안에서 확인(자체 시험 포함, `all`에 없고 CI의 clippy·test 잡이 부른다) |
-| `bash scripts/check.sh deny` | cargo deny의 licenses·bans·sources (`deny.toml`) |
-| `bash scripts/check.sh mobile-check <target>…` | (의존 쪽 검사 자체 시험 포함) 모바일 target마다 `scripts/mobile-crates.list`의 조합을 `cargo check --lib`하고 의존 쪽 검사(`scripts/check-mobile-deps.sh`). target·NDK·Xcode가 없으면 건너뛰고 알린다(`MOBILE_CHECK_REQUIRE=1`이면 실패, `all`에 없고 CI의 `mobile-android`·`mobile-ios` 잡이 부른다) |
-| `bash scripts/check.sh ffi-bindgen` | (판정 자체 시험 포함) 시험용 cdylib(`tasty-net-ffi`를 rlib으로 싣는다) 하나에서 고정판 생성기로 Kotlin·Swift를 라이브러리 모드로 만들고 두 네임스페이스·Kotlin 패키지·export 심벌을 확인한 뒤 생성 Kotlin을 고정 판 kotlinc로 컴파일(컴파일러·JNA jar는 `scripts/install-kotlinc.sh`, java 필요, 없으면 실패. 생성물은 버린다, `all`에 없고 CI의 Linux clippy·test 잡이 부른다) |
-| `bash scripts/check.sh ffi-swift` | (판정 자체 시험 포함) `ffi-bindgen`과 같은 생성·판정 뒤 생성 Swift를 `swiftc -typecheck`(macOS 전용, 다른 OS는 판정 불가. `all`에 없고 CI의 macOS clippy·test 잡이 부른다) |
-
-단계 목록의 정본은 `bash scripts/check.sh help`다. `Cargo.lock`은 커밋한다. 의존을 해석하는 cargo 명령(clippy·test·check·tree·doc·metadata·deny·fetch)은 `--locked`로 돌린다. `cargo fmt`는 의존을 해석하지 않아 그 옵션이 없다.
+검사 명령은 `scripts/check.sh` 하나다. git 훅과 CI가 같은 단계를 부른다. 인자 없이 돌리면 전체 검사(`all`)이고, 단계 이름을 주면 그 단계만 돈다. 단계 목록과 단계별로 하는 일, `all`에 들지 않는 단계의 정본은 `bash scripts/check.sh help`다. `Cargo.lock`은 커밋한다. 의존을 해석하는 cargo 명령(clippy·test·check·tree·doc·metadata·deny·fetch)은 `--locked`로 돌린다. `cargo fmt`는 의존을 해석하지 않아 그 옵션이 없다.
 
 ## 버전·태그
 
