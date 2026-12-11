@@ -20,13 +20,13 @@
 | D10 | 설정값 노출 | `settings_list_matches_query`(p2p, rendezvous, transport, identity, topology, ssh), `defaults_match_design_tables`(같은 범위), `dependency_defaults_match_source`·`dependency_setters_are_covered`·`dependency_settings_are_applied`·`connection_reports_applied_settings`(p2p), `ssh_connection_reports_applied_sources`·`an_accepted_entry_shows_where_each_value_came_from`(transport), `applied_options_show_which_value_wins`(ssh), CI 단계 `no-hidden-constants`와 그 검사 자체의 시험(`scripts/check.sh no-hidden-constants`) | 설정 항목 전체와 조회 결과가 같고 출처가 맞으며, 코드 기본값의 단일 원천이 설계 표와 같고, 고정판의 공개 setter가 모두 표에 있고, 의존성 설정과 고정값이 실제로 들어가며, 연결별 출처(`server` 포함)가 맞고, 허용 목록 밖의 숨은 리터럴이 없음([CI와 시험 환경](testing.md#설정값-시험)). 대상은 P2P·rendezvous·transport·frame·identity·topology·ssh 크레이트이고(frame은 와이어 형식 값만 남는다), 그 밖의 크레이트는 규칙을 맞출 때 더한다 | D1 실행의 잡 로그와 단계 결론 |
 | D11 | 모바일 target 빌드 검사 | D1과 같은 CI 실행의 `mobile-android`(ubuntu-latest + NDK)·`mobile-ios`(macos-latest) 잡에서 검사 단계 `mobile-check`와 정적 검사 단계 `no-process-spawn`(`mobile-android` 잡). 잡 구성은 [CI](../dev-guide/ci.md#모바일-cross-check) | `aarch64-linux-android`·`x86_64-linux-android`·`aarch64-apple-ios`·`aarch64-apple-ios-sim`에서 [모바일](mobile.md#모바일-cross-check) 표의 크레이트·feature 조합 가운데 판정 sha에서 "목록에 드는 때"를 채운 행 전체의 `cargo check --locked`가 성공하고, 모바일에서 컴파일되는 자리에 다른 프로그램 실행 코드가 없음. `tasty-net-ffi`가 있으면 Kotlin·Swift 생성 성공 | D1과 같은 CI 실행의 실행 ID, 잡별·단계별 결론 |
 
-D11은 director 2931로 넣었다. 잡이 생기기 전에는 D11이 미실행이므로 미충족이다(아래 판정 규칙 3).
+잡이 생기기 전에는 D11이 미실행이므로 미충족이다(아래 판정 규칙 3).
 
 기준에 넣지 않은 것과 이유:
 
 - 토폴로지: 지금 tasty에 없는 새 기능이고 전송 API에 영향을 주지 않는다. 단위 시험은 D1에 포함되어 돈다.
 - 다른 망 사이의 펀칭 실험: [P2P](p2p.md#동작-수준-기준과의-관계)에 근거를 적었다. 아래 P1로 둔다.
-- 내장 SSH 백엔드 attach 시험: tasty 전환은 데스크톱 동작을 시스템 ssh 백엔드로 옮기는 일이라 내장 백엔드와 무관하게 시작할 수 있다(director 2931). 아래 "모바일 공개 전 기준" E1로 둔다.
+- 내장 SSH 백엔드 attach 시험: tasty 전환은 데스크톱 동작을 시스템 ssh 백엔드로 옮기는 일이라 내장 백엔드와 무관하게 시작할 수 있다. 아래 "모바일 공개 전 기준" E1로 둔다.
 
 ## 판정 규칙
 
@@ -71,7 +71,7 @@ S = `3caf273a7151cbd480944f20a752014186ff2f4f`(develop). CI 실행은 `CI` 46313
 
 ## 모바일 공개 전 기준
 
-이 절은 tasty 전환 시작 판단에 쓰지 않는다. tasty-android 앱이 내장 SSH 백엔드로 원격에 붙는 기능을 사용자에게 내놓기 전의 조건이다(director 2931). 판정 규칙은 위와 같다(한 sha, `ok` 줄, 미실행은 미충족). 태그 조건으로 쓸 때의 판정 커밋은 [버전·호환](versioning.md#태그와-브랜치)을 따른다. E1의 시험은 두 백엔드를 함께 켠 빌드에서 돈다. 이 레포의 기본 조합(E1 전에는 `system-ssh`만)으로는 증거가 나오지 않으므로, E1을 판정할 CI 조합은 내장 SSH 백엔드 작업이 만든다([SSH 백엔드의 따로 정한 것](ssh-backends.md#따로-정한-것)).
+이 절은 tasty 전환 시작 판단에 쓰지 않는다. tasty-android 앱이 내장 SSH 백엔드로 원격에 붙는 기능을 사용자에게 내놓기 전의 조건이다. 판정 규칙은 위와 같다(한 sha, `ok` 줄, 미실행은 미충족). 태그 조건으로 쓸 때의 판정 커밋은 [버전·호환](versioning.md#태그와-브랜치)을 따른다. E1의 시험은 두 백엔드를 함께 켠 빌드에서 돈다. 이 레포의 기본 조합(E1 전에는 `system-ssh`만)으로는 증거가 나오지 않으므로, E1을 판정할 CI 조합은 내장 SSH 백엔드 작업이 만든다([SSH 백엔드의 따로 정한 것](ssh-backends.md#따로-정한-것)).
 
 | # | 항목 | 판정 대상 | 확인하는 것(요약) | 증거 형태 |
 |---|---|---|---|---|
@@ -79,4 +79,4 @@ S = `3caf273a7151cbd480944f20a752014186ff2f4f`(develop). CI 실행은 `CI` 46313
 
 ## 내장 폴백 활성 기준
 
-E1이 충족되기 전에는 `ssh.backend = auto`가 내장 백엔드로 떨어지는 폴백이 동작하는 빌드를 tasty 릴리스로 내지 않는다(director 2931). 그 폴백은 두 백엔드(`system-ssh`·`embedded-ssh`)가 함께 빌드되면 동작한다([선택 규칙](ssh-backends.md#선택-규칙)). 그래서 이 레포는 E1 전에 `embedded-ssh`를 기본 feature에 넣지 않고([SSH 백엔드 feature 계약](ssh-backends.md#2단계-내장-백엔드-이식-크레이트-뒤)), tasty도 E1 전에는 데스크톱 빌드에서 `embedded-ssh`를 켜지 않는다. 그 전의 tasty 전환 태그에서는 기본 빌드가 `system-ssh`만이므로 `auto`가 OpenSSH를 찾지 못하면 지금처럼 시스템 ssh 없음 오류로 끝난다([선택 규칙](ssh-backends.md#선택-규칙)).
+E1이 충족되기 전에는 `ssh.backend = auto`가 내장 백엔드로 떨어지는 폴백이 동작하는 빌드를 tasty 릴리스로 내지 않는다. 그 폴백은 두 백엔드(`system-ssh`·`embedded-ssh`)가 함께 빌드되면 동작한다([선택 규칙](ssh-backends.md#선택-규칙)). 그래서 이 레포는 E1 전에 `embedded-ssh`를 기본 feature에 넣지 않고([SSH 백엔드 feature 계약](ssh-backends.md#2단계-내장-백엔드-이식-크레이트-뒤)), tasty도 E1 전에는 데스크톱 빌드에서 `embedded-ssh`를 켜지 않는다. 그 전의 tasty 전환 태그에서는 기본 빌드가 `system-ssh`만이므로 `auto`가 OpenSSH를 찾지 못하면 지금처럼 시스템 ssh 없음 오류로 끝난다([선택 규칙](ssh-backends.md#선택-규칙)).
