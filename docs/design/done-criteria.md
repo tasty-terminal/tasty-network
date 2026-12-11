@@ -67,7 +67,7 @@ S = `3caf273a7151cbd480944f20a752014186ff2f4f`(develop). CI 실행은 `CI` 46313
 
 | # | 항목 | 증거 형태 |
 |---|---|---|
-| P1 | hub rendezvous 배포 때 다른 망 사이 펀칭 실험으로 서버 설정 `punch_window`·`quic_handshake_timeout`과 기기 설정 `punch.probe_interval`의 기본값을 확정하고 반영. 망 조합별 성공률을 기록 | [P2P](p2p.md#결과-실험-뒤-채운다) 표, 반영 커밋 sha |
+| P1 | hub rendezvous 배포 때 다른 망 사이 펀칭 실험으로 서버 설정 `punch_window`·`quic_handshake_timeout`과 기기 설정 `punch.probe_interval`의 기본값을 확정하고 반영. 망 조합별 성공률을 기록 | [P2P](p2p.md#결과) 표, 반영 커밋 sha |
 
 ## 모바일 공개 전 기준
 
