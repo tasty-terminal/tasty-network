@@ -10,10 +10,10 @@
 | 2026-11-27 | "그냥 tasty 구현쪽에서 옵션에 ssh 관련 설정을 넣으면 될거야" | 백엔드 선택, 파일 위치, 덮어쓰기 값을 라이브러리 설정값으로 받는다([설정값](#설정값)) |
 | 2026-11-27 | "그리고 자체 ssh의 설정파일이나 키파일 자체는 Openssh랑 동일한 방식으로 최대한 동작 가능하게 해" | 내장 백엔드는 OpenSSH와 같은 형식의 파일을 같은 뜻으로 읽는다. 앞 결정의 "OpenSSH 파일을 흉내 내지 않는다"는 철회됐다 |
 | 2026-11-27 | 추가 결정 4: 내장 SSH는 "russh + OpenSSH 해석 이식", 모르는 키워드는 "OpenSSH처럼 거부 + 구분", 라이선스는 "별도 크레이트로 분리" | 연결과 암호는 russh가 맡는다. 설정 해석과 known_hosts 해석은 OpenSSH 코드를 옮긴 [이식 크레이트](#openssh-해석-이식-크레이트)가 맡는다. [지시어 분류](#지시어-분류), [호스트 키 판정](#호스트-키-판정), [알고리즘](#알고리즘) |
-| 2026-11-27 | 추가 결정 4의 기술 판단(director): russh 보안 패치를 따라가고 CI에 cargo-audit를 둔다. `@cert-authority` 줄은 1단계에서 믿지 않는다. ppk처럼 OpenSSH가 읽지 못하는 키 형식은 읽지 않는다. 모바일은 앱 저장소의 `ssh/` 폴더를 `~/.ssh`로 본다. 암호 백엔드는 ring이다. `ssh-key =0.7.0-rc.12` 고정을 위험으로 적는다 | 아래 각 절 |
+| 2026-11-27 | 추가 결정 4의 기술 판단: russh 보안 패치를 따라가고 CI에 cargo-audit를 둔다. `@cert-authority` 줄은 1단계에서 믿지 않는다. ppk처럼 OpenSSH가 읽지 못하는 키 형식은 읽지 않는다. 모바일은 앱 저장소의 `ssh/` 폴더를 `~/.ssh`로 본다. 암호 백엔드는 ring이다. `ssh-key =0.7.0-rc.12` 고정을 위험으로 적는다 | 아래 각 절 |
 | 2026-11-27 | tasty-android는 원격 파일을 SFTP로, Git 정보를 원격 git 명령(exec 채널)으로 가져온다 | [터널·exec·SFTP](#터널execsftp) |
 | 2026-11-27 | 이식 크레이트 라이선스는 `BSD-2-Clause AND ISC AND SSH-short`. 거부는 무시하면 보안이 약해지는 지시어에만, 제공하지 않는 인증 방법을 켜는 지시어는 표시하고 다음 인증으로 진행 | [라이선스](#라이선스), [지시어 분류](#지시어-분류) |
-| 2026-11-27 | 2881 분류 기준의 둘째 종류(다른 호스트·경로로 연결되는 값) 확장, `ChannelTimeout` 지원, 확인 끄기 값의 표시를 승인. 내장 SSH attach 시험은 동작 수준 기준과 따로 둔다 | [지시어 분류](#지시어-분류), [선택 규칙](#선택-규칙), [동작 수준 기준](done-criteria.md#모바일-공개-전-기준) |
+| 2026-11-27 | 분류 기준의 둘째 종류(다른 호스트·경로로 연결되는 값) 확장, `ChannelTimeout` 지원, 확인 끄기 값의 표시를 승인. 내장 SSH attach 시험은 동작 수준 기준과 따로 둔다 | [지시어 분류](#지시어-분류), [선택 규칙](#선택-규칙), [동작 수준 기준](done-criteria.md#모바일-공개-전-기준) |
 | 2026-11-27 | 원본(`openbsd-compat`)의 구조·변수 이름·경계 처리를 단계별로 따르는 코드는 파생으로 보고 원본 고지와 SPDX 식을 맞춘다. 이식 크레이트 라이선스에 `BSD-3-Clause`를 더한다 | [라이선스](#라이선스) |
 | 2026-11-28 | OS libc 차이로 내장 백엔드가 같은 OS의 시스템 ssh와 다른 주소로 붙으면 접속 대상이 바뀐다(대상·경로가 바뀌는 것은 안전하게). 숫자 주소를 실행 OS의 libc 규칙에 맞추고, 맞출 수 없는 표기는 거부하고 사유를 보인다. 시험은 OS별 기대값 표로 한다 | [옮기는 원본](#옮기는-원본)의 숫자 주소, [따로 정한 것](#따로-정한-것) |
 
@@ -520,8 +520,8 @@ enum HostKeyVerdict { Match { file, line }, Mismatch { file, line }, Revoked { f
   | 3조항 BSD | `openbsd-compat/fmt_scaled.c`(Ian F. Darwin), `openbsd-compat/vis.c`·`glob.c`(Regents of the University of California) | `BSD-3-Clause` |
   | 공개 도메인 | `openbsd-compat/charclass.h`(Todd C. Miller), `crypto_api.h`(Markus Friedl, 이식 2단계) | 없음(고지만 둔다) |
 
-- `scan_scaled`(`RekeyLimit`, `src/scaled.rs`)와 `vis`(`EscapeChar` 출력, `options.rs`의 `vis_white`)는 원본(`openbsd-compat/fmt_scaled.c:75`–`:229`, `vis.c:61`–`:144`)의 구조·변수·경계 처리를 단계별로 따르므로 파생으로 표시하고 원본 고지를 둔다. `glob(3)`(`Include`, `src/glob.rs`)는 Gate 4에서 `openbsd-compat/glob.c`(`glob`·`glob0`~`glob3`·`match`·`g_charclass`)와 `charclass.h`를 그대로 옮겨 다시 썼으므로 같은 기준으로 파생이고 두 파일의 고지를 둔다(glob.c 3조항 BSD, charclass.h 공개 도메인).
-- 숫자 주소의 판정과 표기(`misc.rs`의 `numeric_host`·`numeric_text`, `getaddrinfo(AI_NUMERICHOST)`·`getnameinfo(NI_NUMERICHOST)` 대신)는 옮긴 원본이 없다. glibc·bionic·Apple Libinfo·Libc 소스에서 읽은 규칙(위 [옮기는 원본](#옮기는-원본)의 숫자 주소)을 이 크레이트가 새로 쓴 코드다. 원본의 구조와 변수를 따르지 않으므로(조각으로 나눠 읽는다) director 3000 기준의 파생이 아니다.
+- `scan_scaled`(`RekeyLimit`, `src/scaled.rs`)와 `vis`(`EscapeChar` 출력, `options.rs`의 `vis_white`)는 원본(`openbsd-compat/fmt_scaled.c:75`–`:229`, `vis.c:61`–`:144`)의 구조·변수·경계 처리를 단계별로 따르므로 파생으로 표시하고 원본 고지를 둔다. `glob(3)`(`Include`, `src/glob.rs`)는 검토에서 `openbsd-compat/glob.c`(`glob`·`glob0`~`glob3`·`match`·`g_charclass`)와 `charclass.h`를 그대로 옮겨 다시 썼으므로 같은 기준으로 파생이고 두 파일의 고지를 둔다(glob.c 3조항 BSD, charclass.h 공개 도메인).
+- 숫자 주소의 판정과 표기(`misc.rs`의 `numeric_host`·`numeric_text`, `getaddrinfo(AI_NUMERICHOST)`·`getnameinfo(NI_NUMERICHOST)` 대신)는 옮긴 원본이 없다. glibc·bionic·Apple Libinfo·Libc 소스에서 읽은 규칙(위 [옮기는 원본](#옮기는-원본)의 숫자 주소)을 이 크레이트가 새로 쓴 코드다. 원본의 구조와 변수를 따르지 않으므로(조각으로 나눠 읽는다) 위 파생 기준(원본의 구조·변수 이름·경계 처리를 단계별로 따르는 코드)의 파생이 아니다.
 
 - Tatu Ylonen 조항은 파생물을 그렇게 표시하라고 요구한다("Any derived versions of this software must be clearly marked as such"). 옮긴 파일마다 원본 파일의 저작권 고지를 그대로 두고 `derived from OpenSSH, modified`를 적는 것으로 이 요구를 지킨다. 원본 파일과 함수를 모듈 문서에 적는다.
 - 나머지 크레이트는 MIT 그대로다. `deny.toml`의 허용 목록에 `BSD-2-Clause`와 `ISC`는 이미 있고, `SSH-short`는 이식 크레이트 작업이 더한다. cargo-deny가 `SSH-short`를 받지 못하면(라이선스 식을 해석하지 못하거나 허용 목록에 넣지 못하면) 그 작업은 다른 표기나 예외 설정으로 돌아가지 않고 보고한다.
@@ -559,9 +559,9 @@ OpenSSH 10.6p2의 `keywords[]`(`readconf.c:178`–`:325`)에는 132개 항목이
 | 배포판이 더한 지시어 | 업스트림에 없는 이름이지만 모르는 지시어로 거부하지 않는다. 읽고 적용하지 않는다(아래 "배포판이 더한 지시어") | `shown` |
 | 모르는 지시어 | 파일 전체를 거부한다(아래) | `refused` / `ignored` |
 
-거부와 표시를 가르는 기준(director 2881이 추가 결정 4의 "보안 관련"을 다듬었다): 묻는 것은 "그 값을 구현하지 않고 무시하면 무엇이 되는가"다.
+거부와 표시를 가르는 기준(추가 결정 4의 "보안 관련"을 다듬은 것이다): 묻는 것은 "그 값을 구현하지 않고 무시하면 무엇이 되는가"다.
 
-- 거부: 무시하면 보안이 약해지는 값. 호스트 키 확인과 그 근거(known_hosts, 폐기 목록, DNS 지문), 알고리즘 허용 범위, 인증서 신뢰, 사용자가 요구한 인증 방식의 강도다. 또 무시하면 다른 호스트나 다른 경로로 연결되는 값(대상 이름 바꾸기, 프록시, 나가는 인터페이스, 블록 적용을 판정할 수 없는 `Match`)도 거부한다. 이 둘째 종류는 director 2881의 예(호스트 키·known_hosts·알고리즘·인증서) 밖으로 넓힌 것이다. 근거: 연결 상대나 경로가 바뀌면 사용자가 정한 대상을 확인한다는 호스트 키 확인이 뜻을 잃는다(바뀐 상대의 키를 그 상대로 확인할 뿐이다). 사용자가 정하지 않은 상대에게 인증 정보를 내밀게 되는 것도 같다.
+- 거부: 무시하면 보안이 약해지는 값. 호스트 키 확인과 그 근거(known_hosts, 폐기 목록, DNS 지문), 알고리즘 허용 범위, 인증서 신뢰, 사용자가 요구한 인증 방식의 강도다. 또 무시하면 다른 호스트나 다른 경로로 연결되는 값(대상 이름 바꾸기, 프록시, 나가는 인터페이스, 블록 적용을 판정할 수 없는 `Match`)도 거부한다. 이 둘째 종류는 처음 든 예(호스트 키·known_hosts·알고리즘·인증서) 밖으로 넓힌 것이다. 근거: 연결 상대나 경로가 바뀌면 사용자가 정한 대상을 확인한다는 호스트 키 확인이 뜻을 잃는다(바뀐 상대의 키를 그 상대로 확인할 뿐이다). 사용자가 정하지 않은 상대에게 인증 정보를 내밀게 되는 것도 같다.
 - 표시하고 계속: 무시하면 그 기능을 쓰지 않을 뿐인 값. 제공하지 않는 인증 방법이나 키 소스를 켜는 값(GSSAPI, hostbased, PKCS#11, 보안 키 제공자)은 그 방법을 시도하지 않고 다음 인증 방법으로 넘어간다. OpenSSH도 그 방법이 실패하면 다음으로 넘어가므로 결과는 그 방법이 실패한 OpenSSH와 같다. 상대에게 기능을 넘기는 값(agent·X11·포워딩·자격 위임), 연결 뒤 로컬 명령, 표시·로그 값도 같다.
 - 근거 사례: Fedora·RHEL 계열은 시스템 설정 `/etc/ssh/ssh_config.d/50-redhat.conf`에서 `GSSAPIAuthentication yes`를 켠다. 이것을 거부하면 그런 호스트에서 내장 백엔드의 모든 연결이 막힌다.
 
