@@ -2190,6 +2190,7 @@ version = "0.3.1"
 dependencies = [
  "getrandom 0.4.3",
  "quinn",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",

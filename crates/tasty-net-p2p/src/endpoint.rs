@@ -563,6 +563,15 @@ fn lock_key_dir(dir: &std::path::Path) -> Result<File, P2pError> {
         .write(true)
         .open(dir.join(LOCK_FILE))
         .map_err(P2pError::Io)?;
+    // Use the same nonblocking flock on Android and in the Linux lifecycle tests.
+    // The file stays in KeyHold until the endpoint is off.
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(file),
+        Err(rustix::io::Errno::WOULDBLOCK) => Err(P2pError::EndpointInUse),
+        Err(e) => Err(P2pError::Io(e.into())),
+    }
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => Err(P2pError::EndpointInUse),

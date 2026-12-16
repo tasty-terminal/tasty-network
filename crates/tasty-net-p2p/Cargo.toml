@@ -24,6 +24,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tracing = "0.1"
 
+[target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
+# Rust 1.96's std::fs::File::try_lock is unsupported on Android.
+rustix = { version = "1", features = ["fs"] }
+
 # The punch measurement's line building has unit tests; cargo test runs them.
 [[example]]
 name = "punch_probe"
