@@ -34,6 +34,7 @@ pub(crate) enum Purpose<'a> {
     /// A command on an `exec` channel: `sessiontype default` and the command (`ssh -o
     /// SessionType=default <target> -- <command>`).
     Exec(&'a str),
+    Shell,
     /// SFTP: `sessiontype subsystem` and the command `sftp` (`ssh -s <target> sftp`).
     Sftp,
 }
@@ -42,7 +43,7 @@ impl Purpose<'_> {
     /// The remote command `Match command` sees (`None` for a tunnel).
     fn command(self) -> Option<String> {
         match self {
-            Purpose::Tunnel => None,
+            Purpose::Tunnel | Purpose::Shell => None,
             Purpose::Discovery(command) | Purpose::Exec(command) => Some(command.to_string()),
             Purpose::Sftp => Some(SFTP_SUBSYSTEM.to_string()),
         }
@@ -188,7 +189,9 @@ fn command_line(
             value: CommandLine::NoCommand,
             label: "forced".into(),
         },
-        Purpose::Discovery(_) | Purpose::Exec(_) => option("SessionType=default".into(), "forced"),
+        Purpose::Discovery(_) | Purpose::Exec(_) | Purpose::Shell => {
+            option("SessionType=default".into(), "forced")
+        }
         Purpose::Sftp => CommandLineValue {
             value: CommandLine::Subsystem,
             label: "forced".into(),

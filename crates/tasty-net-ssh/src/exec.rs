@@ -171,6 +171,12 @@ impl From<SshBackendError> for ExecError {
 /// The input side a backend gives an [`SshExec`]: writes to the command's stdin and the ends
 /// of the exec. Each call may block (the backend waits for its runtime).
 pub(crate) trait ExecControl: Send + Sync {
+    fn resize(&self, _cols: u32, _rows: u32) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "no terminal on this channel",
+        ))
+    }
     /// Sends `data` to the command's stdin.
     fn write(&self, data: &[u8]) -> io::Result<()>;
     /// Ends the command's stdin (`EOF`).
@@ -459,6 +465,15 @@ impl fmt::Debug for ExecStdinHandle {
 }
 
 impl ExecStdinHandle {
+    /// Resize a remote PTY while another thread is reading the shell output.
+    pub fn resize(&self, cols: u32, rows: u32) -> io::Result<()> {
+        let _order = self.input.order();
+        if self.input.state.ended() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        self.input.control.resize(cols, rows)
+    }
+
     /// Sends all of `data` to the command's stdin, as a write to [`SshExec::stdin`]: it blocks
     /// until the channel takes the data, and fails with `BrokenPipe` once the exec ended (or
     /// its stdin was closed).

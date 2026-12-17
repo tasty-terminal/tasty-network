@@ -214,6 +214,7 @@ OpenSSH의 `Match command`·`Match sessiontype`은 용도와 명령에 따라 �
 | exec | `exec` | 앱이 준 명령 문자열 | `ssh -o SessionType=default <대상 옵션> <대상> -- <명령>` |
 | SFTP | `subsystem` | `sftp` | `ssh -s <대상 옵션> <대상> sftp` |
 
+- 내장 백엔드의 대화형 셸은 `SshConnector::shell`로 연다. `xterm-256color` PTY와 초기 열·행 수를 요청하고 서버가 수락한 뒤에만 `shell`을 요청한다. 셸의 입력과 출력은 exec 채널과 같은 API를 쓰고 `ExecStdinHandle::resize`로 `window-change`를 보낸다. PTY 거절 시 일반 명령으로 재시도하지 않는다.
 - exec의 명령은 비어 있으면 안 된다. 빈 명령은 OpenSSH에서 셸 세션(`sessiontype` `shell`)이 되지만 이 API는 대화형 셸을 열지 않으므로 `exec`가 연결 전에 `ExecError::EmptyCommand`로 거절한다.
 - 내장 백엔드의 세션 키는 해석 결과 가운데 연결을 정하는 값의 묶음이다: 실제 호스트·포트·사용자, `ProxyJump` 홉별 해석 결과, 호스트 키 판정 값(`HostKeyAlias`·known_hosts 파일·`StrictHostKeyChecking`·`CheckHostIP`·`RevokedHostKeys`·`RequiredRSASize`), 알고리즘 목록, 인증 값(`IdentityFile`·`CertificateFile`·`IdentitiesOnly`·`IdentityAgent`·`PreferredAuthentications`와 방법별 켜기, 대상에 준 메모리 키의 공개키 지문 목록([android 요구](#android-요구의-자리) #2)), `BindAddress`·`AddressFamily`·`ConnectTimeout`·`ServerAlive*`·`RekeyLimit`. 키가 같은 열린 세션이 있으면 그 위에 채널을 연다. 다르면 새 세션을 연다. 메모리 키가 다른 두 대상은 서버·사용자가 같아도 세션을 함께 쓰지 않는다(한 키의 권한으로 다른 키의 호출이 돌지 않게). transport가 터널을 함께 쓰는 키(`TunnelKey`)에도 같은 지문 목록이 든다.
 - 채널마다 다른 값(`SendEnv`·`SetEnv`·`RemoteCommand`·`RequestTTY`)은 세션 키에 들지 않고 그 채널에만 쓴다.

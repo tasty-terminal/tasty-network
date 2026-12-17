@@ -344,6 +344,7 @@ table	crates/tasty-net-ssh/src/settings.rs	transport.md	SSH 크레이트 설정�
 allow	crates/tasty-net-ssh/src/system/cancel.rs	next_id.fetch_add(1,	자식 등록 번호를 하나씩 늘린다
 allow	crates/tasty-net-ssh/src/backend.rs	const ANY_EXECUTE_BIT: u32 = 0o111	Unix 권한의 실행 비트 셋(소유자·그룹·다른 사용자). 발견이 보는 파일 형식의 값이다
 allow	crates/tasty-net-ssh/src/backend.rs	ANY_EXECUTE_BIT != 0	실행 비트가 하나라도 켜졌는지(비트 마스크 결과가 0이 아닌지)
+allow	crates/tasty-net-ssh/src/connector.rs	cols == 0 || rows == 0	셸에는 한 칸 이상의 터미널이 필요하다
 allow	crates/tasty-net-ssh/src/connector.rs	AtomicU64::new(1)	세션 번호는 커넥터 안에서 1부터(ssh-backends.md 연결 정보)
 allow	crates/tasty-net-ssh/src/connector.rs	fetch_add(1,	세션 번호를 하나씩 늘린다
 allow	crates/tasty-net-ssh/src/system/discovery.rs	const DISCOVERY_FORCED_OPTIONS: [&str; 2] = ["ControlMaster=no", "ControlPath=none"]	발견 자식이 고정하는 옵션 두 개(배열 길이)
@@ -424,6 +425,9 @@ allow	crates/tasty-net-ssh/src/sessions.rs	lagged > u64::MIN	버린 이벤트가
 allow	crates/tasty-net-ssh/src/local_network.rs	const BLOCKED_REASON_LNP: i32 = 1	NDK 형식: android/multinetwork.h의 ANDROID_NETWORK_BLOCKED_REASON_LNP 1
 allow	crates/tasty-net-ssh/src/embedded/tunnel.rs	(Ipv4Addr::LOCALHOST, u16::MIN)	터널 리스너는 127.0.0.1의 포트 0(OS가 고른다)
 allow	crates/tasty-net-ssh/src/embedded/discovery.rs	c == 0	원격 명령 종료 코드 0은 성공
+allow	crates/tasty-net-ssh/src/embedded/exec.rs	cols, rows, 0, 0, &[]	SSH pty-req에서 픽셀 치수를 모르면 0으로 보낸다(RFC 4254 6.2)
+allow	crates/tasty-net-ssh/src/embedded/exec.rs	window_change(cols, rows, 0, 0)	SSH window-change에서 픽셀 치수를 모르면 0으로 보낸다(RFC 4254 6.7)
+allow	crates/tasty-net-ssh/src/embedded/exec.rs	cols == 0 || rows == 0	크기를 바꾼 뒤에도 터미널에 한 칸 이상 있어야 한다
 allow	crates/tasty-net-ssh/src/embedded/exec.rs	const SSH_EXTENDED_DATA_STDERR: u32 = 1	와이어 형식: 확장 데이터 종류 1은 stderr(RFC 4254 5.2 SSH_EXTENDED_DATA_STDERR)
 allow	crates/tasty-net-ssh/src/embedded/exec.rs	sent == 0	보낸 바이트 0은 쓰기가 더 나아가지 않는다(같은 조각을 끝없이 다시 보내지 않는다)
 allow	crates/tasty-net-ssh/src/embedded/exec.rs	usize::try_from(u32::MAX).unwrap_or(usize::MAX)	형식: russh writer는 한 번에 받는 길이를 u32로 읽는다(넘지 않게 자르는 상한, 32비트에서는 usize 최대)

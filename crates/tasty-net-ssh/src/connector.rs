@@ -631,6 +631,32 @@ impl SshConnector {
         }
     }
 
+    /// Opens an interactive login shell with an xterm-256color PTY on the embedded backend.
+    /// The returned stream reads terminal output and accepts input and window changes.
+    #[cfg(feature = "embedded-ssh")]
+    pub fn shell(
+        &self,
+        target: &SshTarget,
+        cols: u32,
+        rows: u32,
+        options: ExecOptions,
+    ) -> Result<SshExec, ExecError> {
+        crate::memory_key::count_limit(target)?;
+        if cols == 0 || rows == 0 || options.close_stdin {
+            return Err(SshBackendError::Session {
+                detail: "a shell needs a nonempty terminal and open input".into(),
+            }
+            .into());
+        }
+        if self.decide(target, false).0?.backend != Some(SshBackendKind::Embedded) {
+            return Err(SshBackendError::Session {
+                detail: "a shell needs the embedded backend".into(),
+            }
+            .into());
+        }
+        crate::embedded::exec::exec(self.embedded_ctx(), target, "", options, Some((cols, rows)))
+    }
+
     /// Starts `command` on the backend [`Self::select`] chooses for `target`, resolved for the
     /// exec purpose (docs/design/ssh-backends.md "공개 API"). An empty command ends with
     /// [`ExecError::EmptyCommand`] before anything is chosen or connected. The system backend
@@ -662,7 +688,7 @@ impl SshConnector {
             }),
             #[cfg(feature = "embedded-ssh")]
             (Some(SshBackendKind::Embedded), _) => {
-                crate::embedded::exec::exec(self.embedded_ctx(), target, command, options)
+                crate::embedded::exec::exec(self.embedded_ctx(), target, command, options, None)
             }
             _ => {
                 let _ = options;

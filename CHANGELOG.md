@@ -4,6 +4,16 @@ One section per release tag. Each section has two parts: "Wire" lists changes to
 
 All crates share one workspace version and are not published to crates.io. Consumers depend on them through git with `rev` pinned to the commit of a tag.
 
+## Unreleased
+
+### Wire
+
+- No changes to the Tasty protocol.
+
+### API
+
+- The embedded SSH backend supports interactive shells through `SshConnector::shell` and `ExecStdinHandle::resize`. UniFFI exposes `TastyNet::ssh_shell` and `ExecChannel::resize_pty`. Regenerate the mobile bindings when updating.
+
 ## v0.3.1
 
 ### Wire

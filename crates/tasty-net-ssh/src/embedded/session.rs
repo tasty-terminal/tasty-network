@@ -2345,6 +2345,12 @@ impl ChannelTimer {
         Self::with_limits(own, global, Arc::clone(&session.used))
     }
 
+    /// The channel type after a successful interactive shell request.
+    pub(crate) fn shell(res: &Resolution, session: &Session) -> Self {
+        let (own, global) = relabelled_timeouts(&res.options.channel_timeouts, "session:shell");
+        Self::with_limits(own, global, Arc::clone(&session.used))
+    }
+
     /// The timer of a new `subsystem` channel named `name` (SFTP) of `session`, as
     /// [`Self::command`] with the type OpenSSH relabels it to: [`subsystem_timeouts`].
     pub(crate) fn subsystem(res: &Resolution, session: &Session, name: &str) -> Self {

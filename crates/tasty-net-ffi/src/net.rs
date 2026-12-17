@@ -584,6 +584,29 @@ impl TastyNet {
             .map(Arc::new)
     }
 
+    /// Opens an interactive shell. The dimensions are terminal cells.
+    pub fn ssh_shell(
+        &self,
+        alias: String,
+        cols: u32,
+        rows: u32,
+        cancel: Option<Arc<CancelHandle>>,
+    ) -> Result<Arc<ExecChannel>, ExecFailure> {
+        let ssh = self.ssh.as_ref().ok_or(ExecFailure::NoSshSetup)?;
+        let entry = ssh
+            .entry(&alias)
+            .ok_or(ExecFailure::UnknownSshTarget { alias })?;
+        let options = ExecOptions {
+            cancel: cancel.map(|c| c.inner.ssh_cancel().clone()),
+            ..ExecOptions::default()
+        };
+        let shell = ssh
+            .connector
+            .shell(&entry.target, cols, rows, options)
+            .map_err(|e| ExecFailure::from(&e))?;
+        Ok(Arc::new(ExecChannel::new(shell)))
+    }
+
     /// Runs `command` on the SSH target registered as `alias` (no port discovery needed).
     /// Blocks until the command started: through resolution, connection, authentication and
     /// the channel; the app's [`SshPrompt`] is asked on a library thread meanwhile. `cancel`

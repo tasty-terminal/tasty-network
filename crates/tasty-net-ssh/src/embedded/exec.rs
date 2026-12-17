@@ -42,6 +42,7 @@ pub(crate) fn exec(
     target: &SshTarget,
     command: &str,
     options: ExecOptions,
+    pty: Option<(u32, u32)>,
 ) -> Result<SshExec, ExecError> {
     let ExecOptions {
         env: extra,
@@ -65,7 +66,12 @@ pub(crate) fn exec(
         Ok(within(
             blocking(move || {
                 let set = load(&settings)?;
-                resolve_keyless(&set, &settings, &dest, Purpose::Exec(&line), verify)
+                let purpose = if pty.is_some() {
+                    Purpose::Shell
+                } else {
+                    Purpose::Exec(&line)
+                };
+                resolve_keyless(&set, &settings, &dest, purpose, verify)
             }),
             deadline,
             &Paused::default(),
@@ -88,9 +94,14 @@ pub(crate) fn exec(
     })?;
     let mut env = channel_env(&chain.dest);
     env.extend(extra);
-    let timer = ChannelTimer::command(&chain.dest, &session);
+    let timer = if pty.is_some() {
+        ChannelTimer::shell(&chain.dest, &session)
+    } else {
+        ChannelTimer::command(&chain.dest, &session)
+    };
     let state = ExecState::new(ctx.settings.exec_output_buffer());
     let start = Start {
+        pty,
         session: Arc::clone(&session),
         command: command.to_string(),
         env,
@@ -106,6 +117,7 @@ pub(crate) fn exec(
     let (write, signals, timer) = ended(started)??;
     let listed = Listed::on(&session.record, HandleKind::Exec);
     let control = EmbeddedControl {
+        terminal: pty.is_some(),
         write,
         signals,
         timer,
@@ -136,6 +148,7 @@ struct Signals {
 
 /// The start of one exec on the runtime.
 struct Start {
+    pty: Option<(u32, u32)>,
     session: Arc<Session>,
     command: String,
     env: Vec<(String, String)>,
@@ -172,7 +185,7 @@ impl Start {
             Bounded::Expired => return Ok(Bounded::Expired),
             Bounded::Cancelled => return Ok(Bounded::Cancelled),
         };
-        let (read, write) = channel.split();
+        let (mut read, write) = channel.split();
         let write = Arc::new(write);
         // The requests only queue messages; a refused `env` is not an error (as with `ssh`).
         // Queueing waits while the session's outgoing queue is full; that wait stops at the
@@ -182,7 +195,23 @@ impl Start {
             for (k, v) in self.env {
                 write.set_env(false, k, v).await?;
             }
-            write.exec(true, self.command).await?;
+            if let Some((cols, rows)) = self.pty {
+                write
+                    .request_pty(true, "xterm-256color", cols, rows, 0, 0, &[])
+                    .await?;
+                // Never silently fall back to a non-PTY shell. Only the shell reply
+                // remains for the reader task when the terminal has been allocated.
+                loop {
+                    match read.wait().await {
+                        Some(ChannelMsg::Success) => break,
+                        Some(ChannelMsg::WindowAdjusted { .. }) => continue,
+                        _ => return Err(russh::Error::RequestDenied),
+                    }
+                }
+                write.request_shell(true).await?;
+            } else {
+                write.exec(true, self.command).await?;
+            }
             if self.close_stdin {
                 write.eof().await?;
             }
@@ -378,7 +407,7 @@ async fn read_all(
                     let _unheard = replied.send(None);
                 }
             }
-            // The only request that asks for a reply is `exec`.
+            // The remaining reply belongs to exec or shell.
             ChannelMsg::Failure => {
                 let refused = ExecError::Backend(SshBackendError::Session {
                     detail: "the server refused the exec request".into(),
@@ -461,6 +490,7 @@ async fn close(write: &ChannelWriteHalf<Msg>, open_timeout: Duration) {
 
 /// The embedded backend's [`ExecControl`]: the channel's write half on the session's runtime.
 struct EmbeddedControl {
+    terminal: bool,
     write: Arc<ChannelWriteHalf<Msg>>,
     signals: Arc<Signals>,
     /// Input that moved bytes counts as the channel's use too.
@@ -512,6 +542,16 @@ fn piece_len(rest: usize) -> usize {
 }
 
 impl ExecControl for EmbeddedControl {
+    fn resize(&self, cols: u32, rows: u32) -> io::Result<()> {
+        if !self.terminal || cols == 0 || rows == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid terminal resize",
+            ));
+        }
+        self.send(move |write| async move { write.window_change(cols, rows, 0, 0).await })
+    }
+
     fn write(&self, data: &[u8]) -> io::Result<()> {
         if self.stdin_closed.load(Ordering::Acquire) {
             return Err(ended_input());

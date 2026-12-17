@@ -731,3 +731,40 @@ fn echo_listener() -> u16 {
     });
     port
 }
+
+#[cfg(unix)]
+#[test]
+fn embedded_shell_is_a_pty_and_tracks_window_changes() {
+    let remote = Remote::start("", &[], &[]);
+    let mut shell = remote
+        .connector(SshBackendKind::Embedded)
+        .shell(&remote.target, 81, 25, ExecOptions::default())
+        .expect("shell");
+    let input = shell.stdin_handle();
+    for (cols, rows) in [(81, 25), (97, 31)] {
+        if cols != 81 {
+            input.resize(cols, rows).expect("resize");
+        }
+        input
+            .write(b"printf 'tty=%s size=%s\\n' \"$TERM\" \"$(stty size)\"\r")
+            .expect("send");
+        let start = Instant::now();
+        let mut bytes = Vec::new();
+        let expected = format!("tty=xterm-256color size={rows} {cols}");
+        while !String::from_utf8_lossy(&bytes).contains(&expected) {
+            let wait = BOUND.saturating_sub(start.elapsed());
+            match shell.next_event(Some(wait)).expect("read") {
+                Some(tasty_net_ssh::ExecEvent::Stdout(data)) => bytes.extend(data),
+                event => panic!("shell: {event:?}, {}", String::from_utf8_lossy(&bytes)),
+            }
+        }
+    }
+    input.write(b"exit\r").expect("exit");
+    assert!(
+        shell
+            .wait_with_output(Some(BOUND))
+            .expect("end")
+            .status
+            .success()
+    );
+}

@@ -319,6 +319,16 @@ impl ExecChannel {
 
 #[uniffi::export]
 impl ExecChannel {
+    /// Sends SSH window-change on a PTY channel, independently of output reads.
+    pub fn resize_pty(&self, cols: u32, rows: u32) -> Result<(), ExecFailure> {
+        self.open()?;
+        self.stdin
+            .resize(cols, rows)
+            .map_err(|e| ExecFailure::StdinClosed {
+                detail: e.to_string(),
+            })
+    }
+
     /// Sends `bytes` to the command's stdin. Blocks until the channel takes them; fails with
     /// `StdinClosed` once the command ended or its stdin was closed.
     pub fn write_stdin(&self, bytes: Vec<u8>) -> Result<(), ExecFailure> {
