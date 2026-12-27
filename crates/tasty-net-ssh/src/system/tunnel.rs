@@ -432,21 +432,11 @@ mod tests {
     use std::sync::PoisonError;
     use std::sync::atomic::AtomicUsize;
 
-    /// `establish` lets go of its reserved local port before ssh starts, and a test may free a
-    /// port it reserved and bind it again later. Meanwhile a listener that another test of this
-    /// binary opens on a port the kernel picks can land on that port: the fake ssh's bind fails,
-    /// or the later bind fails. Every test of this module that opens a listener on a
-    /// kernel-picked port (an `establish` or `reserve_local_port` call, an echo server, a
-    /// forwarding fake ssh) holds this lock for its whole run. It does not cover the children
-    /// that tests elsewhere in this binary start (see [`fake::bind_when_free`]), nor, in a
-    /// binary built with the `embedded-ssh` feature too, the loopback listeners of the
-    /// embedded backend's tests (`connector/embedded_tests.rs`, `embedded/test_server.rs`, and
-    /// `embedded/tunnel.rs` through them).
-    static PORTS: Mutex<()> = Mutex::new(());
-
-    /// Held while a test reserves, frees or listens on ports the kernel picks.
-    fn ports_to_myself() -> MutexGuard<'static, ()> {
-        PORTS.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Held while a test reserves, frees or listens on ports the kernel picks: every test of this
+    /// module that opens a listener on such a port holds the lock of both backends' tests alone
+    /// for its whole run. What it covers: `crate::test_ports::PORTS`.
+    fn ports_to_myself() -> crate::test_ports::Exclusive<'static> {
+        crate::test_ports::exclusive()
     }
 
     /// A first wait above the cap starts, and resets, at the cap.
@@ -1081,10 +1071,10 @@ mod tests {
         /// Binds `127.0.0.1:port`, trying again every [`FREE_PORT_POLL`] while the port is in
         /// use, for up to `limit` (one attempt for a zero `limit`). On a busy host a bind of the
         /// port right after the reservation of `establish` was dropped failed with AddrInUse,
-        /// whatever the [`PORTS`] lock serializes, and a retry a moment later bound it. Who held
-        /// the port and for how long was not found. One possible holder, not confirmed, is a
-        /// child that a test elsewhere in this binary starts at that moment, with a copy of the
-        /// reservation's socket kept until the child runs its program.
+        /// whatever the lock `crate::test_ports::PORTS` serializes, and a retry a moment later
+        /// bound it. Who held the port and for how long was not found. One possible holder, not
+        /// confirmed, is a child that a test elsewhere in this binary starts at that moment, with
+        /// a copy of the reservation's socket kept until the child runs its program.
         fn bind_when_free(port: u16, limit: Duration) -> io::Result<TcpListener> {
             let deadline = Instant::now() + limit;
             loop {

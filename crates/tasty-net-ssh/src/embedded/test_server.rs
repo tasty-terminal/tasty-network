@@ -129,6 +129,9 @@ pub(crate) struct TestServer {
     refusal_hook: Arc<Mutex<Option<RefusalHook>>>,
     /// How many times [`Self::release`] was called.
     released: Arc<tokio::sync::watch::Sender<u64>>,
+    /// The loopback port lock of both backends' tests, shared while the server lives. The last
+    /// field, so it goes after the listener.
+    _ports: crate::test_ports::Shared<'static>,
 }
 
 /// The client key the server lets in.
@@ -170,6 +173,7 @@ impl TestServer {
         direct: DirectReply,
         rule: AuthRule,
     ) -> Self {
+        let ports = crate::test_ports::shared();
         let text = client.to_openssh(LineEnding::LF).expect("encode");
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -238,12 +242,19 @@ impl TestServer {
             host_key,
             refusal_hook,
             released,
+            _ports: ports,
         }
     }
 
     /// Lets every `env` request [`ExecReply::StallAtEnv`] holds go on.
     pub(crate) fn release(&self) {
         self.released.send_modify(|n| *n += 1);
+    }
+
+    /// [`Self::release`], and nothing is held any more: also not a request the server reads
+    /// only after this call, which no later release would let go on.
+    pub(crate) fn release_for_good(&self) {
+        self.released.send_replace(u64::MAX);
     }
 
     /// Runs `hook` once, at the first key [`AuthRule::KeyAmidChangingLists`] refuses, before
@@ -640,7 +651,10 @@ impl Handler for Handle {
             // The session reads nothing from the client until the test releases it.
             let mut released = self.released.subscribe();
             let seen = *released.borrow_and_update();
-            let _released = released.wait_for(|n| *n > seen).await.is_ok();
+            let _released = released
+                .wait_for(|n| *n > seen || *n == u64::MAX)
+                .await
+                .is_ok();
         }
         Ok(())
     }

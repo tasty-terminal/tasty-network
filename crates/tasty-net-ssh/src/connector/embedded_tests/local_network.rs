@@ -61,6 +61,7 @@ impl LocalNetworkCheck for Recorder {
 
 /// A port no other test of this process connects to while the listener is held: sockets are
 /// counted by destination port.
+/// The calling test shares the loopback port lock (`crate::test_ports`).
 fn own_port() -> (std::net::TcpListener, u16) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
     let port = listener.local_addr().expect("its address").port();
@@ -127,6 +128,7 @@ const LOCAL: &str = "10.255.255.1";
 
 #[test]
 fn a_refused_local_address_opens_no_socket_and_is_the_same_error_on_every_entry() {
+    let _ports = crate::test_ports::shared();
     let dir = Dir::new("lan-refused");
     let (_held, port) = own_port();
     let before = opened_sockets::to(port);
@@ -161,6 +163,7 @@ fn a_refused_local_address_opens_no_socket_and_is_the_same_error_on_every_entry(
 
 #[test]
 fn an_allowed_local_address_is_connected_to() {
+    let _ports = crate::test_ports::shared();
     let dir = Dir::new("lan-allowed");
     let (_held, port) = own_port();
     let before = opened_sockets::to(port);
@@ -182,6 +185,7 @@ fn an_allowed_local_address_is_connected_to() {
 
 #[test]
 fn a_local_name_is_asked_about_before_it_is_looked_up() {
+    let _ports = crate::test_ports::shared();
     let dir = Dir::new("lan-name");
     let (_held, port) = own_port();
     let before = opened_sockets::to(port);
@@ -240,6 +244,7 @@ fn loopback_is_not_asked_about() {
 
 #[test]
 fn a_check_with_no_answer_in_its_time_is_a_refusal() {
+    let _ports = crate::test_ports::shared();
     let dir = Dir::new("lan-slow");
     let (_held, port) = own_port();
     let before = opened_sockets::to(port);
@@ -264,25 +269,29 @@ fn a_check_with_no_answer_in_its_time_is_a_refusal() {
     assert_eq!(opened_sockets::to(port) - before, 0);
 }
 
-/// Cancels `cancel` after `after`, on its own thread.
-fn cancel_after(cancel: &SshCancel, after: Duration) -> std::thread::JoinHandle<()> {
-    let cancel = cancel.clone();
+/// Cancels `cancel` once `check` was asked, on its own thread: an attempt cancelled before that
+/// asks nothing, however long it takes to get there.
+fn cancel_when_asked(cancel: &SshCancel, check: &Arc<Recorder>) -> std::thread::JoinHandle<()> {
+    let (cancel, check) = (cancel.clone(), Arc::clone(check));
     std::thread::spawn(move || {
-        std::thread::sleep(after);
+        let limit = Instant::now() + Duration::from_secs(20);
+        while check.asked().is_empty() && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         cancel.cancel();
     })
 }
 
 #[test]
 fn a_cancel_while_the_check_is_waited_for_ends_the_open_and_its_allow_opens_no_socket() {
+    let _ports = crate::test_ports::shared();
     let dir = Dir::new("lan-cancel");
     let (_held, port) = own_port();
     let before = opened_sockets::to(port);
     let check = Recorder::after(true, Duration::from_millis(1500));
     let (connector, _) = connector_to(&dir, LOCAL, port, &check, None);
     let cancel = SshCancel::new();
-    let canceller = cancel_after(&cancel, Duration::from_millis(200));
-    let started = Instant::now();
+    let canceller = cancel_when_asked(&cancel, &check);
     match connector.exec(
         &SshTarget::parse("h.example"),
         "true",
@@ -294,11 +303,8 @@ fn a_cancel_while_the_check_is_waited_for_ends_the_open_and_its_allow_opens_no_s
         Err(ExecError::Cancelled) => {}
         other => panic!("{other:?}"),
     }
-    assert!(
-        started.elapsed() < Duration::from_millis(1500),
-        "{:?}",
-        started.elapsed()
-    );
+    // The open did not wait for the answer.
+    assert_eq!(check.answered.load(Ordering::SeqCst), 0);
     canceller.join().expect("the canceller");
     check.wait_answered(1);
     assert_eq!(opened_sockets::to(port) - before, 0);
@@ -307,24 +313,21 @@ fn a_cancel_while_the_check_is_waited_for_ends_the_open_and_its_allow_opens_no_s
 
 #[test]
 fn a_tunnel_open_sees_the_cancel_of_its_scope_while_the_check_is_waited_for() {
+    let _ports = crate::test_ports::shared();
     let dir = Dir::new("lan-tunnel-cancel");
     let (_held, port) = own_port();
     let before = opened_sockets::to(port);
     let check = Recorder::after(true, Duration::from_millis(1500));
     let (connector, selected) = connector_to(&dir, LOCAL, port, &check, None);
     let cancel = SshCancel::new();
-    let canceller = cancel_after(&cancel, Duration::from_millis(200));
-    let started = Instant::now();
+    let canceller = cancel_when_asked(&cancel, &check);
     let opened = {
         let _scope = cancel.scope();
         connector.tunnel(&selected, &SshTarget::parse("h.example"), 1, None)
     };
     assert!(opened.is_err());
-    assert!(
-        started.elapsed() < Duration::from_millis(1500),
-        "{:?}",
-        started.elapsed()
-    );
+    // The open did not wait for the answer.
+    assert_eq!(check.answered.load(Ordering::SeqCst), 0);
     canceller.join().expect("the canceller");
     check.wait_answered(1);
     assert_eq!(opened_sockets::to(port) - before, 0);
@@ -342,6 +345,7 @@ impl LocalNetworkCheck for CancelAndAllow {
 
 #[test]
 fn an_allow_that_comes_with_the_cancel_opens_no_socket() {
+    let _ports = crate::test_ports::shared();
     let dir = Dir::new("lan-cancel-allow");
     let (_held, port) = own_port();
     let before = opened_sockets::to(port);
@@ -398,6 +402,7 @@ impl LocalNetworkCheck for Gate {
 
 #[test]
 fn a_check_past_the_most_waited_for_is_a_refusal_without_a_callback() {
+    let _ports = crate::test_ports::shared();
     let dir = Dir::new("lan-most");
     let (_held, port) = own_port();
     let before = opened_sockets::to(port);
@@ -457,6 +462,7 @@ fn the_wait_for_the_check_is_not_counted_against_the_discovery_budget() {
 
 #[test]
 fn a_connection_that_fails_at_once_after_a_long_check_is_no_time_out_of_port_discovery() {
+    let _ports = crate::test_ports::shared();
     let dir = Dir::new("lan-discovery-class");
     // A loopback port nothing listens on: the connection is refused at once. The mark is on
     // this connector's check, not on the port an OS may give to another test meanwhile.

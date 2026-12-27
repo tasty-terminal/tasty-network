@@ -75,6 +75,8 @@ pub mod settings;
 mod sftp;
 #[cfg(feature = "system-ssh")]
 mod system;
+#[cfg(test)]
+mod test_ports;
 mod tunnel;
 
 pub use backend::{

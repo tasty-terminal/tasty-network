@@ -508,6 +508,7 @@ fn a_cancelled_read_holds_no_key(connector: SshConnector, fifo: &std::path::Path
 #[cfg(unix)]
 #[test]
 fn a_cancelled_file_read_holds_no_memory_key() {
+    let _ports = crate::test_ports::shared();
     let dir = Dir::new("memory-fifo");
     let config = dir.0.join("config-fifo");
     make_fifo(&config);

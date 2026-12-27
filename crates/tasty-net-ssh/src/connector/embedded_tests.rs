@@ -612,6 +612,7 @@ fn a_key_file_others_can_read_is_not_used() {
 }
 
 /// A server that takes the TCP connection and never says anything: the session never opens.
+/// The calling test shares the loopback port lock (`crate::test_ports`).
 fn silent_server() -> (std::net::TcpListener, u16) {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("listener");
     let port = listener.local_addr().expect("addr").port();
@@ -640,6 +641,7 @@ fn discover_on(
 
 #[test]
 fn port_discovery_stops_at_its_budget_while_the_session_opens() {
+    let _ports = crate::test_ports::shared();
     let (_listener, port) = silent_server();
     let dir = Dir::new("budget");
     // The connect timeout alone would wait a minute.
@@ -664,6 +666,7 @@ fn port_discovery_stops_at_its_budget_while_the_session_opens() {
 
 #[test]
 fn port_discovery_stops_at_a_cancel_while_the_session_opens() {
+    let _ports = crate::test_ports::shared();
     let (_listener, port) = silent_server();
     let dir = Dir::new("cancel");
     let (connector, _) = embedded_with(
@@ -963,7 +966,8 @@ fn an_exec_whose_requests_cannot_be_queued_ends_at_its_bounds() {
     let ended = exec_within(&connector, options, bound).expect("exec returned");
     stopper.join().expect("stopper");
     assert_eq!(ended.err(), Some(crate::ExecError::Cancelled));
-    server.release();
+    // Under load the server may read a stopped exec's `env` only after this.
+    server.release_for_good();
     // Once the server reads again, the next exec on the session is the only one it sees:
     // none of the stopped ones was sent late.
     let last = exec_within(&connector, crate::ExecOptions::default(), bound)
@@ -2514,6 +2518,7 @@ fn a_configuration_file_that_does_not_answer_stops_neither_the_budget_nor_a_canc
 #[cfg(unix)]
 #[test]
 fn a_known_hosts_file_that_does_not_answer_stops_neither_the_budget_nor_a_cancel() {
+    let _ports = crate::test_ports::shared();
     let (_listener, port) = silent_server();
     let dir = Dir::new("known-hosts-fifo");
     fifo_reads_stop_at_the_budget_and_a_cancel(&dir, "known_hosts", |fifo| {
@@ -2871,6 +2876,8 @@ fn a_refused_tunnel_channel_is_retried_only_for_a_passing_reason() {
 /// A local connection to `tunnel` and its verdict, made as the transport makes them: the
 /// verdict is taken, the socket is bound to a loopback port, the verdict names that address,
 /// and then the socket connects.
+/// The calling test shares the loopback port lock (`crate::test_ports`) through the
+/// `TestServer` behind `tunnel`.
 fn connect_named(tunnel: &crate::SshTunnel) -> (crate::ListenerVerdict, std::net::TcpStream) {
     use std::net::{Ipv4Addr, SocketAddr};
     let verdict = tunnel.listener_verdict();
@@ -2919,6 +2926,7 @@ fn discovered_by_probe(connector: &SshConnector, target: &SshTarget) -> Discover
 }
 
 /// A loopback port nothing listens on.
+/// The calling test shares the loopback port lock (`crate::test_ports`).
 fn closed_port() -> u16 {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("listener");
     listener.local_addr().expect("addr").port()
@@ -2929,6 +2937,7 @@ fn closed_port() -> u16 {
 /// tunnel goes on and connects.
 #[test]
 fn an_embedded_tunnel_to_another_target_is_refused_before_it_starts() {
+    let _ports = crate::test_ports::shared();
     let port = closed_port();
     let base = format!("Host *\n  HostName 127.0.0.1\n  Port {port}\n  User tun\n");
     let target = SshTarget::parse("h.example");
@@ -3049,6 +3058,7 @@ fn a_configuration_changed_after_the_discovery_is_compared_with_the_discovered_t
 /// compared by count, order and each hop's host, port and user.
 #[test]
 fn jump_hosts_that_print_the_same_text_are_still_compared_hop_by_hop() {
+    let _ports = crate::test_ports::shared();
     let port = closed_port();
     let dir = Dir::new("jump-text");
     let config = format!(
