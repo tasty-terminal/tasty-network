@@ -36,6 +36,13 @@ pub struct Device {
     dir: PathBuf,
 }
 
+impl Device {
+    /// The folder of the records `p2p-pair` writes on this device.
+    pub fn records(&self) -> PathBuf {
+        self.dir.join("paired")
+    }
+}
+
 /// One test's server, devices and processes. Every process it starts is checked at the end.
 /// A test keeps its [`Proc`]s so that they drop before the scene (locals declared after it,
 /// struct fields declared before it): when the test fails before [`P2pScene::finish`], its
@@ -45,6 +52,52 @@ pub struct P2pScene {
     server: Option<Rendezvous>,
     tracked: Vec<Tracked>,
     devices: Vec<TempDir>,
+}
+
+/// A `p2p-pair` run on a device of the scene.
+impl P2pScene {
+    fn pair(&mut self, name: &str, device: &Device, args: &[&str]) -> Proc {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_p2p-pair"));
+        command.args(args).args([
+            "--key-dir",
+            &device.dir.display().to_string(),
+            "--state",
+            &device.records().display().to_string(),
+            "--name",
+            &device.name,
+        ]);
+        let proc = Proc::spawn(name, command);
+        self.tracked.push(proc.tracked().named(name));
+        proc
+    }
+
+    /// `p2p-pair --host` on `device`, and its invitation.
+    pub fn pair_host(&mut self, device: &Device) -> (Proc, String) {
+        self.pair_host_with(device, &[])
+    }
+
+    /// [`Self::pair_host`] with more arguments.
+    pub fn pair_host_with(&mut self, device: &Device, extra: &[&str]) -> (Proc, String) {
+        let (addr, key) = (
+            self.server().addr.to_string(),
+            self.server().public_key.to_string(),
+        );
+        let mut args = vec!["--host", "--server", &addr, "--server-key", &key];
+        args.extend(extra);
+        let mut host = self.pair(&format!("host-{}", device.name), device, &args);
+        let line = host.expect_prefix("host invitation ", P2P_STEP);
+        let text = field(&line, "text").expect("the invitation").to_string();
+        (host, text)
+    }
+
+    /// `p2p-pair --join <invitation>` on `device`.
+    pub fn pair_join(&mut self, device: &Device, invitation: &str) -> Proc {
+        self.pair(
+            &format!("joiner-{}", device.name),
+            device,
+            &["--join", invitation],
+        )
+    }
 }
 
 /// A `p2p-link` command with `args`, without the test hooks the test process may have in its

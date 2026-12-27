@@ -20,6 +20,9 @@ pub enum StopCause {
     AlpnMismatch,
     /// The server's raw public key is not the configured one.
     ServerKeyMismatch,
+    /// The server's access policy refused this device's credential, or that it has none
+    /// (server code 7).
+    CredentialRejected,
     /// `rendezvous.reconnect.max_attempts` attempts failed.
     ReconnectExhausted,
 }
@@ -33,6 +36,7 @@ impl StopCause {
             StopCause::UnsupportedProto => "unsupported_proto",
             StopCause::AlpnMismatch => "alpn_mismatch",
             StopCause::ServerKeyMismatch => "server_key_mismatch",
+            StopCause::CredentialRejected => "credential_rejected",
             StopCause::ReconnectExhausted => "reconnect_exhausted",
         }
     }

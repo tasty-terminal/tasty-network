@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tasty_net_identity::{DeviceId, DeviceKey};
 use tasty_net_p2p::settings::{P2pSettings, Value as P2pValue};
-use tasty_net_p2p::{P2pConfig, P2pEndpoint, PairingList};
+use tasty_net_p2p::{P2pConfig, P2pEndpoint, P2pStream, PairingList};
+use tasty_net_pairing::settings::PairingSettings;
+use tasty_net_pairing::{Decision, PairError, PairedPeer, PairingHost, PairingServer, run_host};
 use tasty_net_rendezvous::server::{Server, ServerConfig};
 use tasty_net_rendezvous::settings::{ServerSettings, Value as ServerValue};
 use tasty_net_transport::{
@@ -26,6 +28,10 @@ use tasty_net_transport::{
 use crate::channel::FrameTag;
 use crate::error::{HandshakeFailure, RequestFailure};
 use crate::net::{AttachOptions, P2pSetup, RequestOptions, TastyNet, TastyNetConfig};
+use crate::pairing::{
+    InvitationFailureKind, PairingCodeError, PairingCodeListener, PairingFailure, PairingRefusal,
+    parse_invitation,
+};
 use crate::records::{ConnectionPath, LinkHolder, NetEvent};
 use crate::store::{PeerKeyStore, PeerStoreError, PinResult};
 use crate::tests::{PATIENCE, TempDir, key};
@@ -133,7 +139,15 @@ impl Acceptor {
         config.enabled = true;
         config.server = Some(server.info);
         config.settings = settings;
-        let endpoint = P2pEndpoint::bind(config).expect("bind");
+        Self::start_on(P2pEndpoint::bind(config).expect("bind"), seed, hold)
+    }
+
+    /// An acceptor on the endpoint of device `seed`.
+    fn start_on(
+        endpoint: P2pEndpoint,
+        seed: u8,
+        hold: Option<mpsc::Sender<RequestServer>>,
+    ) -> Self {
         let accept = AcceptConfig::new(key(seed), "acceptor-p2p", None, Arc::new(Open))
             .expect("instance ID")
             .with_caps(vec!["net.request".into()])
@@ -280,6 +294,7 @@ fn p2p_config(dir: &TempDir, server: &Rendezvous, peer: DeviceId) -> TastyNetCon
             server_addr: server.info.addr.to_string(),
             server_key: server.info.public_key.to_string(),
             paired_devices: vec![peer.to_string()],
+            server_credential: None,
         }),
         settings: Vec::new(),
     }
@@ -417,5 +432,411 @@ fn finish_wakes_a_call_blocked_in_its_write() {
         "{answer:?}"
     );
     assert!(started.elapsed() < PATIENCE, "{:?}", started.elapsed());
+    net.shutdown();
+}
+
+/// The device that made an invitation: its endpoint, its allow list and its invitation.
+struct Desk {
+    seed: u8,
+    endpoint: P2pEndpoint,
+    list: Arc<PairingList>,
+    host: Arc<PairingHost>,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970")
+        .as_secs()
+}
+
+impl Desk {
+    fn start(server: &Rendezvous, seed: u8) -> Self {
+        let list = Arc::new(PairingList::new());
+        let mut config = P2pConfig::new(key(seed), list.clone());
+        config.enabled = true;
+        config.server = Some(server.info);
+        let endpoint = P2pEndpoint::bind(config).expect("bind");
+        let addr = server.info.addr;
+        let named = PairingServer::new(
+            addr.ip().to_string(),
+            addr.port(),
+            server.info.public_key,
+            false,
+        )
+        .expect("server");
+        let host = PairingHost::new(key(seed).id(), "Desk", named, PairingSettings::new());
+        Self {
+            seed,
+            endpoint,
+            list,
+            host: Arc::new(host),
+        }
+    }
+
+    /// Open an invitation that nothing answers.
+    fn open(&self) -> String {
+        let invitation = self.host.open_invitation(unix_now()).expect("random");
+        self.list.set_candidates_open(true);
+        invitation.encode()
+    }
+
+    /// Open an invitation and answer its first request with `decision`.
+    fn invite(
+        &self,
+        decision: impl FnOnce(String) -> Decision + Send + 'static,
+    ) -> (String, JoinHandle<Result<PairedPeer, PairError>>) {
+        let text = self.open();
+        let (endpoint, list, host) = (self.endpoint.clone(), self.list.clone(), self.host.clone());
+        let answering = std::thread::spawn(move || {
+            let conn = endpoint.accept_pairing(Some(PATIENCE)).expect("candidate");
+            let mut stream = conn.accept_bi(Some(PATIENCE)).expect("stream");
+            let done = run_host(
+                &mut stream,
+                &host,
+                conn.remote_device_id(),
+                |s: &mut &mut P2pStream, limit| {
+                    s.set_read_timeout(Some(limit));
+                    s.set_write_timeout(Some(limit));
+                    Ok(())
+                },
+                unix_now,
+                |c, _| decision(c.code().to_string()),
+                |p| {
+                    list.add(p.device_id);
+                    Ok(())
+                },
+            );
+            let _ended = stream.finish().is_ok();
+            assert!(conn.wait_closed(PATIENCE).expect("wait").is_some());
+            list.set_candidates_open(false);
+            done
+        });
+        (text, answering)
+    }
+}
+
+/// Hands the code to the test.
+struct Codes(Mutex<mpsc::Sender<(String, String)>>);
+
+impl PairingCodeListener for Codes {
+    fn on_code(&self, code: String, host_name: String) -> Result<(), PairingCodeError> {
+        let _sent = self
+            .0
+            .lock()
+            .expect("codes")
+            .send((code, host_name))
+            .is_ok();
+        Ok(())
+    }
+}
+
+/// Fails to show the code: with the app's error, or with an exception the bindings turned into
+/// one.
+struct Blind {
+    exception: bool,
+}
+
+impl PairingCodeListener for Blind {
+    fn on_code(&self, _code: String, _host_name: String) -> Result<(), PairingCodeError> {
+        Err(if self.exception {
+            uniffi::UnexpectedUniFFICallbackError::new("no screen").into()
+        } else {
+            PairingCodeError::Failed {
+                reason: "no screen".into(),
+            }
+        })
+    }
+}
+
+fn codes() -> (Arc<Codes>, mpsc::Receiver<(String, String)>) {
+    let (tx, rx) = mpsc::channel();
+    (Arc::new(Codes(Mutex::new(tx))), rx)
+}
+
+/// A phone on `server` that is paired with nobody.
+fn phone(dir: &TempDir, server: &Rendezvous) -> Arc<TastyNet> {
+    let mut config = p2p_config(dir, server, key(1).id());
+    config.p2p.as_mut().expect("p2p").paired_devices.clear();
+    TastyNet::new(config, None).expect("new")
+}
+
+/// [`TastyNet::pair`], again while the two devices are not both registered yet.
+fn pair_when_registered(
+    net: &TastyNet,
+    text: &str,
+    listener: &Arc<impl PairingCodeListener + 'static>,
+    cancel: Option<&Arc<crate::channel::CancelHandle>>,
+) -> Result<crate::pairing::PairedPeerRecord, PairingFailure> {
+    use crate::error::P2pConnectFailure as F;
+    let started = Instant::now();
+    loop {
+        match net.pair(
+            text.into(),
+            "Phone".into(),
+            listener.clone(),
+            cancel.cloned(),
+        ) {
+            Err(PairingFailure::Connect {
+                failure: F::PeerNotFound | F::RendezvousUnavailable { stopped: None },
+            }) if started.elapsed() < PATIENCE => std::thread::sleep(RETRY_WAIT),
+            done => return done,
+        }
+    }
+}
+
+#[test]
+fn a_scanned_invitation_pairs_and_the_devices_connect_afterwards() {
+    let server = Rendezvous::start();
+    let desk = Desk::start(&server, 232);
+    let dir = TempDir::new();
+    let net = phone(&dir, &server);
+    let (shown, at_desk) = mpsc::channel();
+    let (text, answering) = desk.invite(move |code| {
+        shown.send(code).expect("the test");
+        Decision::Approved
+    });
+
+    let read = parse_invitation(text.to_lowercase(), unix_now()).expect("invitation");
+    assert_eq!(read.host_device_id, key(232).id().to_string());
+    assert_eq!(read.server_host, "127.0.0.1");
+    assert_eq!(read.server_port, server.info.addr.port());
+    assert_eq!(read.server_key, server.info.public_key.to_string());
+    assert!(!read.credential_required);
+
+    let (listener, at_phone) = codes();
+    let peer = pair_when_registered(&net, &text, &listener, None).expect("paired");
+    assert_eq!(peer.device_id, read.host_device_id);
+    assert_eq!(peer.name, "Desk");
+    assert_eq!(
+        PairedPeer::from_json(&peer.record_json)
+            .expect("record")
+            .device_id,
+        key(232).id()
+    );
+    let at_host = answering.join().expect("desk").expect("approved");
+    assert_eq!(at_host.device_id.to_string(), net.device_id());
+    assert_eq!(at_host.name, "Phone");
+    let (code, host_name) = at_phone.try_recv().expect("the code");
+    assert_eq!(host_name, "Desk");
+    assert_eq!(code, at_desk.try_recv().expect("the code at the desk"));
+    assert_eq!(net.paired_devices(), vec![peer.device_id.clone()]);
+
+    // The normal connection: the desk takes it from `accept` now.
+    let _acceptor = Acceptor::start_on(desk.endpoint.clone(), desk.seed, None);
+    let options = AttachOptions {
+        holder: LinkHolder::Dialer,
+        ext: None,
+        name: None,
+        peer_name: None,
+    };
+    let link = retry(|| net.open_attach(peer.device_id.clone(), options.clone(), None));
+    assert_eq!(link.peer().device_id, peer.device_id);
+    let ordered = link.ordered();
+    ordered
+        .write_frame(FrameTag::Data, b"after pairing".to_vec())
+        .expect("write");
+    assert_eq!(
+        ordered.read_frame().expect("read").payload,
+        b"after pairing"
+    );
+    ordered.finish_reading();
+    assert_eq!(ordered.finish(), crate::channel::FinishResult::ReaderEnded);
+    let request = retry(|| net.open_request(peer.device_id.clone(), request_options(), None));
+    assert!(request.call("echo".into(), "1".into(), PATIENCE).is_ok());
+    request.finish();
+    assert!(
+        net.remove_paired_device(peer.device_id.clone())
+            .expect("ID")
+    );
+    assert!(!net.remove_paired_device(peer.device_id).expect("ID"));
+    assert!(net.add_paired_device("desk".into()).is_err());
+    net.shutdown();
+}
+
+#[test]
+fn a_pairing_that_does_not_succeed_says_why() {
+    let server = Rendezvous::start();
+    let desk = Desk::start(&server, 233);
+    let dir = TempDir::new();
+    let net = phone(&dir, &server);
+    let (listener, _codes) = codes();
+    let (text, answering) = desk.invite(|_| Decision::Rejected);
+    assert_eq!(
+        pair_when_registered(&net, &text, &listener, None),
+        Err(PairingFailure::Refused {
+            reason: PairingRefusal::Rejected
+        })
+    );
+    assert!(answering.join().expect("desk").is_err());
+    // The invitation is closed at the desk.
+    assert_eq!(
+        net.pair(text.clone(), "Phone".into(), listener.clone(), None),
+        Err(PairingFailure::Connect {
+            failure: crate::error::P2pConnectFailure::Declined
+        })
+    );
+    // A cancel while the person at the desk has not answered.
+    let cancel = crate::channel::CancelHandle::new();
+    let (waiting, waits) = mpsc::channel();
+    let (released, release) = mpsc::channel::<()>();
+    let (text, answering) = desk.invite(move |_| {
+        waiting.send(()).expect("the test");
+        let _released = release.recv_timeout(PATIENCE).is_ok();
+        Decision::Rejected
+    });
+    let cancelling = {
+        let cancel = cancel.clone();
+        std::thread::spawn(move || {
+            waits.recv_timeout(PATIENCE).expect("the request");
+            cancel.cancel();
+        })
+    };
+    assert_eq!(
+        pair_when_registered(&net, &text, &listener, Some(&cancel)),
+        Err(PairingFailure::Cancelled)
+    );
+    released.send(()).expect("desk");
+    cancelling.join().expect("cancel");
+    assert!(answering.join().expect("desk").is_err());
+    assert!(net.paired_devices().is_empty());
+    net.shutdown();
+}
+
+/// The desk kept the phone and the phone did not get the result.
+#[test]
+fn a_device_the_host_still_lists_pairs_again_after_its_removal() {
+    let server = Rendezvous::start();
+    let desk = Desk::start(&server, 234);
+    let dir = TempDir::new();
+    let net = phone(&dir, &server);
+    let id = DeviceId::from_str(&net.device_id()).expect("ID");
+    desk.list.add(id);
+    let (listener, _codes) = codes();
+    // Its connection is a normal one, which nobody takes yet.
+    assert_eq!(
+        pair_when_registered(&net, &desk.open(), &listener, None),
+        Err(PairingFailure::Timeout)
+    );
+    // The listener for normal connections refuses the request as a handshake.
+    let _acceptor = Acceptor::start_on(desk.endpoint.clone(), desk.seed, None);
+    assert_eq!(
+        pair_when_registered(&net, &desk.open(), &listener, None),
+        Err(PairingFailure::Io {
+            detail: std::io::ErrorKind::UnexpectedEof.to_string()
+        })
+    );
+    assert!(net.paired_devices().is_empty());
+
+    assert!(desk.list.remove(&id));
+    let (text, answering) = desk.invite(|_| Decision::Approved);
+    let peer = pair_when_registered(&net, &text, &listener, None).expect("paired");
+    assert!(answering.join().expect("desk").is_ok());
+    assert_eq!(peer.device_id, key(234).id().to_string());
+    assert_eq!(net.paired_devices(), vec![peer.device_id]);
+    assert_eq!(desk.list.devices(), vec![id]);
+    net.shutdown();
+}
+
+#[test]
+fn a_code_the_app_does_not_show_ends_the_pairing() {
+    let server = Rendezvous::start();
+    let desk = Desk::start(&server, 235);
+    let dir = TempDir::new();
+    let net = phone(&dir, &server);
+    let id = DeviceId::from_str(&net.device_id()).expect("ID");
+    for exception in [false, true] {
+        let (text, answering) = desk.invite(|_| Decision::Approved);
+        assert_eq!(
+            pair_when_registered(&net, &text, &Arc::new(Blind { exception }), None),
+            Err(PairingFailure::CodeNotShown)
+        );
+        // Whether the desk's approval was still sent is a race; the phone keeps nothing.
+        let _at_desk = answering.join().expect("desk");
+        assert!(net.paired_devices().is_empty());
+        desk.list.remove(&id);
+    }
+    net.shutdown();
+}
+
+#[test]
+fn an_invitation_that_cannot_be_used_sends_nothing() {
+    let server = Rendezvous::start();
+    let dir = TempDir::new();
+    let net = phone(&dir, &server);
+    let (listener, _codes) = codes();
+    let pair = |net: &TastyNet, text: &str| {
+        net.pair(text.into(), "Phone".into(), listener.clone(), None)
+            .unwrap_err()
+    };
+    let invitation = |server_key: DeviceId, now: u64| {
+        let named = PairingServer::new("r.example", 3478, server_key, true).expect("server");
+        PairingHost::new(key(5).id(), "Desk", named, PairingSettings::new())
+            .open_invitation(now)
+            .expect("random")
+            .encode()
+    };
+    let invalid = |kind| PairingFailure::Invitation { kind };
+    assert_eq!(
+        pair(&net, "https://example.com"),
+        invalid(InvitationFailureKind::NotAnInvitation)
+    );
+    let old = invitation(server.info.public_key, 1_700_000_000);
+    assert_eq!(pair(&net, &old), invalid(InvitationFailureKind::Expired));
+    assert_eq!(
+        parse_invitation(old.clone(), unix_now()),
+        Err(invalid(InvitationFailureKind::Expired))
+    );
+    assert!(
+        parse_invitation(old, 1_700_000_000)
+            .expect("fresh then")
+            .credential_required
+    );
+    let other = invitation(key(6).id(), unix_now());
+    assert_eq!(pair(&net, &other), PairingFailure::OtherServer);
+    net.shutdown();
+    let own = invitation(server.info.public_key, unix_now());
+    assert_eq!(
+        pair(&net, &own),
+        PairingFailure::Unavailable {
+            kind: crate::error::P2pFailureKind::Closed
+        }
+    );
+    let dir = TempDir::new();
+    let mut config = p2p_config(&dir, &server, key(1).id());
+    config.p2p = None;
+    let without = TastyNet::new(config, None).expect("new");
+    assert_eq!(pair(&without, &own), PairingFailure::NoP2p);
+}
+
+#[test]
+fn a_server_credential_is_checked_and_hidden() {
+    let server = Rendezvous::start();
+    let dir = TempDir::new();
+    let mut config = p2p_config(&dir, &server, key(1).id());
+    for bad in ["x".repeat(4097), "a b".into(), "\u{e9}".into()] {
+        config.p2p.as_mut().expect("p2p").server_credential = Some(bad);
+        assert!(matches!(
+            TastyNet::new(config.clone(), None),
+            Err(crate::error::SetupFailure::InvalidCredential)
+        ));
+    }
+    config.p2p.as_mut().expect("p2p").server_credential = Some("s3cret".into());
+    let setup = config.p2p.as_ref().expect("p2p");
+    for shown in [format!("{setup:?}"), format!("{config:?}")] {
+        assert!(
+            !shown.contains("s3cret") && shown.contains("<hidden>"),
+            "{shown}"
+        );
+    }
+    let net = TastyNet::new(config, None).expect("new");
+    assert!(net.set_server_credential(Some("other".into())).is_ok());
+    assert!(net.set_server_credential(None).is_ok());
+    for bad in ["", "a b", "\u{e9}"] {
+        assert!(matches!(
+            net.set_server_credential(Some(bad.into())),
+            Err(crate::error::SetupFailure::InvalidCredential)
+        ));
+    }
     net.shutdown();
 }

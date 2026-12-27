@@ -1,107 +1,61 @@
-"""LAN companion for the Android debug QR experiment. Requires Python 3.10+, OpenSSL and qrcode[pil]."""
+"""PC side of the QR pairing demo: shows an invitation, then serves the approved device.
+
+Requires Linux and Python 3.10+. With qrcode[pil] the invitation is also written as a QR code.
+"""
 
 import argparse
-import base64
 import contextlib
 import fcntl
-import hmac
 import ipaddress
 import os
 from pathlib import Path
 import re
-import secrets
-import select
 import shutil
 import signal
-import socket
-import ssl
 import subprocess
 import sys
 import tempfile
-import termios
 import time
 
 DEVICE = re.compile("[a-f0-9]{64}")
-TTL = 300
 
 
-def certificate(folder, ip):
-    cert, key = folder / "cert.pem", folder / "key.pem"
-    try:
-        subprocess.run([
-            "openssl", "req", "-new", "-x509", "-newkey", "ec",
-            "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "1",
-            "-keyout", key, "-out", cert, "-subj", "/CN=Tasty Pairing Lab",
-            "-addext", f"subjectAltName=IP:{ip}",
-        ], check=True, stderr=subprocess.DEVNULL)
-        der = ssl.PEM_cert_to_DER_cert(cert.read_text())
-        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        tls.load_cert_chain(cert, key)
-    finally:
-        key.unlink(missing_ok=True)
-        cert.unlink(missing_ok=True)
-    return tls, base64.urlsafe_b64encode(der).decode("ascii")
-
-
-def approve(listener, tls, ticket, expires, own_ids):
-    while time.time() < expires:
-        listener.settimeout(max(0.1, expires - time.time()))
-        client, _ = listener.accept()
-        with client:
-            client.settimeout(5)
-            try:
-                channel = tls.wrap_socket(client, server_side=True)
-            except OSError:
-                continue
-            with channel:
-                try:
-                    with channel.makefile("rb") as reader:
-                        line = reader.readline(150)
-                except OSError:
-                    continue
-                match = re.fullmatch(rb"pair-v1 ([a-f0-9]{64}) ([a-f0-9]{64})\n", line)
-                if not match or not hmac.compare_digest(match[1], ticket.encode()):
-                    continue
-                peer = match[2].decode("ascii")
-                if peer in own_ids:
-                    channel.sendall(b"N")
-                    raise SystemExit("Rejected or expired")
-                # Drop typed-ahead input so an early "yes" cannot approve an unseen number.
-                termios.tcflush(sys.stdin, termios.TCIFLUSH)
-                print(f"Compare this device number on Android: {peer[:12]}", flush=True)
-                print("Type yes to approve, anything else to reject.", flush=True)
-                ready, _, _ = select.select([sys.stdin], [], [], max(0, expires - time.time()))
-                if ready and sys.stdin.readline().strip() == "yes" and time.time() < expires:
-                    channel.sendall(b"Y")
-                    return peer
-                channel.sendall(b"N")
-                raise SystemExit("Rejected or expired")
-    raise SystemExit("Invitation expired")
-
-
-def invite(state, ip, udp, server, host):
+def draw(text, image):
     try:
         import qrcode
     except ImportError:
-        raise SystemExit("qrcode is not installed: pip install 'qrcode[pil]'") from None
-    with tempfile.TemporaryDirectory(dir=state, prefix="invite-") as tmp, socket.socket() as listener:
-        folder = Path(tmp)
-        tls, pin = certificate(folder, ip)
-        listener.bind((ip, 0))
-        listener.listen(4)
-        expires = int(time.time()) + TTL
-        ticket = secrets.token_hex(32)
-        payload = "|".join(["tasty-pair-v1", ip, str(udp), server, host,
-                            str(listener.getsockname()[1]), str(expires), ticket, pin])
-        image = folder / "invitation.png"
-        qrcode.make(payload).save(image)
-        print(f"PC {host[:12]} - Scan within {TTL}s: {image}", flush=True)
-        return approve(listener, tls, ticket, expires, (server, host))
+        print("qrcode is not installed (pip install 'qrcode[pil]'): no QR code, use the text above",
+              flush=True)
+        return
+    qrcode.make(text).save(image)
+    print(f"Scan: {image}", flush=True)
+
+
+def pair(state, pair_bin, server_args):
+    """Run one pairing; the device ID of the approved device."""
+    command = [pair_bin, "--host", "--key-dir", state / "pc", "--state", state / "paired",
+               "--name", os.uname().nodename, *server_args]
+    # The answer is typed into p2p-pair itself: it inherits stdin.
+    with tempfile.TemporaryDirectory(dir=state, prefix="invite-") as tmp, \
+            child(command, stdout=subprocess.PIPE) as host:
+        for line in host.stdout:
+            print(line, end="", flush=True)
+            if match := re.match(r"host invitation text=(\S+) ", line):
+                draw(match[1], Path(tmp) / "invitation.png")
+            elif line.startswith("host request code="):
+                print("Compare the code with the other device. Type yes to approve, "
+                      "anything else to reject.", flush=True)
+            elif match := re.match(r"host paired peer=(\S+)", line):
+                peer = match[1]
+                if host.wait() != 0 or not DEVICE.fullmatch(peer):
+                    break
+                return peer
+    raise SystemExit("No device was paired")
 
 
 @contextlib.contextmanager
-def child(command):
-    process = subprocess.Popen(command, stdin=subprocess.PIPE, text=True)
+def child(command, **options):
+    process = subprocess.Popen(command, text=True, **options)
     try:
         yield process
     finally:
@@ -114,40 +68,60 @@ def child(command):
                 process.wait()
 
 
+@contextlib.contextmanager
+def local_server(state, server_bin, address, port, allowed):
+    """A rendezvous server on this PC that takes `allowed`, or every device when it is empty."""
+    access = 'policy = "everyone"'
+    if allowed:
+        (state / "allow").write_text("".join(f"{device}\n" for device in allowed))
+        access = 'policy = "allowlist"\nfile = "allow"'
+    config = state / "rendezvous.toml"
+    config.write_text(f'''key_dir = "server"
+[listen]
+primary = "{address}:{port}"
+alternate_port = {port + 1}
+[advertise]
+primary_ip = "{address}"
+[access]
+{access}
+''')
+    with child([server_bin, "--config", config], stdin=subprocess.DEVNULL) as server:
+        yield server
+
+
 def stop(signum, _frame):
     # Unwind normally so the invitation folder and the child processes are cleaned up.
     raise SystemExit(128 + signum)
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("ip", type=ipaddress.IPv4Address,
-                        help="private IPv4 address of this PC that the phone can reach")
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("ip", nargs="?", type=ipaddress.IPv4Address,
+                        help="run a rendezvous server on this IPv4 address of this PC")
+    parser.add_argument("--server", metavar="IP:PORT",
+                        help="use this rendezvous server instead of running one")
+    parser.add_argument("--server-key", metavar="ID", help="public key of --server")
     parser.add_argument("--bin", type=Path, default=Path("target/debug"),
-                        help="folder with tasty-rendezvous and p2p-link (default: %(default)s)")
+                        help="folder with the built programs (default: %(default)s)")
     parser.add_argument("--state", type=Path, required=True,
-                        help="private folder (0700) for keys and the approved phone, outside the checkout")
+                        help="private folder (0700) for keys and the approved device, outside the checkout")
     parser.add_argument("--port", type=int, default=43478,
-                        help="first of two consecutive UDP ports (default: %(default)s)")
+                        help="first of two consecutive UDP ports of the server on this PC (default: %(default)s)")
     parser.add_argument("--resume", action="store_true",
-                        help="skip the invitation and use the last approved phone")
+                        help="skip the invitation and use the last approved device")
     args = parser.parse_args()
-    if not any(args.ip in ipaddress.ip_network(cidr) for cidr in
-               ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]):
-        parser.error("Use a private LAN address")
-    # The phone's invitation parser refuses these addresses.
-    if args.ip.packed[-1] in (0, 255):
-        parser.error("Use a host address that does not end in .0 or .255")
+    if (args.ip is None) == (args.server is None) or (args.server is None) != (args.server_key is None):
+        parser.error("Give the address of this PC, or --server with --server-key")
     if not 1024 <= args.port <= 65534:
         parser.error("Reserve two consecutive unprivileged UDP ports")
     bins = args.bin.resolve()
-    server_bin, demo = bins / "tasty-rendezvous", bins / "p2p-link"
-    if not server_bin.is_file() or not demo.is_file():
-        parser.error(f"tasty-rendezvous or p2p-link is missing in {bins}. Build both:\n"
-                     "  cargo build -p tasty-net-demo --bin p2p-link --locked\n"
+    server_bin, pair_bin, link_bin = (bins / n for n in ("tasty-rendezvous", "p2p-pair", "p2p-link"))
+    needed = [pair_bin, link_bin] + ([server_bin] if args.ip else [])
+    if missing := [b.name for b in needed if not b.is_file()]:
+        parser.error(f"{', '.join(missing)} missing in {bins}. Build them:\n"
+                     "  cargo build -p tasty-net-demo --bin p2p-pair --bin p2p-link --locked\n"
                      "  cargo build -p tasty-net-rendezvous --bin tasty-rendezvous --locked")
-    if not args.resume and not sys.stdin.isatty():
-        parser.error("Approving a new phone needs an interactive terminal on stdin")
     os.umask(0o077)
     state = args.state.resolve()
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -164,38 +138,40 @@ def main():
         shutil.rmtree(stale)
     record = state / "approved"
     if args.resume and not record.is_file():
-        raise SystemExit("No approved phone in this state directory")
-    ip, udp = str(args.ip), args.port
-    server = subprocess.check_output([server_bin, "keygen", "--dir", state / "server"], text=True).split()[-1]
-    host = subprocess.check_output([demo, "--id", "--key-dir", state / "pc"], text=True).strip().split("=")[-1]
-    if not DEVICE.fullmatch(server) or not DEVICE.fullmatch(host):
+        raise SystemExit("No approved device in this state directory")
+    pc = subprocess.check_output([link_bin, "--id", "--key-dir", state / "pc"], text=True)
+    pc = pc.strip().split("=")[-1]
+    if args.ip:
+        address, key = f"{args.ip}:{args.port}", subprocess.check_output(
+            [server_bin, "keygen", "--dir", state / "server"], text=True).split()[-1]
+    else:
+        address, key = args.server, args.server_key
+    if not DEVICE.fullmatch(key) or not DEVICE.fullmatch(pc):
         raise SystemExit("Invalid server or PC identity")
+    server_args = ["--server", address, "--server-key", key]
+
+    def server(allowed):
+        if args.ip:
+            return local_server(state, server_bin, args.ip, args.port, allowed)
+        return contextlib.nullcontext()
+
     if args.resume:
         peer = record.read_text().strip()
         if not DEVICE.fullmatch(peer):
-            raise SystemExit("Invalid stored peer")
+            raise SystemExit("Invalid stored device")
     else:
-        peer = invite(state, ip, udp, server, host)
+        # The device that will scan is not known yet, so this server takes every device.
+        with server([]):
+            peer = pair(state, pair_bin, server_args)
         (state / "approved.new").write_text(peer)
         (state / "approved.new").replace(record)
-    (state / "allow").write_text(f"{host}\n{peer}\n")
-    config = state / "rendezvous.toml"
-    config.write_text(f'''key_dir = "server"
-[listen]
-primary = "{ip}:{udp}"
-alternate_port = {udp+1}
-[advertise]
-primary_ip = "{ip}"
-[access]
-policy = "allowlist"
-file = "allow"
-''')
-    with child([server_bin, "--config", config]) as srv:
-        with child([demo, "--listen", "--key-dir", state / "pc", "--peer", peer,
-                    "--server", f"{ip}:{udp}", "--server-key", server]) as pc:
-            while srv.poll() is None and pc.poll() is None:
-                time.sleep(0.2)
-            raise SystemExit("A demo process stopped")
+    # The pipe stays open and silent: p2p-link ends when its stdin does.
+    with server([pc, peer]) as srv, \
+            child([link_bin, "--listen", "--key-dir", state / "pc", "--peer", peer, *server_args],
+                  stdin=subprocess.PIPE) as link:
+        while link.poll() is None and (srv is None or srv.poll() is None):
+            time.sleep(0.2)
+        raise SystemExit("A demo process stopped")
 
 
 if __name__ == "__main__":
@@ -205,5 +181,3 @@ if __name__ == "__main__":
         main()
     except KeyboardInterrupt:
         pass
-    except TimeoutError:
-        raise SystemExit("Invitation expired") from None

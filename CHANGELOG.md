@@ -8,10 +8,30 @@ All crates share one workspace version and are not published to crates.io. Consu
 
 ### Wire
 
-- No changes to the Tasty protocol.
+- Handshake `proto`, `caps`, ALPN and the frame format are the same as v0.3.1.
+- Coordination protocol (`proto` 1, unchanged): `hello` may carry `credential`, the device's access credential for the server (1 to 4096 bytes of visible ASCII, 0x21–0x7E; anything else is `malformed`), and the server may close with the new code 7 `credential_rejected` ([rendezvous](docs/design/rendezvous.md#기기-인증)). A device without a credential sends the same bytes as before, and a server without a credential policy admits a device whatever its well-formed credential is (a credential outside that form is still `malformed`).
+- New: the pairing invitation (`TASTY-PAIR:`, version 1) and the approval exchange (`v` 1) between two devices over P2P ([pairing](docs/design/pairing.md)).
 
 ### API
 
+Breaking changes, each with what a consumer changes:
+
+- `tasty-net-p2p`: the unused message types `PairingOffer`, `PairingAccept` and `PairingError` are gone. The messages are now in `tasty-net-pairing`.
+  Change: a consumer that used them moves to `PairingHost` and `Joiner`. `PairingStore` and `PairingList` stay, and a `PairingStore` written before needs no change.
+- `tasty-net-p2p`: `P2pConfig` has the new field `server_credential`, and `StopCause` the new variant `CredentialRejected`. `tasty-net-rendezvous`: `Hello` has the new field `credential`, `ServerStatus` the new field `credential_rejected`, and `CloseCode` the new variant `CredentialRejected`.
+  Change: a struct literal of `P2pConfig` or `Hello` adds the field (`None`; `P2pConfig::new` needs nothing), and an exhaustive `match` adds the variant.
+- `tasty-net-ffi`: `P2pSetup` has the new field `server_credential`, `P2pStop` the new variant `CredentialRejected`, `SetupFailure` the new variant `InvalidCredential`, and `TastyNet` new methods (below).
+  Change: Rust struct literals add the field; it defaults to `null` / `nil` in Kotlin and Swift. Kotlin and Swift apps add the cases to exhaustive `when` and `switch`, and test doubles of `TastyNet` add the methods.
+
+Update the generated Kotlin and Swift sources and the native library together, both from this version.
+
+Additions:
+
+- New crate `tasty-net-pairing`: the invitation behind a QR code (`Invitation`), the inviting side (`PairingHost`, `run_host`), the scanning side (`Joiner`, `run_joiner`), the six-digit confirmation code and the record of a paired device (`PairedPeer`). It opens no socket.
+- `tasty-net-p2p`: while `PairingList::set_candidates_open(true)` is in effect, devices off the list can connect as candidates, at most `pairing.max_candidates` (default 4) at a time. Only `P2pEndpoint::accept_pairing` gives their connections, and `P2pConnection::admission` tells how one was taken. Other stores decide with `PairingStore::admission`.
+- `tasty-net-p2p`: `ServerCredential`, `P2pConfig::server_credential` and `P2pEndpoint::set_server_credential`. `tasty-net-rendezvous`: `AccessPolicy::allows_credential`, which lets every device in by default, and `wire::message::credential_is_valid`, the range of a credential.
+- `tasty-net-ffi`: `parse_invitation` and `TastyNet::pair` for the device that scans (a `PairingCodeListener` that fails ends the pairing with `PairingFailure.CodeNotShown`), `add_paired_device`, `remove_paired_device`, `paired_devices` and `set_server_credential`.
+- `tasty-net-rendezvous`: a device that closes its connection or goes silent is logged as `connection ended` or `connection timed out`, no longer as `coordination stream failed code=malformed`.
 - The embedded SSH backend supports interactive shells through `SshConnector::shell` and `ExecStdinHandle::resize`. UniFFI exposes `TastyNet::ssh_shell` and `ExecChannel::resize_pty`. Regenerate the mobile bindings when updating.
 - `tasty-net-ssh` writes files and manages names over SFTP, with either backend ([SSH backends](docs/design/ssh-backends.md#공개-api-tasty-net-ssh)). `SftpClient::write` replaces a file in one step through a temporary name and `posix-rename@openssh.com`, and `SftpClient::upload` streams a new file from a `Read` with progress. Both take a deadline and a cancel, and their `SftpWriteError` tells whether the final rename was not sent, refused, or left without an answer (then look at the remote file again). `read_stamped` and `read_at_stamped` give the stamp that `SftpWriteOptions::if_unchanged` checks. `create_file`, `create_dir`, `rename`, `remove_file` and `remove_dir` are new too. `tasty-net-ffi` does not expose these yet.
 - `SftpError` (`#[non_exhaustive]`) has the new variants `TimedOut`, `AlreadyExists`, `DirNotEmpty`, `NoSpace`, `Unsupported` and `Changed`. Only the new calls return them: the reading calls give the same errors as before.

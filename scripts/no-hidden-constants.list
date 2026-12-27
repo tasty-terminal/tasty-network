@@ -9,8 +9,8 @@ table	crates/tasty-net-rendezvous/src/settings.rs	rendezvous.md	서버 설정값
 table	crates/tasty-net-rendezvous/src/settings.rs	p2p.md	의존성이 노출하는 값
 table	crates/tasty-net-rendezvous/src/settings.rs	p2p.md	고정값 (설정 불가, 조회에는 보임)
 allow	crates/tasty-net-rendezvous/src/wire/mod.rs	const PROTO: u32 = 1	와이어 형식: 조정 프로토콜 판 1 (p2p.md 와이어 형식 상수)
-allow	crates/tasty-net-rendezvous/src/wire/mod.rs	enum CloseCode = 0, 1, 2, 3, 4, 5, 6	와이어 형식: 조정 연결 QUIC 종료 코드 0~6 (rendezvous.md 메시지 표)
-allow	crates/tasty-net-rendezvous/src/wire/mod.rs	const ALL: [CloseCode; 7] = [CloseCode::Closed, CloseCode::AccessDenied, CloseCode::Superseded, CloseCode::UnsupportedProto, CloseCode::Malformed, CloseCode::Busy, CloseCode::HelloTimeout,]	종료 코드 전부(타입의 길이 7은 변형 수)
+allow	crates/tasty-net-rendezvous/src/wire/mod.rs	enum CloseCode = 0, 1, 2, 3, 4, 5, 6, 7	와이어 형식: 조정 연결 QUIC 종료 코드 0~7 (rendezvous.md 메시지 표)
+allow	crates/tasty-net-rendezvous/src/wire/mod.rs	const ALL: [CloseCode; 8] = [CloseCode::Closed, CloseCode::AccessDenied, CloseCode::Superseded, CloseCode::UnsupportedProto, CloseCode::Malformed, CloseCode::Busy, CloseCode::HelloTimeout, CloseCode::CredentialRejected,]	종료 코드 전부(타입의 길이 8은 변형 수)
 allow	crates/tasty-net-rendezvous/src/wire/demux.rs	const STUN_FIRST_BYTES: RangeInclusive<u8> = 0..=3	와이어 형식: 첫 바이트 STUN 0–3
 allow	crates/tasty-net-rendezvous/src/wire/demux.rs	const QUIC_SHORT_FIRST_BYTES: RangeInclusive<u8> = 64..=127	와이어 형식: 첫 바이트 QUIC 64–127
 allow	crates/tasty-net-rendezvous/src/wire/demux.rs	const QUIC_LONG_FIRST_BYTES: RangeInclusive<u8> = 192..=255	와이어 형식: 첫 바이트 QUIC 192–255
@@ -37,6 +37,7 @@ allow	crates/tasty-net-rendezvous/src/wire/stun.rs	const ADDRESS_RESERVED: u8 = 
 allow	crates/tasty-net-rendezvous/src/wire/stun.rs	const TYPE_TOP_BITS: u16 = 0xC000	와이어 형식: 메시지 종류 위 두 비트
 allow	crates/tasty-net-rendezvous/src/wire/stun.rs	TYPE_TOP_BITS != 0	와이어 형식: 위 두 비트가 0이 아니면 STUN이 아니다
 allow	crates/tasty-net-rendezvous/src/wire/stun.rs	[0;	버퍼를 0으로 채워 만든다
+allow	crates/tasty-net-rendezvous/src/wire/message.rs	const CREDENTIAL_MAX_BYTES: usize = 4096	와이어 형식: hello.credential 상한 4096 B, 보이는 ASCII (rendezvous.md 메시지 표)
 allow	crates/tasty-net-rendezvous/src/wire/message.rs	const HEX_DIGITS_PER_BYTE: usize = 2	와이어 형식: 펀칭 토큰 글자는 바이트마다 hex 두 자
 allow	crates/tasty-net-rendezvous/src/wire/message.rs	const HEX_RADIX: u32 = 16	와이어 형식: hex는 16진
 allow	crates/tasty-net-rendezvous/src/wire/message.rs	[0;	버퍼를 0으로 채워 만든다
@@ -669,3 +670,44 @@ allow	crates/tasty-net-ffi/src/net.rs	Duration::ZERO	기다리지 않고 코어 
 allow	crates/tasty-net-ffi/src/net.rs	saturating_add(1)	한 번의 채우기에서 sessions.event_queue_limit에 Lagged 하나를 더한다
 allow	crates/tasty-net-ffi/src/net.rs	0..sessions.per_fill	채우기의 읽기 횟수는 0부터
 allow	crates/tasty-net-ffi/src/sftp.rs	unwrap_or(usize::MAX)	변환이 넘치면 타입 최대로 포화(코어가 응답 하나 크기로 다시 자른다)
+
+# tasty-net-pairing (docs/design/pairing.md "설정값"). 와이어 형식 상수는 같은 문서의 "와이어 형식 상수" 표에 있다.
+target	crates/tasty-net-pairing/src/
+settings	crates/tasty-net-pairing/src/settings.rs
+table	crates/tasty-net-pairing/src/settings.rs	pairing.md	설정값
+allow	crates/tasty-net-pairing/src/base32.rs	const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"	형식: Base32 글자 32개 (RFC 4648 §6)
+allow	crates/tasty-net-pairing/src/base32.rs	const LETTER_BITS: u32 = 5	형식: Base32 글자 하나는 5비트
+allow	crates/tasty-net-pairing/src/base32.rs	(1 << LETTER_BITS) - 1	형식: 글자 하나의 비트 마스크
+allow	crates/tasty-net-pairing/src/base32.rs	(1 << bits) - 1	아직 쓰지 않은 아래 비트의 마스크
+allow	crates/tasty-net-pairing/src/base32.rs	u32::MIN	모은 비트가 없다(0)
+allow	crates/tasty-net-pairing/src/drive.rs	at + 1	줄은 LF까지다
+allow	crates/tasty-net-pairing/src/drive.rs	u8::MIN	버퍼를 0으로 채워 만든다
+allow	crates/tasty-net-pairing/src/drive.rs	usize::MIN	읽거나 쓴 바이트가 없다: 스트림의 끝
+allow	crates/tasty-net-pairing/src/hex.rs	const DIGITS_PER_BYTE: usize = 2	형식: hex는 바이트마다 두 자
+allow	crates/tasty-net-pairing/src/hex.rs	const RADIX: u32 = 16	형식: hex는 16진
+allow	crates/tasty-net-pairing/src/hex.rs	u8::MIN	버퍼를 0으로 채우고 자리를 0부터 센다
+allow	crates/tasty-net-pairing/src/host.rs	unwrap_or(u32::MAX)	만료 시각이 와이어 형식의 4바이트를 넘으면 최대로 포화
+allow	crates/tasty-net-pairing/src/host.rs	requests: u64::MIN	초대가 받은 요청 수는 0부터
+allow	crates/tasty-net-pairing/src/host.rs	saturating_add(1)	요청 하나를 센다
+allow	crates/tasty-net-pairing/src/invitation.rs	const VERSION: u8 = 1	와이어 형식: 초대 판 1 (pairing.md 와이어 형식 상수)
+allow	crates/tasty-net-pairing/src/invitation.rs	const FLAG_CREDENTIAL: u8 = 1	와이어 형식: flags bit 0
+allow	crates/tasty-net-pairing/src/invitation.rs	const SECRET_LEN: usize = 16	와이어 형식: secret 16 B
+allow	crates/tasty-net-pairing/src/invitation.rs	const CHECK_LEN: usize = 4	와이어 형식: check 4 B
+allow	crates/tasty-net-pairing/src/invitation.rs	const ID_LEN: usize = 32	와이어 형식: 기기 ID와 서버 키 32 B
+allow	crates/tasty-net-pairing/src/invitation.rs	const HOST_MAX_BYTES: usize = 253	와이어 형식: server_host 1–253 B(DNS 이름의 최대)
+allow	crates/tasty-net-pairing/src/invitation.rs	const LABEL_MAX_BYTES: usize = 63	형식: DNS 이름의 한 마디는 63 B까지 (RFC 1035)
+allow	crates/tasty-net-pairing/src/invitation.rs	const CRITICAL: u8 = 0x80	와이어 형식: 꼭 이해해야 하는 확장 tag의 최상위 비트
+allow	crates/tasty-net-pairing/src/invitation.rs	u16::MIN	와이어 형식: 포트 0은 거절한다
+allow	crates/tasty-net-pairing/src/invitation.rs	u8::MIN	비트가 없다(0), 버퍼를 0으로 채워 만든다
+allow	crates/tasty-net-pairing/src/invitation.rs	unwrap_or(u8::MAX)	길이는 PairingServer::new가 253으로 묶어 넘치지 않는다
+allow	crates/tasty-net-pairing/src/message.rs	const PROTOCOL: u64 = 1	와이어 형식: 승인 교환의 판 1 (pairing.md 와이어 형식 상수)
+allow	crates/tasty-net-pairing/src/message.rs	const MAX_LINE_BYTES: usize = 4096	와이어 형식: 메시지 줄 상한 4096 B
+allow	crates/tasty-net-pairing/src/message.rs	const NAME_MAX_BYTES: usize = 128	와이어 형식: device_name 상한 128 B
+allow	crates/tasty-net-pairing/src/message.rs	end -= 1	글자 경계까지 한 바이트씩 물린다
+allow	crates/tasty-net-pairing/src/proof.rs	const INVITE_ID_LEN: usize = 8	와이어 형식: invite_id 8 B
+allow	crates/tasty-net-pairing/src/proof.rs	const PROOF_LEN: usize = 32	형식: HMAC-SHA256과 SHA-256의 32 B
+allow	crates/tasty-net-pairing/src/proof.rs	const NONCE_LEN: usize = 16	와이어 형식: nonce 16 B
+allow	crates/tasty-net-pairing/src/proof.rs	const CODE_RANGE: u32 = 1_000_000	와이어 형식: 확인 코드 6자리의 범위
+allow	crates/tasty-net-pairing/src/proof.rs	const CODE_DIGITS: usize = 6	와이어 형식: 확인 코드 6자리
+allow	crates/tasty-net-pairing/src/proof.rs	u8::MIN	버퍼를 0으로 채워 만든다
+allow	crates/tasty-net-pairing/src/record.rs	const VERSION: u64 = 1	형식: 레코드 판 1 (pairing.md 와이어 형식 상수)

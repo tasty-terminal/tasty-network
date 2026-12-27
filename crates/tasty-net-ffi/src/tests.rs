@@ -615,6 +615,7 @@ fn every_p2p_connect_error() -> Vec<P2pConnectError> {
         StopCause::UnsupportedProto,
         StopCause::AlpnMismatch,
         StopCause::ServerKeyMismatch,
+        StopCause::CredentialRejected,
         StopCause::ReconnectExhausted,
     ] {
         all.push(P2pConnectError::RendezvousUnavailable {

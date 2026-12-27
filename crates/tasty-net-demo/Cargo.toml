@@ -20,6 +20,10 @@ path = "src/bin/demo-dialer.rs"
 name = "p2p-link"
 path = "src/bin/p2p-link.rs"
 
+[[bin]]
+name = "p2p-pair"
+path = "src/bin/p2p-pair.rs"
+
 # The remote command of the exec tests (docs/design/ssh-backends.md "exec·SFTP 시험 서버").
 [[bin]]
 name = "exec-probe"
@@ -38,6 +42,7 @@ sha2 = { version = "0.11", default-features = false }
 tasty-net-frame = { path = "../tasty-net-frame" }
 tasty-net-identity = { path = "../tasty-net-identity" }
 tasty-net-p2p = { path = "../tasty-net-p2p" }
+tasty-net-pairing = { path = "../tasty-net-pairing" }
 tasty-net-ssh = { path = "../tasty-net-ssh" }
 # With the P2P adapter: p2p-link and the P2P attach tests.
 tasty-net-transport = { path = "../tasty-net-transport", features = ["p2p"] }

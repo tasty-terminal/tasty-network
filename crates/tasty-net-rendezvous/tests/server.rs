@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use quinn::crypto::rustls::QuicClientConfig;
 use tasty_net_identity::{DeviceId, DeviceKey};
-use tasty_net_rendezvous::access::Allowlist;
+use tasty_net_rendezvous::access::{AccessPolicy, Allowlist};
 use tasty_net_rendezvous::packet_io::{PacketIo, UdpPacketIo};
 use tasty_net_rendezvous::server::{MTU_DISCOVERY, Server, ServerConfig, ServerIo, StartError};
 use tasty_net_rendezvous::settings::{ServerSettings, Source, Value};
@@ -16,9 +16,9 @@ use tasty_net_rendezvous::tls::{self, TlsOptions};
 use tasty_net_rendezvous::wire::candidate::CandidateKind;
 use tasty_net_rendezvous::wire::frame::{read_frame, write_frame};
 use tasty_net_rendezvous::wire::message::{
-    AnswerReason, CancelReason, DeviceMessage, Hello, NatMapping, NatReport, PunchAnswer,
-    PunchMode, PunchRequest, PunchResult, RefuseReason, ResultReason, Role, ServerMessage,
-    StunResult, Welcome,
+    AnswerReason, CREDENTIAL_MAX_BYTES, CancelReason, DeviceMessage, Hello, NatMapping, NatReport,
+    PunchAnswer, PunchMode, PunchRequest, PunchResult, RefuseReason, ResultReason, Role,
+    ServerMessage, StunResult, Welcome,
 };
 use tasty_net_rendezvous::wire::{ALPN_RENDEZVOUS, CloseCode, PROTO, stun};
 use tokio::net::UdpSocket;
@@ -153,6 +153,7 @@ impl Device {
         d.send(&DeviceMessage::Hello(Hello {
             proto: PROTO,
             host_candidates: host.iter().map(|s| s.to_string()).collect(),
+            credential: None,
         }))
         .await;
         match d.recv().await {
@@ -671,6 +672,7 @@ async fn pending_connections_are_capped() {
         .send(&DeviceMessage::Hello(Hello {
             proto: PROTO,
             host_candidates: Vec::new(),
+            credential: None,
         }))
         .await;
     assert!(matches!(first.recv().await, ServerMessage::Welcome(_)));
@@ -693,6 +695,120 @@ async fn access_policy_rejects() {
     assert_eq!(closed_with(&conn).await, code(CloseCode::AccessDenied));
     assert_eq!(server.status().registrations, 1);
     assert_eq!(server.status().access_denied, 1);
+}
+
+/// A policy that takes only the credential `good-token`.
+#[derive(Debug)]
+struct Token;
+
+impl AccessPolicy for Token {
+    fn allows(&self, _: &DeviceId) -> bool {
+        true
+    }
+    fn allows_credential(&self, _: &DeviceId, credential: Option<&str>) -> bool {
+        credential == Some("good-token")
+    }
+}
+
+fn hello_with(credential: Option<&str>) -> DeviceMessage {
+    DeviceMessage::Hello(Hello {
+        proto: PROTO,
+        host_candidates: Vec::new(),
+        credential: credential.map(str::to_string),
+    })
+}
+
+#[tokio::test]
+async fn access_policy_judges_the_credential() {
+    let capture = Capture(Arc::default(), tracing::Level::TRACE);
+    let _guard = tracing::subscriber::set_default(capture.clone());
+    let mut config = ServerConfig::new(key(100));
+    config.settings = local_settings();
+    config.access = Arc::new(Token);
+    let server = Server::start(config).await.unwrap();
+    let mut good = Device::open(&server, &key(1)).await;
+    good.send(&hello_with(Some("good-token"))).await;
+    assert!(matches!(good.recv().await, ServerMessage::Welcome(_)));
+    for (n, credential) in [(2, Some("wrong-token")), (3, None)] {
+        let mut d = Device::open(&server, &key(n)).await;
+        d.send(&hello_with(credential)).await;
+        assert_eq!(d.closed_with().await, code(CloseCode::CredentialRejected));
+    }
+    assert_eq!(server.status().registrations, 1);
+    assert_eq!(server.status().credential_rejected, 2);
+    assert_eq!(server.status().access_denied, 0);
+    let lines = capture.0.lock().unwrap();
+    assert!(lines.iter().any(|l| l.contains("credential_rejected")));
+    assert!(
+        !lines.iter().any(|l| l.contains("-token")),
+        "a credential in {lines:#?}"
+    );
+}
+
+#[tokio::test]
+async fn a_credential_is_no_obstacle_without_a_credential_policy() {
+    let server = start(local_settings()).await;
+    let mut d = Device::open(&server, &key(1)).await;
+    d.send(&hello_with(Some("any"))).await;
+    assert!(matches!(d.recv().await, ServerMessage::Welcome(_)));
+    let mut long = Device::open(&server, &key(2)).await;
+    long.send(&hello_with(Some(&"x".repeat(CREDENTIAL_MAX_BYTES + 1))))
+        .await;
+    assert_eq!(long.closed_with().await, code(CloseCode::Malformed));
+}
+
+/// A policy that keeps the credentials it was asked about and takes them all.
+#[derive(Debug, Default)]
+struct Seen(Mutex<Vec<Option<String>>>);
+
+impl AccessPolicy for Seen {
+    fn allows(&self, _: &DeviceId) -> bool {
+        true
+    }
+    fn allows_credential(&self, _: &DeviceId, credential: Option<&str>) -> bool {
+        self.0.lock().unwrap().push(credential.map(str::to_string));
+        true
+    }
+}
+
+async fn start_seen() -> (Server, Arc<Seen>) {
+    let seen = Arc::new(Seen::default());
+    let mut config = ServerConfig::new(key(100));
+    config.settings = local_settings();
+    config.access = seen.clone();
+    (Server::start(config).await.unwrap(), seen)
+}
+
+/// The two characters JSON lengthens make the longest `hello`, which must fit the default
+/// `max_message_bytes`.
+#[tokio::test]
+async fn the_longest_credential_reaches_the_policy() {
+    let (server, seen) = start_seen().await;
+    let longest = ["\"", "\\"].map(|c| c.repeat(CREDENTIAL_MAX_BYTES));
+    let mut devices = Vec::new();
+    for (n, credential) in (1..).zip(&longest) {
+        let mut d = Device::open(&server, &key(n)).await;
+        d.send(&hello_with(Some(credential))).await;
+        assert!(matches!(d.recv().await, ServerMessage::Welcome(_)));
+        devices.push(d);
+    }
+    assert_eq!(*seen.0.lock().unwrap(), longest.map(Some));
+    assert_eq!(server.status().registrations, 2);
+}
+
+#[tokio::test]
+async fn a_credential_outside_visible_ascii_is_malformed() {
+    let (server, seen) = start_seen().await;
+    for (n, credential) in (1..).zip(["", "a b", "\u{1}", "\u{7f}", "\u{e9}"]) {
+        let mut d = Device::open(&server, &key(n)).await;
+        d.send(&hello_with(Some(credential))).await;
+        assert_eq!(
+            d.closed_with().await,
+            code(CloseCode::Malformed),
+            "{credential:?}"
+        );
+    }
+    assert!(seen.0.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -758,6 +874,7 @@ async fn device_that_does_not_read_is_closed() {
     d.send(&DeviceMessage::Hello(Hello {
         proto: PROTO,
         host_candidates: Vec::new(),
+        credential: None,
     }))
     .await;
     let me = d.id;
@@ -808,6 +925,60 @@ async fn reset_coordination_stream_removes_the_registration() {
     assert_eq!(server.status().busy_max_devices, 0);
 }
 
+/// The lines of `capture` that tell how the connection of `device` ended: all but
+/// `registered` and `registration removed`.
+fn end_lines(capture: &Capture, device: &DeviceId) -> Vec<String> {
+    let device = format!(" device={device}");
+    let lines = capture.0.lock().unwrap();
+    lines
+        .iter()
+        .filter(|l| l.contains(&device) && !l.contains("message=regist"))
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn a_device_that_closes_is_not_logged_as_malformed() {
+    let capture = Capture::default();
+    let _guard = tracing::subscriber::set_default(capture.clone());
+    let server = start(local_settings()).await;
+    // P2P turned off: code 0 without ending the stream. A code of another version is shown
+    // by its number.
+    for (n, close, want) in [(1, 0, " code=closed"), (2, 77, " code=77")] {
+        let (d, _) = Device::register(&server, &key(n), &[]).await;
+        d.conn.close(quinn::VarInt::from_u32(close), b"");
+        eventually("the end is logged", || {
+            !end_lines(&capture, &d.id).is_empty() && server.status().registrations == 0
+        })
+        .await;
+        let lines = end_lines(&capture, &d.id);
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert!(lines[0].contains("connection ended"), "{lines:#?}");
+        assert!(lines[0].ends_with(want), "{lines:#?}");
+    }
+}
+
+#[tokio::test]
+async fn a_silent_device_is_logged_as_timed_out() {
+    let capture = Capture::default();
+    let _guard = tracing::subscriber::set_default(capture.clone());
+    let server = start(local_settings()).await;
+    // The smaller idle timeout of the two ends counts, and neither end sends within it.
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_idle_timeout(Some(quinn::VarInt::from_u32(1000).into()));
+    let mut d = Device::open_with(&server, &key(1), Some(transport)).await;
+    d.send_raw(br#"{"type":"hello","proto":1,"host_candidates":[]}"#)
+        .await;
+    assert!(matches!(d.recv().await, ServerMessage::Welcome(_)));
+    eventually("the end is logged", || {
+        !end_lines(&capture, &d.id).is_empty() && server.status().registrations == 0
+    })
+    .await;
+    let lines = end_lines(&capture, &d.id);
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    assert!(lines[0].contains("connection timed out"), "{lines:#?}");
+}
+
 #[tokio::test]
 async fn request_rate_survives_a_new_registration() {
     let mut s = local_settings();
@@ -850,6 +1021,7 @@ async fn limits_return_busy() {
     b.send(&DeviceMessage::Hello(Hello {
         proto: PROTO,
         host_candidates: Vec::new(),
+        credential: None,
     }))
     .await;
     assert_eq!(b.closed_with().await, code(CloseCode::Busy));
@@ -1105,6 +1277,7 @@ async fn frame_timeout_closes() {
     d.send(&DeviceMessage::Hello(Hello {
         proto: PROTO + 1,
         host_candidates: Vec::new(),
+        credential: None,
     }))
     .await;
     assert_eq!(d.closed_with().await, code(CloseCode::UnsupportedProto));
@@ -2213,6 +2386,7 @@ async fn dual_stack_addresses_are_ipv4() {
     let hello = DeviceMessage::Hello(Hello {
         proto: PROTO,
         host_candidates: Vec::new(),
+        credential: None,
     });
     write_frame(&mut send, &hello.to_json().unwrap(), LIMIT)
         .await

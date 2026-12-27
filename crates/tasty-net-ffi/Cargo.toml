@@ -18,6 +18,7 @@ serde_json = "1"
 tasty-net-frame = { path = "../tasty-net-frame" }
 tasty-net-identity = { path = "../tasty-net-identity" }
 tasty-net-p2p = { path = "../tasty-net-p2p" }
+tasty-net-pairing = { path = "../tasty-net-pairing" }
 tasty-net-ssh = { path = "../tasty-net-ssh", default-features = false, features = ["embedded-ssh"] }
 # The embedded SSH backend only: the mobile graph has no system ssh (docs/design/mobile.md
 # "크레이트"). The P2P adapter is the bindings' attach path.

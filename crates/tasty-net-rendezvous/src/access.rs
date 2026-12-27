@@ -1,7 +1,8 @@
 //! Who may register (docs/design/rendezvous.md "기기 인증" "접속 허용").
 //!
-//! The server asks the policy right after TLS with the device ID TLS verified. A refusal
-//! closes the connection with `access_denied`.
+//! The server asks the policy twice: right after TLS with the device ID TLS verified (a
+//! refusal closes the connection with `access_denied`), and with the credential of `hello`
+//! before the registration (`credential_rejected`).
 
 use std::collections::HashSet;
 use std::fmt;
@@ -9,10 +10,18 @@ use std::path::Path;
 
 use tasty_net_identity::DeviceId;
 
-/// The access policy.
+/// The access policy. Both questions are asked on the server's runtime and must answer without
+/// waiting for the network.
 pub trait AccessPolicy: Send + Sync + fmt::Debug + 'static {
     /// Whether `device` may register.
     fn allows(&self, device: &DeviceId) -> bool;
+
+    /// Whether `device`, which [`AccessPolicy::allows`] let in, may register with the
+    /// credential it sent. A policy that uses no credentials takes any, which is the default.
+    /// The credential must not be logged.
+    fn allows_credential(&self, _device: &DeviceId, _credential: Option<&str>) -> bool {
+        true
+    }
 }
 
 /// Every device may register.

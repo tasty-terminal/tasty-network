@@ -57,6 +57,7 @@ fn lost(e: &ConnectionError) -> End {
                 Some(CloseCode::AccessDenied) => End::Stop(StopCause::AccessDenied),
                 Some(CloseCode::Superseded) => End::Stop(StopCause::Superseded),
                 Some(CloseCode::UnsupportedProto) => End::Stop(StopCause::UnsupportedProto),
+                Some(CloseCode::CredentialRejected) => End::Stop(StopCause::CredentialRejected),
                 _ => End::Retry(Cause::with("server_closed", CauseDetail::ServerCode(code))),
             }
         }
@@ -265,6 +266,9 @@ async fn registered(
     let hello = DeviceMessage::Hello(Hello {
         proto: PROTO,
         host_candidates: crate::endpoint::host_candidates(core),
+        credential: lock(&core.credential)
+            .as_ref()
+            .map(|c| c.expose().to_string()),
     });
     let frame = match hello
         .to_json()

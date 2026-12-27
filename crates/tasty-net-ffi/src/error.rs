@@ -166,6 +166,8 @@ pub enum P2pStop {
     AlpnMismatch,
     /// The server's key is not the configured one.
     ServerKeyMismatch,
+    /// The server's access policy refused this device's credential, or that it has none.
+    CredentialRejected,
     /// The reconnection attempts ran out.
     ReconnectExhausted,
 }
@@ -178,6 +180,7 @@ impl From<StopCause> for P2pStop {
             StopCause::UnsupportedProto => Self::UnsupportedProto,
             StopCause::AlpnMismatch => Self::AlpnMismatch,
             StopCause::ServerKeyMismatch => Self::ServerKeyMismatch,
+            StopCause::CredentialRejected => Self::CredentialRejected,
             StopCause::ReconnectExhausted => Self::ReconnectExhausted,
         }
     }
@@ -1004,6 +1007,8 @@ pub enum SetupFailure {
         /// Why.
         detail: String,
     },
+    /// The server credential is not 1 to 4096 bytes of visible ASCII (0x21-0x7E).
+    InvalidCredential,
     /// The instance ID is empty; a peer refuses a handshake whose `instance_id` is empty
     /// (`malformed`).
     InvalidInstanceId,
@@ -1066,6 +1071,9 @@ impl fmt::Display for SetupFailure {
             }
             Self::InvalidDeviceId { detail } => write!(f, "the device ID is not valid: {detail}"),
             Self::InvalidSetting { detail } => write!(f, "the setting was refused: {detail}"),
+            Self::InvalidCredential => f.write_str(
+                "the server credential is not 1 to 4096 bytes of visible ASCII (0x21-0x7E)",
+            ),
             Self::InvalidInstanceId => f.write_str("the instance ID is empty"),
             Self::InvalidCapabilities => f.write_str("a capability name is not valid"),
             Self::InvalidSshSetting { detail, .. } => {

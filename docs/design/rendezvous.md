@@ -73,7 +73,7 @@ iroh 설계 단계의 relay 모드(`punch-only`·`relay-fallback`), 수신 상�
 - 서버가 기기를 확인하는 방법: 서버의 client 인증서 검증기는 raw public key를 요구하고(`client_auth_mandatory`), 받은 SPKI가 ed25519 형식인지 보고, 작은 차수의 점(약한 키, `ed25519-dalek` `VerifyingKey::is_weak`)이면 거절하고, TLS 1.3 CertificateVerify 서명을 그 키로 검증한다. 약한 키에는 개인키 없이도 맞는 서명이 있을 수 있어 CertificateVerify만으로 키 소유를 보이지 못한다. 기기가 서버 키를 받을 때와 `allowlist` 파일을 읽을 때도 같은 함수로 거절한다. 그 키가 곧 기기 ID다. 기기는 메시지에 자기 기기 ID를 싣지 않는다. 그래서 다른 기기 ID로 등록할 길이 없다.
 - 기기가 서버를 확인하는 방법: 서버도 ed25519 서버 키를 가진다. 기기는 설정으로 받은 서버 공개키와 TLS의 raw public key를 비교한다(키 고정). 공용 인증 기관과 도메인 인증서는 쓰지 않는다. 서버 키는 `tasty-rendezvous keygen`으로 만들고, 시작할 때 공개키를 로그에 찍는다.
 - 세션 재개와 0-RTT는 양쪽 모두 끈다. 매 연결이 전체 handshake를 하고 CertificateVerify를 거치게 하기 위해서다.
-- 접속 허용: TLS가 끝난 직후 서버가 접근 정책으로 기기 ID를 본다. 라이브러리는 정책 trait `AccessPolicy`를 받는다. 실행 파일은 `everyone`(기본)과 `allowlist`(기기 ID 목록 파일) 둘을 준다. hub rendezvous가 누구를 받을지(로그인 사용자, 페어링된 기기 등)는 hub 쪽 결정이다. 거절은 종료 코드 `access_denied`다.
+- 접속 허용은 두 단계다. TLS가 끝난 직후 서버가 접근 정책으로 기기 ID를 본다(`allows`). `hello`를 읽고 `proto`를 확인한 뒤, 등록하기 전에 기기 ID와 `hello.credential`(형식은 [메시지 표](#메시지-표))을 본다(`allows_credential`). 라이브러리는 정책 trait `AccessPolicy`를 받고, 둘째 단계의 기본 구현은 모두 받는다. 그래서 자격을 쓰지 않는 정책은 형식에 맞는 자격이면 무엇이 실려 와도 받는다. 형식이 틀린 자격은 정책을 부르기 전에 `malformed`로 닫는다. 두 판정은 동기 호출이라 네트워크를 기다리면 안 된다. 실행 파일은 `everyone`(기본)과 `allowlist`(기기 ID 목록 파일) 둘을 준다. hub rendezvous가 누구를 받을지(로그인 사용자, 페어링된 기기 등)는 hub 쪽 결정이다. 첫 단계의 거절은 종료 코드 `access_denied`, 둘째 단계의 거절은 `credential_rejected`다.
 - 서버가 기기를 찾는 키는 기기 ID(소문자 hex 64자, [기기 키·토큰](identity.md))다. `punch_request.peer`가 이 값이다.
 
 ## 메시지
@@ -83,11 +83,12 @@ iroh 설계 단계의 relay 모드(`punch-only`·`relay-fallback`), 수신 상�
 - 기기가 연결을 연 뒤 양방향 스트림 하나(조정 스트림)를 연다. 연결마다 하나다.
 - 프레임: 4바이트 big-endian 부호 없는 길이 + 그 길이의 UTF-8 JSON 객체 하나. 길이 0은 `malformed`다.
 - 길이 상한은 서버 설정 `max_message_bytes`(기본 16 KiB)다. 설정값은 1 KiB 이상 1 MiB 이하만 받는다(u32와 모든 플랫폼의 `usize`에 들어간다). 읽는 쪽은 길이 4바이트를 다 받은 뒤 상한과 비교하고, 넘으면 본문을 읽거나 버퍼를 잡기 전에 `malformed`로 닫는다.
+- 자격과 길이 상한: `hello.credential`은 보이는 ASCII라 JSON에서 늘어나는 글자가 `"`와 `\`뿐이고(각각 2바이트), 직렬화한 값은 최대 8192바이트다(감싸는 따옴표 제외). 그래서 가장 긴 자격도 기본 `max_message_bytes`(16 KiB)의 `hello`에 들어가고, 남는 몫을 `host_candidates`가 쓴다. 서버가 `max_message_bytes`를 낮추면(하한 1 KiB) 긴 자격을 실은 `hello`는 접근 정책에 닿기 전에 길이 상한에서 `malformed`가 된다. 자격을 쓰는 서버는 받을 자격의 길이에 맞는 상한을 둬야 한다.
 - 기기 쪽 수신 상한과 기한은 기기 설정이다. `welcome`을 받기 전에도 같은 값을 쓴다(첫 프레임을 읽기 전에는 서버 값을 알 수 없기 때문이다). 수신 상한은 `rendezvous.max_message_bytes`(기본 64 KiB, 1 KiB–1 MiB), 프레임 기한은 `rendezvous.frame_timeout`(기본 5 s, 서버 `frame_timeout`에 대응)이다. 넘으면 기기는 연결을 닫고 `io`(분류 `malformed`)로 backoff에 들어간다.
 - 협상 뒤: `welcome`을 받으면 기기는 서버에 보내는 프레임을 `welcome.limits.max_message_bytes` 이하로 만든다. 수신 상한은 기기 값 그대로다. 서버 `max_message_bytes`가 기기 `rendezvous.max_message_bytes`보다 크면 `server_limits_mismatch`(서버가 기기가 받지 못할 크기를 보낼 수 있다)다.
 - 부분 읽기: 한 번의 읽기에 프레임 일부만 오거나 여러 프레임이 붙어 와도 된다. 읽는 쪽은 프레임 경계로 다시 자른다. 첫 바이트를 받은 뒤 `frame_timeout`(서버 설정, 기본 5 s) 안에 그 프레임이 끝나지 않으면 `malformed`로 닫는다. 등록 전 첫 프레임(`hello`)도 같다: `hello_timeout`은 접속부터 첫 바이트까지를 재고, 그때까지 한 바이트도 오지 않으면 `hello_timeout`, 시작한 프레임이 `frame_timeout` 안에 끝나지 않으면 `hello_timeout`이 지났더라도 `malformed`다. 프레임 중간에 스트림이 끝나면 `malformed`로 본다.
 - 최상위 키 `type`으로 메시지를 가른다. 모르는 `type`은 `malformed`, 모르는 필드는 버린다.
-- 본문의 최상위는 JSON 객체다. 배열 등 다른 값은 `malformed`다. 어느 깊이의 객체든(최상위, 목록 원소) 같은 키가 두 번 나오면 `malformed`다(뒤 값이 앞 값을 덮지 않는다). 아래 표의 필드는 모두 필수이고 빠지면 `malformed`다(목록은 비어 있어도 된다). 예외는 `nat_report.host_candidates`(없으면 아래와 같이 둔다), `punch_go.request_id`(A에게만), 거절·실패일 때만 오는 `reason`이다. `punch_result`는 `ok`가 거짓일 때만 `reason`을 가진다. `ok: true`에 `reason`이 있거나 `ok: false`에 없으면 `malformed`다. `punch_answer`도 같다. `accept`가 거짓일 때만 `reason`을 가지고, `accept: true`에 `reason`이 있거나 `accept: false`에 없으면 `malformed`다. 성공·수락 메시지에는 `reason` 키 자체가 없어야 한다. 값이 `null`이어도 키가 있으면 `malformed`다.
+- 본문의 최상위는 JSON 객체다. 배열 등 다른 값은 `malformed`다. 어느 깊이의 객체든(최상위, 목록 원소) 같은 키가 두 번 나오면 `malformed`다(뒤 값이 앞 값을 덮지 않는다). 아래 표의 필드는 모두 필수이고 빠지면 `malformed`다(목록은 비어 있어도 된다). 예외는 `hello.credential`(자격이 없으면 키를 두지 않는다), `nat_report.host_candidates`(없으면 아래와 같이 둔다), `punch_go.request_id`(A에게만), 거절·실패일 때만 오는 `reason`이다. `punch_result`는 `ok`가 거짓일 때만 `reason`을 가진다. `ok: true`에 `reason`이 있거나 `ok: false`에 없으면 `malformed`다. `punch_answer`도 같다. `accept`가 거짓일 때만 `reason`을 가지고, `accept: true`에 `reason`이 있거나 `accept: false`에 없으면 `malformed`다. 성공·수락 메시지에는 `reason` 키 자체가 없어야 한다. 값이 `null`이어도 키가 있으면 `malformed`다.
 - 주소는 `"203.0.113.5:3478"`·`"[2001:db8::1]:3478"` 형식 문자열이다. 시간 값은 밀리초 정수(`*_ms`)다.
 - `request_id`(기기가 정함)와 `punch_id`(서버가 정함)는 부호 없는 64비트 정수다. 기기 ID는 소문자 hex 64자 문자열이다.
 - 목록 원소의 모양: `nat_report.stun_results`는 `{"server": 주소, "reflexive": 주소 또는 null}`의 목록, `punch_go.candidates`는 `{"addr": 주소, "kind": 종류}`의 목록이다. 원소는 JSON 객체여야 한다(필드를 차례로 적은 배열은 `malformed`). `stun_results[].reflexive`는 값이 `null`일 수 있지만 키는 있어야 한다. 빠지면 `malformed`다. `nat_report.host_candidates`가 없으면 서버는 가진 호스트 주소를 그대로 둔다.
@@ -97,7 +98,7 @@ iroh 설계 단계의 relay 모드(`punch-only`·`relay-fallback`), 수신 상�
 
 | `type` | 방향 | 필드 | 뜻 |
 |---|---|---|---|
-| `hello` | 기기 → 서버 | `proto`(지금 1), `host_candidates`(주소 목록) | 등록. 접속 뒤 `hello_timeout` 안에 와야 한다 |
+| `hello` | 기기 → 서버 | `proto`(지금 1), `host_candidates`(주소 목록), `credential`(선택. 서버 접근 자격, 보이는 ASCII(0x21–0x7E) 1–4096바이트. 벗어나면 `malformed`) | 등록. 접속 뒤 `hello_timeout` 안에 와야 한다 |
 | `welcome` | 서버 → 기기 | `reflexive`(서버가 본 원격 주소), `stun`(보조 STUN 주소 목록, 위 "광고 주소"), `limits` | 등록됨 |
 | `reflexive_changed` | 서버 → 기기 | `reflexive` | 조정 연결의 원격 주소가 바뀐 것을 서버가 관측함. 기기는 NAT 판별을 다시 한다 |
 | `nat_report` | 기기 → 서버 | `mapping`(`independent`·`independent_port_only`·`dependent`·`unknown`), `stun_results`(질의한 서버 STUN 주소마다 받은 반사 주소, 응답 없으면 `null`), `host_candidates` | NAT 판별 결과와 바뀐 호스트 주소 |
@@ -125,9 +126,10 @@ iroh 설계 단계의 relay 모드(`punch-only`·`relay-fallback`), 수신 상�
 | 1 | `access_denied` | 접근 정책 거절 | 멈춤(`Stopped`) |
 | 2 | `superseded` | 같은 기기 ID가 새로 등록함 | 멈춤 |
 | 3 | `unsupported_proto` | 같은 ALPN에서 `hello.proto`를 서버가 모름 | 멈춤 |
-| 4 | `malformed` | 형식 오류, 상한 초과, 프레임 기한 초과, 둘째 스트림, 등록 뒤 조정 스트림의 RESET·읽기 실패 | backoff로 재연결 |
+| 4 | `malformed` | 형식 오류, 상한 초과, 프레임 기한 초과, 둘째 스트림, 연결이 살아 있는 동안의 조정 스트림 RESET·읽기 실패(연결이 이미 끝나서 난 읽기 실패는 아니다) | backoff로 재연결 |
 | 5 | `busy` | `max_devices` 초과, 송신 큐(`max_queued_messages`)가 가득 참 | backoff로 재연결 |
 | 6 | `hello_timeout` | `hello`가 시간 안에 오지 않음 | backoff로 재연결 |
+| 7 | `credential_rejected` | 접근 정책이 `hello.credential`을 거절함(없음, 틀림, 만료) | 멈춤. 새 자격으로 endpoint를 다시 연다 |
 | (TLS) | ALPN 불일치 | 서버가 `tasty-rendezvous/<n>`을 모름. QUIC/TLS handshake가 `no_application_protocol` alert로 끝나 앱 종료 코드까지 가지 않는다([RFC 9001](https://www.rfc-editor.org/rfc/rfc9001) §8.1) | 멈춤(원인 `alpn_mismatch`) |
 | (TLS) | 서버 키 불일치 | 서버 raw public key가 설정한 공개키와 다름 | 멈춤(원인 `server_key_mismatch`) |
 
@@ -157,7 +159,7 @@ iroh 설계 단계의 relay 모드(`punch-only`·`relay-fallback`), 수신 상�
 - 반사 주소 바뀜: 서버는 `reflexive_poll_interval`마다 조정 연결의 원격 주소(quinn `Connection::remote_address`)를 읽고, 바뀌었으면 등록을 고치고 `reflexive_changed`를 보낸다. 기기가 QUIC 클라이언트라 이 연결에서는 기기 쪽 NAT 재매핑이 QUIC 경로 이동으로 이어진다([RFC 9000](https://www.rfc-editor.org/rfc/rfc9000) §9). 폴링 간격 안에 바뀌었다 돌아온 경우는 놓친다.
 - STUN 반사는 상태를 남기지 않는다(출발 주소별 속도 상한의 계수만 두고, 그 계수표의 크기는 `max_stun_sources`로 막는다).
 - 서버가 절대 갖지 않는 것: 기기 사이 데이터(중계 경로가 없다), 연결 토큰 원문(SSH 경로의 토큰이며 P2P와 서버에는 보내지 않는다, [기기 키·토큰](identity.md)), 페어링 목록, 기기 개인키, handshake v2 내용.
-- 로그: 기본 수준에서 기기 ID와 사건 종류(등록, 펀칭 요청·결과, 종료 코드)를 남기고 IP 주소와 후보 주소는 남기지 않는다. 주소는 디버그 수준에서만 찍는다.
+- 로그: 기본 수준에서 기기 ID와 사건 종류(등록, 펀칭 요청·결과, 종료 코드)를 남기고 IP 주소와 후보 주소는 남기지 않는다. 주소는 디버그 수준에서만 찍는다. `hello.credential`은 어떤 수준에서도 찍지 않는다. 연결이 끝나면 그 원인을 한 줄 찍는다: 상대가 닫았으면 종료 코드의 이름(모르면 숫자), 유휴 시간이 지났으면 그 사실.
 
 ### 서버 종료
 
@@ -225,6 +227,7 @@ quinn·rustls의 값(QUIC 손실 복구 등)은 기기 쪽과 같은 항목을 �
 | 서버를 누가 주나 | 소비자(tasty) 설정. 주소(`host:port`)와 서버 공개키 한 쌍이다. 이 레포에는 기본 서버 상수를 두지 않는다. 라이브러리를 다른 곳에서 쓸 때 모르게 hub에 붙지 않게 하고, hub 주소가 바뀌어도 이 레포 릴리스가 필요 없게 한다 |
 | tasty의 기본 | hub rendezvous |
 | 사용자가 자기 서버를 지정하면 | 그 서버 하나만 쓴다. 기본 서버에는 붙지 않는다. 서버는 하나만 둔다. 같은 서버의 기기끼리만 연결되므로 둘을 동시에 둘 까닭이 없다([P2P](p2p.md#정책)) |
+| 서버 접근 자격 | 소비자가 준다. 주지 않으면 `hello.credential`을 보내지 않는다. 자격은 그 서버용으로만 발급된 값이어야 한다([페어링](pairing.md#서버-접근-자격)) |
 | P2P를 켜지 않았으면 | 서버에 연결하지 않는다 |
 | 켰는데 서버가 없으면 | `P2pEndpoint::bind`가 오류다 |
 

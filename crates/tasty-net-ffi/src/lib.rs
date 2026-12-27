@@ -9,6 +9,8 @@
 //!   SSH targets by alias, attach and request over SSH, remote commands
 //!   ([`TastyNet::ssh_exec`]), SFTP reads ([`TastyNet::sftp`]), the SSH session list
 //!   ([`TastyNet::ssh_sessions`]) and the settings query ([`TastyNet::ssh_inspect`]).
+//! - [`parse_invitation`], [`TastyNet::pair`]: pairing with the device whose QR code the app
+//!   scanned. The app shows the code [`PairingCodeListener`] gets and keeps the record.
 //! - [`EventStream`]: the connection table's events and, with an SSH setup, the SSH session
 //!   list's events, pulled with a blocking [`EventStream::next`] on an app thread.
 //! - [`AttachLink`], [`FrameChannel`], [`BulkChannel`], [`RequestChannel`]: the links and
@@ -26,7 +28,8 @@
 //!   before the attempt's first socket, with the same late-answer rule as [`SshPrompt`].
 //!
 //! No callback runs unless an attempt the app called started it. Every call that waits blocks
-//! the calling thread; call it off the UI thread. Connection tokens and the app's SSH answers
+//! the calling thread; call it off the UI thread. Connection tokens, the server credential, an
+//! invitation's secret and the app's SSH answers
 //! never cross this boundary as diagnostics: no record, error, event or `Debug` output
 //! carries one.
 //!
@@ -47,6 +50,7 @@ mod exec;
 mod inspect;
 mod local_network;
 mod net;
+mod pairing;
 mod prompt;
 mod records;
 mod sessions;
@@ -77,6 +81,10 @@ pub use inspect::{
 pub use local_network::{LocalNetworkCheck, LocalNetworkCheckError};
 pub use net::{
     AttachOptions, DurationSetting, EventStream, P2pSetup, RequestOptions, TastyNet, TastyNetConfig,
+};
+pub use pairing::{
+    InvitationFailureKind, InvitationRecord, PairedPeerRecord, PairingCodeError,
+    PairingCodeListener, PairingFailure, PairingRefusal, parse_invitation,
 };
 pub use prompt::{
     HostKeyQuestionRecord, KeyboardInteractiveRecord, PromptLine, SshPrompt, SshPromptError,

@@ -190,6 +190,15 @@ impl DeviceMessage {
                     "punch_answer has a reason exactly when accept is false",
                 ))
             }
+            DeviceMessage::Hello(h)
+                if h.credential
+                    .as_deref()
+                    .is_some_and(|c| !credential_is_valid(c)) =>
+            {
+                Err(shape(
+                    "the credential is empty, too long or has a byte outside visible ASCII",
+                ))
+            }
             _ => Ok(msg),
         }
     }
@@ -224,13 +233,43 @@ impl ServerMessage {
     }
 }
 
-/// `hello`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// The longest `hello.credential` in bytes. A longer one is malformed.
+pub const CREDENTIAL_MAX_BYTES: usize = 4096;
+
+/// Whether `text` can be a `hello.credential`: 1 to [`CREDENTIAL_MAX_BYTES`] bytes of visible
+/// ASCII (0x21-0x7E). Any other one is malformed.
+///
+/// Of these characters JSON lengthens only `"` and `\`, each to two bytes, so the serialized
+/// value has at most twice [`CREDENTIAL_MAX_BYTES`] and fits a `hello` under the default
+/// `max_message_bytes` of the server.
+pub fn credential_is_valid(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= CREDENTIAL_MAX_BYTES
+        && text.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// `hello`. Its `Debug` form tells only whether there is a credential.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
     /// The coordination protocol number ([`super::PROTO`]).
     pub proto: u32,
     /// Host candidate addresses in the device's own priority order (required, may be empty).
     pub host_candidates: Vec<String>,
+    /// The device's access credential for this server, 1 to [`CREDENTIAL_MAX_BYTES`] bytes of
+    /// visible ASCII ([`credential_is_valid`]). An opaque text of the server's access policy.
+    /// Absent when the device has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+}
+
+impl fmt::Debug for Hello {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Hello")
+            .field("proto", &self.proto)
+            .field("host_candidates", &self.host_candidates)
+            .field("credential", &self.credential.as_ref().map(|_| "<hidden>"))
+            .finish()
+    }
 }
 
 /// `nat_report`.
@@ -601,12 +640,56 @@ mod tests {
             m,
             DeviceMessage::Hello(Hello {
                 proto: 1,
-                host_candidates: Vec::new()
+                host_candidates: Vec::new(),
+                credential: None,
             })
         );
         // Re-encoding carries only the known fields.
         let json = String::from_utf8(m.to_json().unwrap()).unwrap();
         assert!(!json.contains("payload"), "{json}");
+    }
+
+    #[test]
+    fn a_credential_is_optional_bounded_and_hidden() {
+        let hello = |credential: Option<String>| {
+            DeviceMessage::Hello(Hello {
+                proto: 1,
+                host_candidates: Vec::new(),
+                credential,
+            })
+        };
+        let json = |m: &DeviceMessage| m.to_json().unwrap();
+        // Without one the bytes are those of a device that knows no credential.
+        assert_eq!(
+            String::from_utf8(json(&hello(None))).unwrap(),
+            r#"{"type":"hello","proto":1,"host_candidates":[]}"#
+        );
+        for text in ["!", "~", "\"", "\\"] {
+            let one = hello(Some(text.into()));
+            assert_eq!(DeviceMessage::parse(&json(&one)).unwrap(), one);
+            let longest = hello(Some(text.repeat(CREDENTIAL_MAX_BYTES)));
+            assert_eq!(DeviceMessage::parse(&json(&longest)).unwrap(), longest);
+        }
+        // The two characters JSON lengthens, with the quotes around the value.
+        for text in ["\"", "\\"] {
+            let value = serde_json::to_string(&text.repeat(CREDENTIAL_MAX_BYTES)).unwrap();
+            assert_eq!(value.len(), 2 * CREDENTIAL_MAX_BYTES + 2);
+        }
+        let over = "x".repeat(CREDENTIAL_MAX_BYTES + 1);
+        for text in [
+            "", &over, " ", "a b", "\u{7f}", "\u{1}", "\t", "a\n", "\u{e9}",
+        ] {
+            let bad = hello(Some(text.into()));
+            assert!(DeviceMessage::parse(&json(&bad)).is_err(), "{text:?}");
+        }
+        for value in [r#""""#, r#""\u0001""#] {
+            let body = format!(
+                r#"{{"type":"hello","proto":1,"host_candidates":[],"credential":{value}}}"#
+            );
+            assert!(DeviceMessage::parse(body.as_bytes()).is_err(), "{body}");
+        }
+        let shown = format!("{:?}", hello(Some("s3cret".into())));
+        assert!(!shown.contains("s3cret"), "{shown}");
     }
 
     #[test]

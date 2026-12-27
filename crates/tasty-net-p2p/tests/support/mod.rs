@@ -22,6 +22,7 @@ use tasty_net_p2p::{
     AttemptPhase, EndpointPhase, P2pConfig, P2pEndpoint, P2pEvent, PairingList, Phase,
     RendezvousServer, Subject,
 };
+use tasty_net_rendezvous::access::{AccessPolicy, Everyone};
 use tasty_net_rendezvous::packet_io::{DemuxSocket, PacketIo, StunSink};
 use tasty_net_rendezvous::server::{Server, ServerConfig, ServerIo};
 use tasty_net_rendezvous::settings::{ServerSettings, Value as ServerValue};
@@ -644,6 +645,16 @@ impl World {
     /// Server number `n` (1, 2, ...) at 198.51.100.<2n-1> and 198.51.100.<2n>, ports 3478 and
     /// 3479.
     pub fn server(&self, n: u8, settings: ServerSettings) -> TestServer {
+        self.server_with(n, settings, Arc::new(Everyone))
+    }
+
+    /// [`World::server`] with an access policy.
+    pub fn server_with(
+        &self,
+        n: u8,
+        settings: ServerSettings,
+        access: Arc<dyn AccessPolicy>,
+    ) -> TestServer {
         let ip1 = Ipv4Addr::new(198, 51, 100, 2 * n - 1);
         let ip2 = Ipv4Addr::new(198, 51, 100, 2 * n);
         let io = |ip: Ipv4Addr, port: u16| -> (Arc<Port>, Arc<dyn PacketIo>) {
@@ -653,6 +664,7 @@ impl World {
         let (primary, primary_io) = io(ip1, 3478);
         let mut config = ServerConfig::new(key(200 + n));
         config.settings = settings;
+        config.access = access;
         let public_key = config.key.id();
         let server = self
             .rt

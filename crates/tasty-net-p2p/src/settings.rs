@@ -242,6 +242,7 @@ pub static DEFAULTS: &[Setting] = &[
     entry("punch.max_candidates", Kind::Count, Value::Count(8)),
     entry("punch.attempts", Kind::Count, Value::Count(2)),
     entry("punch.retry_delay", Kind::Duration, secs(1)),
+    entry("pairing.max_candidates", Kind::Count, Value::Count(4)),
     entry("quic.keepalive_interval", Kind::Duration, secs(15)),
     entry("quic.idle_timeout", Kind::Duration, secs(45)),
     entry("quic.max_bidi_streams", Kind::Count, Value::Count(64)),
@@ -616,6 +617,8 @@ pub struct P2pParams {
     pub punch_attempts: u32,
     /// `punch.retry_delay`.
     pub retry_delay: Duration,
+    /// `pairing.max_candidates`.
+    pub max_pairing_candidates: usize,
     /// `quic.allow_migration`.
     pub allow_migration: bool,
     /// `path.poll_interval`.
@@ -732,6 +735,8 @@ const MAX_STREAMS: u64 = 1 << 60;
 const AT_LEAST_ONE: u64 = 1;
 /// The most runtime worker threads.
 const MAX_WORKERS: u64 = 1024;
+/// The most pairing candidates at a time.
+const MAX_PAIRING_CANDIDATES: u64 = 1024;
 /// The largest count kept in memory (history, events), far under every platform's limit.
 const MAX_KEPT: u64 = 1 << 20;
 /// The reconnect multiplier is at least 1 (the wait never shrinks).
@@ -910,6 +915,12 @@ impl Resolver<'_> {
             MAX_CANDIDATES,
             "1 to 64",
         )?;
+        let max_pairing_candidates = self.range(
+            "pairing.max_candidates",
+            AT_LEAST_ONE,
+            MAX_PAIRING_CANDIDATES,
+            "1 to 1024",
+        )?;
         let at_least_one = |key| self.range(key, AT_LEAST_ONE, u64::from(u32::MAX), "1 or more");
         let stun_attempts = at_least_one("nat.stun_attempts")?;
         let punch_attempts = at_least_one("punch.attempts")?;
@@ -955,6 +966,8 @@ impl Resolver<'_> {
             max_candidates: usize::try_from(max_candidates).expect("checked against 64"),
             punch_attempts: u32::try_from(punch_attempts).expect("checked against u32"),
             retry_delay: self.duration("punch.retry_delay"),
+            max_pairing_candidates: usize::try_from(max_pairing_candidates)
+                .expect("checked against 1024"),
             allow_migration: self.switch("quic.allow_migration"),
             path_poll_interval: self.nonzero("path.poll_interval")?,
             history_limit: usize::try_from(history_limit).expect("checked against 2^20"),

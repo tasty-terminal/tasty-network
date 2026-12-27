@@ -17,6 +17,7 @@
 | [handshake v2](handshake.md) | 버전 결정, 구버전 처리, SSH·P2P 흐름, 검사 순서, 필드, 거절 사유, 도메인 확장, bulk 자격 |
 | [기기 키·토큰](identity.md) | 기기 키와 연결 토큰의 수명·저장·권한, 동시 첫 생성, TOFU |
 | [P2P](p2p.md) | quinn + rendezvous 구조, 크레이트와 외부 의존, 소켓과 패킷 나누기, NAT 판별, 펀칭 절차, 흐름 표, 정책, 연결 유지, 재시도, 상태 기계, 설정값, 연결 정보, 인증, 어댑터와의 경계, 페어링, 펀칭 실험 |
+| [페어링](pairing.md) | QR 초대의 내용과 부호화, 만료·일회성, 승인 교환과 확인 코드, 저장과 해제, 서버 접근 자격의 자리, 오류 구분 |
 | [rendezvous](rendezvous.md) | 중계 없음의 보장, 포트와 전송, 기기 인증, 메시지와 종료 코드, 펀칭 프로브, 서버 상태, 서버 설정값, 클라이언트 설정, 배포 형태 |
 | [토폴로지](topology.md) | 노드·엣지 모델, 질의·결과 메시지, 탐색 규칙, 공개 범위 |
 | [위협 모델](threat-model.md) | 신뢰 경계, 위협별 대응과 맡는 쪽 |
@@ -31,10 +32,11 @@
 | 주제 | 결정 | 문서 |
 |---|---|---|
 | tasty-ssh 의존 | i18n → 오류 enum + 영어 `Display`(a), utils → 이 레포에서 자체 구현, reaper → 자식 생성 훅 주입(b), remote-profiles → 값 타입만 두고 프로필 함수는 tasty에(c). 남는 tasty 의존 0 | [레포 경계](repo-boundary.md#tasty-ssh-역방향-의존-끊기) |
-| 크레이트 | `tasty-net-{frame, ssh, identity, transport, p2p, rendezvous, topology}` + 시험·예제 `tasty-net-demo` + `rendezvous/`(서버 배포 패키지) | [크레이트 구성](crates.md) |
+| 크레이트 | `tasty-net-{frame, ssh, identity, transport, p2p, rendezvous, pairing, topology}` + 시험·예제 `tasty-net-demo` + `rendezvous/`(서버 배포 패키지) | [크레이트 구성](crates.md) |
 | P2P 구조 | iroh를 쓰지 않는다. rendezvous 서버(반사·펀칭 조정만, 중계 코드 경로 없음) + 펀칭된 UDP 위 quinn QUIC. 인증은 기기 키 raw public key(RFC 7250) | [P2P](p2p.md), [rendezvous](rendezvous.md) |
 | P2P 격리 | p2p·rendezvous는 identity만 쓴다(p2p → rendezvous). transport가 p2p를 어댑터로 쓰고(feature `p2p`, 기본 꺼짐) `P2pCloseReason`은 p2p가 정의한다 | [크레이트 구성](crates.md#p2p-크레이트-격리) |
 | P2P 정책 | 기본 꺼짐, 켰을 때만 서버 연결, 거는 쪽도 켜야 함, 같은 서버의 기기끼리만(비교 로직 없음), 전역 discovery 없음, 펀칭 실패 = 연결 실패(중계 없음). Q3 보류는 중계 경로가 없어 저절로 충족 | [P2P](p2p.md#정책) |
+| 페어링 | QR 초대(서버, 기기 ID, 비밀, 만료)를 스캔하고 펀칭한 QUIC 스트림에서 요청·확인 코드·승인. 서버는 페어링 메시지를 나르지 않는다. 초대가 열린 동안만 목록 밖 기기의 요청을 받는다. 서버 접근 자격은 등록에 싣고 초대에는 넣지 않는다 | [페어링](pairing.md) |
 | 연결 상태 | P2P는 상태 기계와 원인 포함 이벤트. 세 경로를 모은 연결 목록은 transport | [P2P](p2p.md#상태-기계), [전송 추상화](transport.md#연결-목록) |
 | 설정값 | 모든 타이머·횟수·상한은 설정 가능하고 적용값·출처를 조회할 수 있다. 새 P2P 크레이트부터 적용, 기존 크레이트 identity·topology·ssh·transport·frame도 맞춤(크레이트마다의 범위는 표) | [크레이트 구성](crates.md#설정값-규칙) |
 | 동기·비동기 | 소비자 API는 동기. P2P 크레이트가 tokio 런타임을 소유 | [전송 추상화](transport.md#동기비동기-경계) |
@@ -56,4 +58,6 @@
 | 한쪽만 새 버전인 두 기기 사이 attach가 안 되는 점(v1 거절) | 결정됨(2026-11-27): 마이그레이션 미지원, 허용 설정·호환 계층·안내 작업 없음. 거절 사유 문구로만 알린다 | 사용자 |
 | 펀칭 실험 기기·망·공인 서버 준비와 일정 | 결정됨(2026-11-27, Q1): hub rendezvous 배포 때 준비, 그 전엔 같은 망·로컬 서버로만 확인. 조건은 [P2P](p2p.md#필요한-조건-hub-rendezvous-배포-때) | 사용자 |
 | 다른 서버를 쓰는 두 기기, 직접 경로 전 데이터 보류(Q3·Q4) | 결정됨(2026-11-27): 같은 서버의 기기끼리만 연결되고 다른 서버면 `PeerNotFound`. 중계 경로가 없어 데이터는 언제나 직접 경로로만 간다([P2P](p2p.md#정책)) | 사용자 |
+| QR 페어링의 범위와 rendezvous 서버 | 결정됨(2026-12-28): 제품 기능이고 인터넷 건너 연결도 지원한다. 서버는 지정할 수 있고 초대에 들어간다. 기본 서버는 hub가 로그인 계정에 제공하고, 자격 없는 자체 운영 서버도 동작한다([페어링](pairing.md#사용자-결정-2026-12-28)) | 사용자 |
+| 페어링에서 아직 정하지 않은 것: 서로 다른 서버의 PC 여럿을 함께 쓸지, 페어링한 기기가 열 수 있는 채널 범위, 휴대폰이 자격을 얻는 길, hub의 자격 검증이 네트워크 조회를 필요로 하는지, 자격 만료 뒤 동작, 해제를 상대에게 알릴지, 기본값과 코드 비교 UI, `tasty-rendezvous`의 정적 자격 정책 | 미정. v1은 확장 자리(초대 TLV, 메시지 `ext`)만 둔다 | 사용자, hub |
 | D11(모바일 target 빌드 검사)과 내장 SSH 백엔드 attach 시험을 동작 수준 기준에 넣을지 | D11은 넣는다. 내장 SSH attach는 [모바일 공개 전 기준](done-criteria.md#모바일-공개-전-기준)으로 따로 두고, 그 기준 전에는 내장 폴백을 켠 릴리스를 내지 않는다([내장 폴백 활성 기준](done-criteria.md#내장-폴백-활성-기준)). D11의 CI 잡은 `mobile-android`·`mobile-ios`다([모바일](mobile.md#d-기준과의-관계)) | 이 레포 |

@@ -8,6 +8,8 @@
 #   - 두 Kotlin 파일이 모두 입력 라이브러리 이름(tasty_net_ffi_link_test)을 싣는다(cdylib_name 없음)
 #   - tasty_net의 Kotlin 파일이 앱이 구현하는 SSH 콜백 SshPrompt와 LocalNetworkCheck를 선언한다(콜백마다
 #     선언 줄 하나)
+#   - tasty_net의 Kotlin 레코드 P2pSetup이 toString()을 Rust Debug를 부르는 것으로 재정의한다. 없으면 data
+#     class의 toString()이 서버 접근 자격의 원문을 보인다
 #   - 라이브러리의 동적 심벌 표에 두 크레이트의 export가 정의되어 있다. nm으로 정의된 동적 심벌만 읽고
 #     (Linux nm -D --defined-only, macOS nm -gU), 이름이 접두(uniffi_tasty_net_ffi_fn_,
 #     uniffi_tasty_net_ffi_link_test_fn_)와 소문자·숫자·밑줄로만 된 함수 심벌(T)을 센다. 이름 일부만 맞는 줄과
@@ -38,6 +40,8 @@ NET_KT=uniffi/tasty_net/tasty_net.kt
 # 앱이 구현하는 콜백 가운데 tasty_net Kotlin 파일에 선언 줄이 꼭 있어야 하는 것.
 CALLBACKS=(SshPrompt LocalNetworkCheck)
 APP_KT=uniffi/tasty_link_test/tasty_link_test.kt
+# P2pSetup의 Rust Debug를 내는 export. 생성 Kotlin의 toString()이 부른다.
+SETUP_DEBUG=uniffi_tasty_net_ffi_fn_method_p2psetup_uniffi_trait_debug
 
 run() {
     echo "+ $*" >&2
@@ -81,6 +85,18 @@ make_temp() {
     return "$rc"
 }
 
+# Kotlin 파일 $1의 P2pSetup 선언 안에 SETUP_DEBUG를 부르는 toString() 재정의가 있는가. 선언은 data class 줄부터
+# companion object 줄까지다(생성 코드는 메서드를 닫는 괄호도 줄 맨 앞에 두므로 괄호로는 끝을 가리지 못한다).
+setup_shows_rust_debug() {
+    awk -v call="UniffiLib.${SETUP_DEBUG}(" '
+        /^data class P2pSetup \($/ { inside = 1; next }
+        inside && /^ *companion object/ { exit }
+        inside && / fun / { shown = ($0 ~ /^ *override fun toString\(\): String \{$/) }
+        inside && shown && index($0, call) { found = 1; exit }
+        END { exit !found }
+    ' "$1"
+}
+
 # 생성 폴더 $1 판정. 통과 0, 실패 1. 실패마다 한 줄을 stderr에 찍는다.
 verdict() {
     local out=$1 failed=0 f
@@ -108,6 +124,10 @@ verdict() {
             failed=1
         fi
     done
+    if [[ -s "$out/$NET_KT" ]] && ! setup_shows_rust_debug "$out/$NET_KT"; then
+        echo "${TAG} 실패: ${NET_KT}의 P2pSetup에 Rust Debug를 부르는 toString() 재정의가 없다" >&2
+        failed=1
+    fi
     return "$failed"
 }
 
@@ -204,6 +224,21 @@ self_test() {
 public interface SshPrompt {
 public interface LocalNetworkCheck {
 return \"${LIB_NAME}\""
+    local setup_head="data class P2pSetup (
+    var \`serverCredential\`: kotlin.String? = null
+){"
+    local rust_debug="    override fun toString(): String {
+        return FfiConverterString.lift(
+    UniffiLib.${SETUP_DEBUG}(FfiConverterTypeP2pSetup.lower(this),
+        _status)
+}
+    )
+    }"
+    local plain_debug="    override fun toString(): String {
+        return \"\"
+    }"
+    local setup_end="    companion object
+}"
     local cases=(
         "모두 있다|0|net;app;swift;swift2"
         "SshPrompt 선언이 없다|1|netnoprompt;app;swift;swift2"
@@ -213,6 +248,11 @@ return \"${LIB_NAME}\""
         "Swift가 없다|1|net;app"
         "다른 라이브러리 이름|1|netother;app;swift;swift2"
         "다른 패키지|1|netpkg;app;swift;swift2"
+        "P2pSetup 선언이 없다|1|net-nosetup;app;swift;swift2"
+        "P2pSetup에 toString이 없다|1|net-nodebug;app;swift;swift2"
+        "P2pSetup의 toString이 Rust를 부르지 않는다|1|net-plain;app;swift;swift2"
+        "Rust를 부르는 toString이 다른 선언에 있다|1|net-other;app;swift;swift2"
+        "P2pSetup의 다른 메서드가 Rust Debug를 부른다|1|net-method;app;swift;swift2"
     )
     local c files part dir
     for c in "${cases[@]}"; do
@@ -223,7 +263,7 @@ return \"${LIB_NAME}\""
         IFS=';' read -r -a parts <<<"$files"
         for part in "${parts[@]}"; do
             case "$part" in
-                net) printf '%s\n' "$good_net" >"$dir/$NET_KT" ;;
+                net | net-*) printf '%s\n' "$good_net" >"$dir/$NET_KT" ;;
                 netnoprompt)
                     printf 'package uniffi.tasty_net\npublic interface LocalNetworkCheck {\nreturn "%s"\n' \
                         "$LIB_NAME" >"$dir/$NET_KT"
@@ -247,6 +287,21 @@ return \"${LIB_NAME}\""
                 app) printf 'package uniffi.tasty_link_test\nreturn "%s"\n' "$LIB_NAME" >"$dir/$APP_KT" ;;
                 swift) echo "// swift" >"$dir/tasty_net.swift" ;;
                 swift2) echo "// swift" >"$dir/tasty_link_test.swift" ;;
+            esac
+            # tasty_net Kotlin의 P2pSetup 선언. 그 선언을 보는 경우(net-*)가 아니면 맞는 것을 붙인다.
+            case "$part" in
+                net-nosetup) ;;
+                net-nodebug) printf '%s\n' "$setup_head" "$setup_end" >>"$dir/$NET_KT" ;;
+                net-plain) printf '%s\n' "$setup_head" "$plain_debug" "$setup_end" >>"$dir/$NET_KT" ;;
+                net-other)
+                    printf '%s\n' "$setup_head" "$setup_end" "data class Other (" "){" "$rust_debug" \
+                        "$setup_end" >>"$dir/$NET_KT"
+                    ;;
+                net-method)
+                    printf '%s\n' "$setup_head" "$plain_debug" "${rust_debug/override fun toString/fun other}" \
+                        "$setup_end" >>"$dir/$NET_KT"
+                    ;;
+                net*) printf '%s\n' "$setup_head" "$rust_debug" "$setup_end" >>"$dir/$NET_KT" ;;
             esac
         done
         got=0

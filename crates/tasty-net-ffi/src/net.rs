@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use tasty_net_identity::{DeviceId, DeviceKey, PeerRef};
-use tasty_net_p2p::{P2pConfig, P2pEndpoint, PairingList, RendezvousServer};
+use tasty_net_p2p::{P2pConfig, P2pEndpoint, PairingList, RendezvousServer, ServerCredential};
+use tasty_net_pairing::settings::PairingSettings;
 use tasty_net_ssh::{ExecOptions, SshSessionEvent, SshSessionEvents};
 use tasty_net_transport::{
     AttemptCancel, ConnectOptions, ConnectionTable, ConnectionTableConfig, DialConfig, Holder,
@@ -20,6 +21,7 @@ use crate::error::{HandshakeFailure, SetupFailure};
 use crate::exec::{ExecChannel, ExecFailure, ExecOptionsInput, deadline_of};
 use crate::inspect::{SshInspectionRecord, SshPurposeInput};
 use crate::local_network::LocalNetworkCheck;
+use crate::pairing::{PairedPeerRecord, PairingCodeListener, PairingFailure, pair};
 use crate::prompt::SshPrompt;
 use crate::records::{ConnectionRecord, LinkHolder, NetEvent, SettingEntry};
 use crate::sessions::{SshSessionEventRecord, SshSessionRecord};
@@ -36,7 +38,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// The P2P path: the one rendezvous server and the paired devices.
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+/// Its `Debug` form tells only whether there is a credential. It is also what the generated
+/// code shows for the record (Kotlin `toString()`).
+#[uniffi::export(Debug)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct P2pSetup {
     /// The server's `ip:port`.
     pub server_addr: String,
@@ -44,6 +49,29 @@ pub struct P2pSetup {
     pub server_key: String,
     /// The device IDs of the devices paired with this one.
     pub paired_devices: Vec<String>,
+    /// This device's access credential for the server; none for a server that asks for none.
+    #[uniffi(default = None)]
+    pub server_credential: Option<String>,
+}
+
+impl std::fmt::Debug for P2pSetup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("P2pSetup")
+            .field("server_addr", &self.server_addr)
+            .field("server_key", &self.server_key)
+            .field("paired_devices", &self.paired_devices)
+            .field(
+                "server_credential",
+                &self.server_credential.as_ref().map(|_| "<hidden>"),
+            )
+            .finish()
+    }
+}
+
+fn checked_credential(text: Option<String>) -> Result<Option<ServerCredential>, SetupFailure> {
+    text.map(ServerCredential::new)
+        .transpose()
+        .map_err(|_| SetupFailure::InvalidCredential)
 }
 
 /// One time setting of this crate (docs/design/mobile.md "FFI 설정값").
@@ -297,6 +325,10 @@ pub struct TastyNet {
     dialer: Dialer,
     table: ConnectionTable,
     p2p: Option<P2pTransport>,
+    /// The server the P2P endpoint registers on.
+    p2p_server: Option<DeviceId>,
+    /// The allow list of the P2P endpoint; without one nothing reads it.
+    pairing: Arc<PairingList>,
     events: Arc<EventStream>,
     settings: FfiSettings,
     ssh: Option<SshState>,
@@ -316,26 +348,31 @@ fn device_id(text: &str) -> Result<DeviceId, String> {
     DeviceId::from_str(text).map_err(|e| e.to_string())
 }
 
+fn parsed_id(text: &str) -> Result<DeviceId, SetupFailure> {
+    device_id(text).map_err(|detail| SetupFailure::InvalidDeviceId { detail })
+}
+
 fn bind_p2p(
     key: &DeviceKey,
     key_dir: PathBuf,
     setup: &P2pSetup,
-) -> Result<P2pEndpoint, SetupFailure> {
+    pairing: &Arc<PairingList>,
+) -> Result<(P2pEndpoint, DeviceId), SetupFailure> {
     let addr =
         SocketAddr::from_str(&setup.server_addr).map_err(|e| SetupFailure::InvalidAddress {
             detail: e.to_string(),
         })?;
-    let public_key =
-        device_id(&setup.server_key).map_err(|detail| SetupFailure::InvalidDeviceId { detail })?;
-    let pairing = PairingList::new();
+    let public_key = parsed_id(&setup.server_key)?;
     for paired in &setup.paired_devices {
-        pairing.add(device_id(paired).map_err(|detail| SetupFailure::InvalidDeviceId { detail })?);
+        pairing.add(parsed_id(paired)?);
     }
-    let mut config = P2pConfig::new(key.clone(), Arc::new(pairing));
+    let mut config = P2pConfig::new(key.clone(), pairing.clone());
     config.enabled = true;
     config.key_dir = Some(key_dir);
     config.server = Some(RendezvousServer { addr, public_key });
-    P2pEndpoint::bind(config).map_err(|e| SetupFailure::from(&e))
+    config.server_credential = checked_credential(setup.server_credential.clone())?;
+    let endpoint = P2pEndpoint::bind(config).map_err(|e| SetupFailure::from(&e))?;
+    Ok((endpoint, public_key))
 }
 
 impl TastyNet {
@@ -367,11 +404,14 @@ impl TastyNet {
             .with_caps(config.caps.clone())
             .map_err(|_| SetupFailure::InvalidCapabilities)?;
         let table = ConnectionTable::new(ConnectionTableConfig::new());
-        let p2p = match &config.p2p {
-            Some(setup) => Some(
-                P2pTransport::new(bind_p2p(&key, key_dir, setup)?).with_connections(table.clone()),
-            ),
-            None => None,
+        let pairing = Arc::new(PairingList::new());
+        let (p2p, p2p_server) = match &config.p2p {
+            Some(setup) => {
+                let (endpoint, server) = bind_p2p(&key, key_dir, setup, &pairing)?;
+                let transport = P2pTransport::new(endpoint).with_connections(table.clone());
+                (Some(transport), Some(server))
+            }
+            None => (None, None),
         };
         let mut events = EventStream::new(table.clone(), settings.poll_interval());
         if let Some(ssh) = &ssh {
@@ -387,6 +427,8 @@ impl TastyNet {
             },
             table,
             p2p,
+            p2p_server,
+            pairing,
             events,
             settings,
             ssh,
@@ -475,7 +517,7 @@ impl TastyNet {
     }
 
     /// Every setting in effect with its source: this crate's, the connection table's, the
-    /// P2P endpoint's and the SSH side's (with [`TastyNet::new_with_ssh`]).
+    /// P2P endpoint's, the pairing's and the SSH side's (with [`TastyNet::new_with_ssh`]).
     pub fn settings(&self) -> Vec<SettingEntry> {
         let own = self
             .settings
@@ -496,11 +538,79 @@ impl TastyNet {
                 value: entry.value.to_string(),
                 source: entry.source.to_string(),
             });
+        let pairing = PairingSettings::new()
+            .entries()
+            .into_iter()
+            .map(|entry| SettingEntry {
+                key: entry.key.to_string(),
+                value: entry.value.to_string(),
+                source: entry.source.to_string(),
+            });
         let ssh = self.ssh.iter().flat_map(SshState::settings);
         own.chain(table.iter().map(SettingEntry::from))
             .chain(p2p)
+            .chain(pairing)
             .chain(ssh)
             .collect()
+    }
+
+    /// Pairs with the device whose invitation, the text of its QR code, the app scanned: checks
+    /// it, connects to that device over P2P, shows the confirmation code through `listener` and
+    /// waits until the person at that device approved. `device_name` is what that device shows.
+    /// On success the peer is on this `TastyNet`'s allow list, and
+    /// [`TastyNet::open_attach`] with its device ID opens a link; the app keeps the record.
+    /// Blocks for as long as the person takes; `cancel` ends it from another thread.
+    pub fn pair(
+        &self,
+        invitation_text: String,
+        device_name: String,
+        listener: Arc<dyn PairingCodeListener>,
+        cancel: Option<Arc<CancelHandle>>,
+    ) -> Result<PairedPeerRecord, PairingFailure> {
+        let own = AttemptCancel::new();
+        let cancel = cancel.as_ref().map_or(&own, |c| &c.inner);
+        pair(
+            self.p2p
+                .as_ref()
+                .map(P2pTransport::endpoint)
+                .zip(self.p2p_server),
+            self.device_id,
+            &invitation_text,
+            &device_name,
+            &*listener,
+            cancel,
+            |peer| self.pairing.add(peer),
+        )
+    }
+
+    /// Puts a device on the allow list, as `P2pSetup::paired_devices` does at the start.
+    pub fn add_paired_device(&self, device_id: String) -> Result<(), SetupFailure> {
+        self.pairing.add(parsed_id(&device_id)?);
+        Ok(())
+    }
+
+    /// Takes a device off the allow list; whether it was there. Its open links stay.
+    pub fn remove_paired_device(&self, device_id: String) -> Result<bool, SetupFailure> {
+        Ok(self.pairing.remove(&parsed_id(&device_id)?))
+    }
+
+    /// The devices on the allow list, in no order.
+    pub fn paired_devices(&self) -> Vec<String> {
+        self.pairing
+            .devices()
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    /// Sends `credential` to the server from the next registration on. An endpoint the server
+    /// stopped with `CredentialRejected` does not start again: make a new `TastyNet`.
+    pub fn set_server_credential(&self, credential: Option<String>) -> Result<(), SetupFailure> {
+        let new = checked_credential(credential)?;
+        if let Some(p2p) = &self.p2p {
+            p2p.endpoint().set_server_credential(new);
+        }
+        Ok(())
     }
 
     /// Opens an attach link to the device `peer_device_id` over P2P and runs handshake v2.

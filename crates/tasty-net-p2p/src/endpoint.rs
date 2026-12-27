@@ -1,7 +1,7 @@
 //! The endpoint: configuration, binding, the owned runtime and the blocking API
 //! (docs/design/p2p.md "endpoint와 런타임", "정책").
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -23,11 +23,12 @@ use tracing::debug;
 
 use crate::close::P2pCloseReason;
 use crate::conn::{ConnInner, P2pCancel, P2pConnection};
+use crate::credential::ServerCredential;
 use crate::error::{P2pConnectError, P2pError, StopCause};
 use crate::events::{AttemptPhase, Cause, CauseDetail, EndpointPhase, Events, P2pEvent, Phase};
 use crate::info::{P2pConnectionInfo, P2pStatus, RendezvousServer, Tracked, Tracker};
 use crate::nat::NatJudgement;
-use crate::pairing::PairingStore;
+use crate::pairing::{Admission, PairingStore};
 use crate::runtime::{Finished, Owner};
 use crate::settings::{OsValues, P2pParams, P2pSettings, SettingEntry};
 use crate::socket::{Gate, ProbeSession, StunCounters, StunRouter, canonical};
@@ -49,6 +50,9 @@ pub struct P2pConfig {
     pub key_dir: Option<PathBuf>,
     /// The one rendezvous server. Required when `enabled`.
     pub server: Option<RendezvousServer>,
+    /// This device's access credential for the server, sent at every registration. None for a
+    /// server that asks for none.
+    pub server_credential: Option<ServerCredential>,
     /// The pairing allow list.
     pub pairing: Arc<dyn PairingStore>,
     /// Settings; keys not given take their default.
@@ -67,6 +71,7 @@ impl fmt::Debug for P2pConfig {
             .field("device", &self.device_key.id())
             .field("key_dir", &self.key_dir)
             .field("server", &self.server)
+            .field("server_credential", &self.server_credential)
             .field("settings", &self.settings)
             .field("host_ips", &self.host_ips)
             .field("packet_io", &self.packet_io)
@@ -82,6 +87,7 @@ impl P2pConfig {
             device_key,
             key_dir: None,
             server: None,
+            server_credential: None,
             pairing,
             settings: P2pSettings::new(),
             host_ips: Vec::new(),
@@ -193,6 +199,69 @@ pub(crate) struct Link {
 /// A server that starts again numbers its punches anew.
 pub(crate) type PunchKey = (u64, u64);
 
+/// Connections that came in and wait for a caller that takes them.
+pub(crate) type AcceptQueue = tokio::sync::Mutex<mpsc::UnboundedReceiver<Arc<ConnInner>>>;
+
+/// The connections of pairing candidates that wait for [`P2pEndpoint::accept_pairing`]. Ended
+/// ones are dropped whenever one is put in or taken, and a live one holds its place among the
+/// `pairing.max_candidates`, so no more than that wait here even when nobody takes them.
+#[derive(Default)]
+pub(crate) struct CandidateQueue {
+    waiting: Mutex<Candidates>,
+    /// A connection came in, or the queue closed.
+    changed: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct Candidates {
+    closed: bool,
+    conns: VecDeque<Arc<ConnInner>>,
+}
+
+impl CandidateQueue {
+    /// Put `conn` in; a closed queue drops it.
+    pub(crate) fn push(&self, conn: Arc<ConnInner>) {
+        {
+            let mut waiting = lock(&self.waiting);
+            if waiting.closed {
+                return;
+            }
+            waiting.conns.retain(|c| !c.ended());
+            waiting.conns.push_back(conn);
+        }
+        self.changed.notify_waiters();
+    }
+
+    /// The next connection that has not ended; `None` once the queue is closed.
+    async fn next(&self) -> Option<Arc<ConnInner>> {
+        loop {
+            // Made before the look, so that it sees a change right after it.
+            let changed = self.changed.notified();
+            {
+                let mut waiting = lock(&self.waiting);
+                if waiting.closed {
+                    return None;
+                }
+                waiting.conns.retain(|c| !c.ended());
+                if let Some(conn) = waiting.conns.pop_front() {
+                    return Some(conn);
+                }
+            }
+            changed.await;
+        }
+    }
+
+    /// Drop what waits and take no more.
+    fn close(&self) {
+        {
+            let mut waiting = lock(&self.waiting);
+            waiting.closed = true;
+            waiting.conns.clear();
+        }
+        self.changed.notify_waiters();
+    }
+}
+
 /// The endpoint's shared state.
 pub(crate) struct Core {
     pub(crate) params: P2pParams,
@@ -202,6 +271,10 @@ pub(crate) struct Core {
     pub(crate) id: DeviceId,
     pub(crate) server: RendezvousServer,
     pub(crate) pairing: Arc<dyn PairingStore>,
+    /// What the next registration sends.
+    pub(crate) credential: Mutex<Option<ServerCredential>>,
+    /// The places of pairing candidates (`pairing.max_candidates`).
+    pub(crate) candidates: Arc<tokio::sync::Semaphore>,
     pub(crate) host_ips: Vec<IpAddr>,
     /// The socket through its gate.
     pub(crate) io: Arc<dyn PacketIo>,
@@ -225,7 +298,9 @@ pub(crate) struct Core {
     pub(crate) next_request: AtomicU64,
     pub(crate) accepting: Mutex<Vec<AcceptSession>>,
     pub(crate) accepted_tx: mpsc::UnboundedSender<Arc<ConnInner>>,
-    pub(crate) accepted_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<Arc<ConnInner>>>,
+    pub(crate) accepted_rx: AcceptQueue,
+    /// The connections of pairing candidates, for [`P2pEndpoint::accept_pairing`].
+    pub(crate) pairing_queue: CandidateQueue,
     /// Set when the endpoint shuts down. A task waits for it with [`shut_down`], which also
     /// sees a shutdown set before the task subscribed.
     pub(crate) shutdown: watch::Sender<bool>,
@@ -658,6 +733,7 @@ impl P2pEndpoint {
         let events = Arc::new(Events::new(params.events_queue_limit));
         let tracker = Arc::new(Tracker::new(events.clone(), params.history_limit));
         let (accepted_tx, accepted_rx) = mpsc::unbounded_channel();
+        let candidates = Arc::new(tokio::sync::Semaphore::new(params.max_pairing_candidates));
         let core = Arc::new(Core {
             params,
             settings: config.settings.clone(),
@@ -666,6 +742,8 @@ impl P2pEndpoint {
             key: config.device_key,
             server,
             pairing: config.pairing,
+            credential: Mutex::new(config.server_credential),
+            candidates,
             host_ips,
             io,
             gate,
@@ -685,6 +763,7 @@ impl P2pEndpoint {
             accepting: Mutex::default(),
             accepted_tx,
             accepted_rx: tokio::sync::Mutex::new(accepted_rx),
+            pairing_queue: CandidateQueue::default(),
             shutdown: watch::channel(false).0,
             calls: Mutex::default(),
             call_left: tokio::sync::Notify::new(),
@@ -754,7 +833,7 @@ impl P2pEndpoint {
         }
     }
 
-    /// Wait for the next incoming connection.
+    /// Wait for the next incoming connection of a paired device.
     pub fn accept(&self) -> Result<P2pConnection, P2pError> {
         self.accept_timeout(None)
     }
@@ -774,6 +853,44 @@ impl P2pEndpoint {
         limit: Option<Duration>,
         cancel: &P2pCancel,
     ) -> Result<Option<P2pConnection>, P2pError> {
+        self.take(Admission::Paired, limit, cancel)
+    }
+
+    /// Wait up to `limit` for the next connection of a pairing candidate
+    /// ([`crate::Admission::Candidate`]), for the pairing exchange (docs/design/pairing.md).
+    /// The connections [`P2pEndpoint::accept`] gives are never given here, and a candidate
+    /// whose connection ended while it waited is skipped.
+    pub fn accept_pairing(&self, limit: Option<Duration>) -> Result<P2pConnection, P2pError> {
+        self.accept_pairing_with_cancel(limit, &P2pCancel::new())?
+            .ok_or(P2pError::TimedOut)
+    }
+
+    /// [`P2pEndpoint::accept_pairing`] that `cancel` also ends, as in
+    /// [`P2pEndpoint::accept_with_cancel`].
+    pub fn accept_pairing_with_cancel(
+        &self,
+        limit: Option<Duration>,
+        cancel: &P2pCancel,
+    ) -> Result<Option<P2pConnection>, P2pError> {
+        self.take(Admission::Candidate, limit, cancel)
+    }
+
+    /// Send `credential` from the next registration on. The registration in place stays. An
+    /// endpoint that stopped with [`StopCause::CredentialRejected`] does not start again: bind
+    /// a new one.
+    pub fn set_server_credential(&self, credential: Option<ServerCredential>) {
+        if let Some(core) = self.core() {
+            *lock(&core.credential) = credential;
+        }
+    }
+
+    /// Take the next connection that came in as `admission`.
+    fn take(
+        &self,
+        admission: Admission,
+        limit: Option<Duration>,
+        cancel: &P2pCancel,
+    ) -> Result<Option<P2pConnection>, P2pError> {
         let Some(life) = &self.inner.on else {
             return Err(P2pError::Disabled);
         };
@@ -782,8 +899,11 @@ impl P2pEndpoint {
         }
         let core = &life.core;
         let take = async {
-            let mut rx = core.accepted_rx.lock().await;
-            rx.recv().await.ok_or(P2pError::Closed)
+            let next = match admission {
+                Admission::Candidate => core.pairing_queue.next().await,
+                Admission::Paired | Admission::Denied => core.accepted_rx.lock().await.recv().await,
+            };
+            next.ok_or(P2pError::Closed)
         };
         let wait = async {
             match limit {
@@ -949,6 +1069,7 @@ fn shutdown_work(core: Arc<Core>) -> crate::runtime::Shutdown {
                 queued.close();
                 while queued.try_recv().is_ok() {}
             }
+            core.pairing_queue.close();
             let _released = core.gate.release();
             drop(lock(&core.key_hold).take());
             // An attempt the server loop began while the shutdown started ends here too. An
@@ -2325,7 +2446,7 @@ mod tests {
                 Cause::named("quic_established"),
                 |_| {},
             );
-            let wrapped = ConnInner::new(conn.clone(), t.id, peer);
+            let wrapped = ConnInner::new(conn.clone(), t.id, peer, Admission::Paired);
             tokio::spawn(watch_connection(
                 watcher,
                 t,

@@ -11,6 +11,7 @@ tasty-net-transport --no-default-features
 tasty-net-transport --no-default-features --features embedded-ssh
 tasty-net-rendezvous
 tasty-net-p2p
+tasty-net-pairing
 tasty-net-ssh-config
 tasty-net-ssh --no-default-features --features embedded-ssh
 tasty-net-ffi

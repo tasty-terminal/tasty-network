@@ -1,0 +1,26 @@
+[package]
+name = "tasty-net-pairing"
+description = "Pairing invitations and the approval exchange of the Tasty network"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+# The only workspace crate this crate may use (docs/design/crates.md "의존 방향").
+tasty-net-identity = { path = "../tasty-net-identity" }
+# The hash of an invitation, and the proofs and the code of the exchange (docs/design/pairing.md).
+sha2 = { version = "0.11", default-features = false }
+hmac = { version = "=0.13.0", default-features = false }
+# Comparing proofs in constant time.
+subtle = "2.6"
+# The secret of an invitation and the nonce of an exchange.
+getrandom = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+
+[lints]
+workspace = true

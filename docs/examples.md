@@ -1,6 +1,6 @@
 # 예제
 
-`crates/tasty-net-demo`의 예제 바이너리로 두 프로세스 사이의 SSH 정방향 attach(연결·끊기·재연결), 역할 반전 attach, transport 위 P2P 링크를 손으로 돌려 보고, 같은 흐름을 자동으로 확인하는 통합 시험을 돌리는 방법이다. Android QR 페어링 실험의 PC 쪽(`scripts/pairing-host.py`)도 다룬다. 크레이트의 자리와 바이너리 이름은 [크레이트 구성](design/crates.md)이 정본이다.
+`crates/tasty-net-demo`의 예제 바이너리로 두 프로세스 사이의 SSH 정방향 attach(연결·끊기·재연결), 역할 반전 attach, transport 위 P2P 링크를 손으로 돌려 보고, 같은 흐름을 자동으로 확인하는 통합 시험을 돌리는 방법이다. QR 페어링([페어링](design/pairing.md))을 두 프로세스로 돌리는 방법과 PC 쪽 스크립트(`scripts/pairing-host.py`)도 다룬다. 크레이트의 자리와 바이너리 이름은 [크레이트 구성](design/crates.md)이 정본이다.
 
 ## 바이너리
 
@@ -9,10 +9,11 @@
 | `demo-server` | workspace 제공 쪽 흉내. 루프백 포트에서 handshake v2를 받고, `--record` 자리에 연결 레코드(포트·토큰·인스턴스 ID)를 발행한다. 정방향 링크마다 Control snapshot을 한 번 보내고 Data를 그대로 돌려준다. 역할 반전 제안은 `--proposals accept\|refuse`(기본 `refuse`)로 답하고, 수락한 링크에서는 holder가 되어 dialer의 descriptor를 받고 stdin의 `send <글>` 줄을 가장 최근 링크에 Data로 보내 돌아온 echo를 찍는다. attach 링크 아래의 bulk 채널은 받아 프레임을 그대로 돌려주고, 요청 채널에는 `system.info`에만 자기 인스턴스 ID로 답한다. `--instance-id`는 인스턴스 ID를 바꾼다. stdin이 닫히거나 `quit`을 읽으면 레코드를 거두고 끝난다 |
 | `demo-dialer` | SSH로 서버 기기의 레코드를 읽고(`cat`, 그다음 `type`) `-L` 터널을 열어 handshake한다. stdin의 `send <글>` 줄을 Data로 보내고 echo를 찍는다. 링크가 끊기면 transport의 `Redialer`(기본 설정값)로 backoff 뒤 레코드 발견부터 다시 한다. 상대가 거절 ACK로 거절하거나(틀린 토큰, 역할 거절) 상대가 자기 자신이면(`self_attach`) 종료 코드 3으로 끝난다. `Redialer`가 포기하거나(`redial.give_up_after`), 다시 걸 끊김이 아니거나, 거절 사유 없이 다시 걸 수 없는 실패(프로토콜 오류, `quit`에서 오지 않은 취소 등)면 종료 코드 4로 끝난다. `quit`이나 stdin 끝이면 Detach를 보내고 0으로 끝난다. 진행 중인 연결을 `quit`이 취소한 경우도 0이다. `--holder acceptor`면 같은 `-L` 터널 위에서 역할 반전을 제안하고, 수락되면 workspace 제공 쪽이 되어 descriptor를 보낸 뒤 받은 Data를 돌려준다. 끊기면 다시 연결하는 쪽은 그대로 dialer다. `--channels`면 첫 링크가 올라올 때마다(다시 연결한 뒤 포함) 그 아래 bulk 채널과 같은 터널 위 요청 채널을 열고(`--also-call <메서드>`면 `system.info` 앞에 그 메서드를 한 번 부른다), `--also-holder dialer\|acceptor`면 같은 터널로 그 holder의 두 번째 attach 링크를 첫 링크가 올라올 때마다 연다. 두 번째 링크는 따로 다시 연결하지 않는다 |
 | `p2p-link` | transport 위 P2P 링크 하나. 두 기기가 rendezvous 서버(`--server <주소>`, 공개키 `--server-key <ID>`로 고정)에서 만나 펀칭한 QUIC 연결 위에서 handshake v2를 한다. 기기 키는 `--key-dir`에 두고(없으면 만든다), 페어링 목록(`--peer <기기 ID>`, 여러 번)에 있는 기기만 받는다. `--id --key-dir <폴더>`는 그 폴더 키의 기기 ID를 찍는다. `--listen`은 받는 쪽으로, attach 링크마다 Control snapshot을 한 번 보내고 Data를 그대로 돌려주며, bulk 채널의 bulk 조각도 그대로 돌려주고 채널이 끝나면 읽은 바이트 수·조각 수·SHA-256을 찍는다. `--dial <기기 ID>`는 holder로, 다시 걸면 될 수 있는 실패(상대가 아직 서버에 등록되지 않음, 서버에 아직 붙지 못함 등. 연결 시도 오류의 `is_retryable`)면 `--patience-ms`(기본 30000)까지 다시 묻는다. 서버 연결이 멈춘 경우(예: 서버 공개키가 다름)는 다시 묻지 않는다. 링크가 서면 stdin의 `send <글>`(echo), `bulk <바이트 수>`(그 링크 아래 bulk 채널로 보내고 돌아온 바이트를 비교), `detach`(링크만 끝내고 프로세스는 남김)를 받는다. 상대나 서버가 페어링을 거절했거나 상대가 새 연결을 종료 코드로 닫았거나 거절 ACK면 종료 코드 3, 다른 실패는 4다. 두 쪽 모두 `quit`이나 stdin 끝이면 링크를 끝내고 P2P를 끈 뒤 0으로 끝난다. dialer는 연결 시도 중에도 stdin을 읽어, 그때의 `quit`이나 stdin 끝은 진행 중인 연결과 handshake를 취소하고(`dialer cancelled`) 0으로 끝난다. 시도가 그 전에 다른 실패로 끝났으면 그 실패의 줄과 코드로 끝나고, 링크가 이미 섰으면 그 링크를 바로 끝내며 시도 중에 받은 줄은 실행하지 않는다 |
+| `p2p-pair` | 페어링 한 번([페어링](design/pairing.md)). `--host`는 rendezvous 서버(`--server`, `--server-key`)에 등록하고 초대 글을 찍는다. 요청이 오면 확인 코드를 찍고, stdin의 `yes`면 승인하고 다른 줄이면 거절한다. 요청이 오기 전에 친 줄은 버린다. 거절해도 초대는 만료(5분)까지 열려 있다. `--join <초대 글>`은 초대에 든 서버에서 상대에게 요청하고 같은 코드를 찍는다. 승인되면 양쪽이 상대의 레코드를 `--state` 폴더의 `<상대 기기 ID>.json`에 쓰고 0으로 끝난다. 거절되면 요청한 쪽의 종료 코드는 3, 다른 실패는 4다. `--credential-file`의 첫 줄을 서버 접근 자격으로 보내며 찍지는 않는다 |
 
-옵션과 stdout에 찍는 사건 줄의 정본은 각 바이너리 소스의 머리 주석이다(`src/bin/demo-server.rs`, `src/bin/demo-dialer.rs`, `src/bin/p2p-link.rs`). 사건 줄은 `<누구> <사건> 키=값 ...` 형식이다.
+옵션과 stdout에 찍는 사건 줄의 정본은 각 바이너리 소스의 머리 주석이다(`src/bin/demo-server.rs`, `src/bin/demo-dialer.rs`, `src/bin/p2p-link.rs`, `src/bin/p2p-pair.rs`). 사건 줄은 `<누구> <사건> 키=값 ...` 형식이다.
 
-세 바이너리 모두 stdin에 `table`을 주면 자기 연결 목록([전송 추상화](design/transport.md) "연결 목록")을 한 묶음으로 찍는다. `<누구> table device=<자기 기기 ID> entries=<n>`, 항목마다 `<누구> conn id=... path=... direction=... local_side=... state=... ...`, attach 링크마다 `<누구> link conn=<항목> link_id=... holder=... transport=...`, 끝에 `<누구> table-end`다. 값은 공백 없는 한 낱말로 퍼센트 인코딩하고 없는 값은 `-`다. 키 목록과 인코딩의 정본은 `src/table.rs`다.
+`demo-server`·`demo-dialer`·`p2p-link`는 stdin에 `table`을 주면 자기 연결 목록([전송 추상화](design/transport.md) "연결 목록")을 한 묶음으로 찍는다. `<누구> table device=<자기 기기 ID> entries=<n>`, 항목마다 `<누구> conn id=... path=... direction=... local_side=... state=... ...`, attach 링크마다 `<누구> link conn=<항목> link_id=... holder=... transport=...`, 끝에 `<누구> table-end`다. 값은 공백 없는 한 낱말로 퍼센트 인코딩하고 없는 값은 `-`다. 키 목록과 인코딩의 정본은 `src/table.rs`다.
 
 ## 손으로 돌리기
 
@@ -111,57 +112,82 @@ quit
 - B의 `--peer`에서 A를 빼면 B가 서버의 제안을 거절하고, A는 `dialer declined ...`를 찍고 종료 코드 3으로 끝난다. B는 `listener attempt-closed id=... cause=not_paired`를 찍는다.
 - 연결 목록의 P2P 항목은 `via=rendezvous`이고 소개한 서버의 주소·공개키(`via_server`, `via_server_key`), 성공한 상대 후보 종류(`via_candidate`), `tasty-net-p2p`의 연결 번호(`p2p_id`), `udp` 구간(`local_bind`·`local_ip`·`local_reflexive` ↔ 상대 주소)을 싣는다. A(QUIC 클라이언트)의 `local_ip`는 늘 `unknown`이다([전송 추상화](design/transport.md) "연결 목록").
 
-## Android QR 페어링 실험 (PC 쪽)
+## 페어링 손으로 돌리기
 
-`scripts/pairing-host.py`는 QR 초대로 휴대폰 하나를 승인한 뒤, 그 휴대폰만 받는 rendezvous 서버와 `p2p-link --listen`을 PC에 띄운다. 상대는 tasty-android의 debug 런처 "Tasty P2P Lab"이고, 휴대폰 쪽 동작은 tasty-android의 문서가 정본이다. 터미널·셸·workspace는 열지 않는다.
+위 P2P 절처럼 rendezvous 서버를 띄운 뒤, 두 기기가 서로의 ID를 옮겨 적는 대신 초대로 페어링한다.
+
+```bash
+cargo build -p tasty-net-demo --bin p2p-pair --bin p2p-link --locked
+
+# 단말 1(B): 초대를 연다
+target/debug/p2p-pair --host --key-dir device-b --state paired-b --name desk --server 203.0.113.10:3478 --server-key <서버 공개키>
+# host ready pid=... device=<B의 기기 ID>
+# host invitation text=TASTY-PAIR:... expires=...
+
+# 단말 2(A): 초대 글로 요청한다
+target/debug/p2p-pair --join TASTY-PAIR:... --key-dir device-a --state paired-a --name phone
+# joiner code=<6자리> name=desk
+
+# 단말 1: 같은 코드인지 비교하고 승인한다
+# host request code=<6자리> device=<A의 기기 ID 앞 12자> name=phone
+yes
+# host paired peer=<A의 기기 ID>
+# (단말 2) joiner paired peer=<B의 기기 ID>
+```
+
+그 뒤에는 같은 `--key-dir`로 위 `p2p-link --listen --peer <A의 기기 ID>`와 `p2p-link --dial <B의 기기 ID>`를 돌리면 이어진다. 초대 글에는 비밀이 들어 있으므로 남에게 보이지 않는다.
+
+## QR 페어링 데모 (PC 쪽)
+
+`scripts/pairing-host.py`는 `p2p-pair --host`를 띄워 초대를 QR PNG로 만들고, 승인한 기기만 받는 `p2p-link --listen`을 이어서 띄운다. 서버는 이 PC에 띄우거나 이미 있는 서버를 쓴다. 터미널·셸·workspace는 열지 않는다.
+
+**지금 상대로 쓸 수 있는 것은 `p2p-pair --join`이다.** tasty-android의 debug 런처 "Tasty P2P Lab"(`e682302`)은 옛 실험 형식 `tasty-pair-v1`만 읽으므로 이 초대를 스캔해도 페어링하지 못한다. 앱이 새 바인딩(`parse_invitation`, `TastyNet::pair`, [모바일](design/mobile.md#바인딩-api-페어링))으로 옮긴 뒤에 QR로 이어진다.
 
 필요한 것:
 
-- Linux, Python 3.10 이상, `-addext`를 받는 OpenSSL(1.1.1 이상), Python 패키지 `qrcode[pil]`
-- 휴대폰이 닿는 PC의 사설 IPv4 주소(`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`). 마지막 자리가 0이나 255인 주소는 쓸 수 없다
-- 새 휴대폰을 승인할 대화형 터미널. stdin이 파이프나 파일이면 초대를 시작하지 않고 끝난다. `--resume`은 승인을 묻지 않으므로 터미널이 없어도 된다
-- 연속한 UDP 포트 둘(기본 43478·43479, `--port`로 첫 포트를 바꾼다)
-- 방화벽에서 위 UDP 포트와 승인용 임시 TCP 포트로 오는 연결 허용. TCP 포트는 초대마다 OS가 고르고 QR에 들어 있다
+- Linux, Python 3.10 이상. QR PNG를 만들려면 Python 패키지 `qrcode[pil]`(없으면 초대 글만 나온다)
+- 승인을 입력할 터미널. `--resume`은 승인을 묻지 않는다
+- 서버를 이 PC에 띄우면 상대가 닿는 이 PC의 IPv4 주소와 연속한 UDP 포트 둘(기본 43478·43479, `--port`로 첫 포트를 바꾼다), 그 포트로 오는 연결을 받는 방화벽
 
 레포 루트에서 돌린다. 바이너리가 `target/debug`에 없으면 `--bin <폴더>`를 준다.
 
 ```bash
-cargo build -p tasty-net-demo --bin p2p-link --locked
+cargo build -p tasty-net-demo --bin p2p-pair --bin p2p-link --locked
 cargo build -p tasty-net-rendezvous --bin tasty-rendezvous --locked
 python3 -m venv "$HOME/.venvs/tasty-qr"
 "$HOME/.venvs/tasty-qr/bin/pip" install 'qrcode[pil]'
 
-LAN_IP=192.168.0.10   # 이 PC의 사설 IPv4 주소
-"$HOME/.venvs/tasty-qr/bin/python" scripts/pairing-host.py "$LAN_IP" --state "$HOME/.local/state/tasty-qr"
-# PC <PC 기기 ID 앞 12자> - Scan within 300s: <state 폴더>/invite-.../invitation.png
-# Compare this device number on Android: <휴대폰 기기 ID 앞 12자>
-# Type yes to approve, anything else to reject.
+# 서버를 이 PC에 띄운다
+"$HOME/.venvs/tasty-qr/bin/python" scripts/pairing-host.py 192.168.0.10 --state "$HOME/.local/state/tasty-qr"
+# 또는 이미 있는 서버를 쓴다
+"$HOME/.venvs/tasty-qr/bin/python" scripts/pairing-host.py --server 203.0.113.10:3478 --server-key <서버 공개키> --state "$HOME/.local/state/tasty-qr"
+# host invitation text=TASTY-PAIR:... expires=...
+# Scan: <state 폴더>/invite-.../invitation.png
 ```
 
-1. 찍힌 경로의 PNG를 PC에서 열어 휴대폰으로 스캔하고, 휴대폰에 나온 PC ID 앞 12자가 PC 터미널의 `PC <12자>` 줄과 같은지 본다. 스캔하는 것만으로는 PC에 아무것도 보내지 않는다.
-2. 같으면 휴대폰에서 페어링을 요청한다(Tasty P2P Lab 화면의 "PC에 페어링 요청"). 그때 휴대폰이 승인용 TCP 포트로 `pair-v1` 줄을 보내고, PC 터미널에 `Compare this device number on Android: ...` 줄이 나온다. 요청하지 않으면 그 줄은 나오지 않고 초대가 5분 뒤 만료된다.
-3. PC 터미널에 나온 휴대폰 ID 앞 12자와 휴대폰 화면의 이 기기 번호 앞 12자를 비교하고, 같으면 PC 터미널에 `yes`를 친다. 다른 답은 거절이고 프로그램이 끝난다. 번호가 나오기 전에 친 입력은 버린다.
-4. 승인하면 서버와 `p2p-link`가 뜨고 `listener ...` 줄이 나온다. Ctrl+C로 끝낸다.
+1. 상대 기기에서 초대를 읽어 요청한다. PC 터미널에 `host request code=...`가 나온다.
+2. 두 화면의 6자리 코드가 같으면 `yes`를 친다. 다른 답은 거절이고, 초대는 만료까지 열려 있어 다시 요청할 수 있다.
+3. 승인하면 `p2p-link`가 뜨고 `listener ...` 줄이 나온다. Ctrl+C로 끝낸다.
 
-초대는 5분 동안 유효하다. QR에는 임시 자격(ticket)이 들어 있으므로 남에게 보이지 않는다.
+`--resume`을 주면 초대 없이 마지막으로 승인한 기기를 쓴다. 주소와 포트는 저장하지 않으므로 처음과 같은 서버 인자와 `--state`를 다시 준다. 기기는 하나만 받으며, 새로 승인하면 이전 기기를 대신한다.
 
-`--resume`을 주면 초대 없이 마지막으로 승인한 휴대폰을 쓴다. 주소와 포트는 저장하지 않으므로 처음과 같은 주소·`--port`·`--state`를 다시 준다. 휴대폰은 하나만 받으며, 새로 승인하면 이전 휴대폰을 대신한다.
+옛 실험과 달라진 점:
 
-초대와 승인:
-
-- QR의 글은 `|`로 나눈 아홉 필드다: `tasty-pair-v1`, PC 주소, 서버의 UDP 포트, 서버 공개키, PC 기기 ID, 승인용 TCP 포트, 만료 시각(Unix 초), ticket(16진수 64자), 승인용 TLS 인증서(DER의 URL-safe Base64).
-- 승인용 TCP 포트는 초대마다 새로 만든 자체 서명 인증서로 TLS를 연다. 휴대폰이 `pair-v1 <ticket> <휴대폰 기기 ID>` 한 줄(LF로 끝남)을 보내면 PC가 `Y`(승인)나 `N`(거절) 한 바이트로 답한다. 맞는 ticket은 승인이든 거절이든 한 번만 쓰인다. ticket이 틀리거나 형식이 다르면 답 없이 닫고 만료까지 계속 기다린다. 휴대폰 ID가 PC나 서버의 ID와 같으면 묻지 않고 거절한다.
-- 이 승인은 rendezvous 프로토콜과 따로 돌고, rendezvous 프로토콜은 바뀌지 않는다.
+- QR은 `TASTY-PAIR:`로 시작하는 [초대](design/pairing.md#초대)다. 필드를 `|`로 나눈 `tasty-pair-v1`과 호환하지 않는다.
+- 승인용 TCP 포트와 임시 TLS 인증서가 없다. 승인 교환은 rendezvous 서버로 펀칭한 QUIC 스트림으로 간다. 그래서 PC와 상대가 같은 망에 있지 않아도 되고, 사설 주소 제한도 없다.
+- 기기 번호 12자 대신 양쪽이 같은 6자리 확인 코드를 비교한다.
+- 이 PC에 띄운 서버는 초대가 열린 동안 모든 기기의 등록을 받고(스캔할 기기를 아직 모른다), 승인 뒤에는 PC와 승인한 기기만 받게 다시 뜬다.
+- 접근 자격을 요구하는 서버는 쓸 수 없다. `p2p-pair`는 `--credential-file`을 받지만 `p2p-link`는 받지 않는다.
 
 `--state` 폴더는 소유자만 읽는 폴더(0700)여야 하고 checkout 밖에 둔다. 없으면 만든다. 같은 `--state`로는 한 번에 한 실행만 돈다.
 
 | 파일 | 내용 |
 |---|---|
-| `server/`, `pc/` | rendezvous 서버 키와 PC 기기 키(비밀) |
-| `approved` | 마지막으로 승인한 휴대폰의 기기 ID |
-| `allow` | 서버의 허용 목록. PC와 휴대폰의 기기 ID 두 줄 |
-| `rendezvous.toml` | 서버 설정. 실행할 때마다 다시 쓴다 |
-| `invite-*/` | 초대 중에만 있는 폴더. 승인용 TLS 키는 읽은 직후 지우고, QR PNG는 초대가 끝나면 폴더째 지운다. 강제 종료(SIGKILL)로 남은 폴더는 같은 `--state`로 다시 돌릴 때 지운다 |
+| `server/`, `pc/` | 이 PC에 띄우는 서버의 키와 PC 기기 키(비밀) |
+| `paired/` | 승인한 기기의 레코드([저장과 해제](design/pairing.md#저장과-해제)) |
+| `approved` | 마지막으로 승인한 기기의 ID |
+| `allow`, `rendezvous.toml` | 이 PC에 띄우는 서버의 허용 목록과 설정. 실행할 때마다 다시 쓴다 |
+| `invite-*/` | 초대 중에만 있는 폴더. QR PNG가 든다. 강제 종료(SIGKILL)로 남은 폴더는 같은 `--state`로 다시 돌릴 때 지운다 |
 
 ## 통합 시험
 
@@ -201,6 +227,14 @@ LAN_IP=192.168.0.10   # 이 PC의 사설 IPv4 주소
 | `quit_after_the_attempt_ended` | 연결 시도가 끝난 직후 `quit`이 오면(바이너리의 시험 훅이 끝난 시도를 `quit`까지 붙잡는다) 선 링크는 바로 끝내고 시도 중에 받은 줄(큰 `bulk`)은 실행하지 않으며, 거절로 끝난 시도는 취소가 아니라 `declined`·종료 코드 3으로 끝난다 |
 | `bulk_transfer_matches_bytes` | 여러 bulk 조각을 넘는 바이트를 bulk 채널로 보내면 받는 쪽이 읽은 바이트 수·조각 수·SHA-256이 보낸 것과 같고 돌아온 바이트도 같다 |
 | `connection_table_reports_p2p` | 두 끝이 그 QUIC 연결을 `p2p_udp` 항목 하나로 보인다(기기, `udp` 구간, 서버 주소·공개키, 성공 후보 종류, 같은 `link_id`). 링크가 끝나면 두 항목이 원인과 함께 `disconnected`가 된다 |
+
+`crates/tasty-net-demo/tests/p2p_pairing.rs`는 페어링을 별도 OS 프로세스 두 개(`p2p-pair --host`, `p2p-pair --join`)로 확인한다. 서버는 위와 같이 시험 프로세스 안에 있다.
+
+| 시험 | 확인하는 것(요약) |
+|---|---|
+| `an_approved_device_connects_afterwards` | 양쪽 코드가 같고, 코드가 나오기 전에 친 `yes`는 승인이 아니다. 승인하면 양쪽에 레코드가 남고, 같은 키로 `p2p-link` 링크가 선다 |
+| `a_refused_device_can_ask_again_until_the_host_ends` | 거절하면 `rejected`로 끝나고 레코드가 없으며, 같은 초대로 다시 요청할 수 있다 |
+| `a_device_without_an_open_invitation_is_declined` | 초대가 닫힌 뒤의 요청은 `declined`다 |
 
 정확한 조건은 시험 파일이 정본이다. 모든 시험은 끝에 sshd·ssh·예제 프로세스가 남지 않았는지 확인한다.
 

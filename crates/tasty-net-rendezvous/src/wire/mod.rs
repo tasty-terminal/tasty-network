@@ -38,11 +38,13 @@ pub enum CloseCode {
     Busy = 5,
     /// `hello` did not arrive in time.
     HelloTimeout = 6,
+    /// The access policy refused `hello.credential`.
+    CredentialRejected = 7,
 }
 
 impl CloseCode {
     /// Every code, in code order.
-    pub const ALL: [CloseCode; 7] = [
+    pub const ALL: [CloseCode; 8] = [
         CloseCode::Closed,
         CloseCode::AccessDenied,
         CloseCode::Superseded,
@@ -50,6 +52,7 @@ impl CloseCode {
         CloseCode::Malformed,
         CloseCode::Busy,
         CloseCode::HelloTimeout,
+        CloseCode::CredentialRejected,
     ];
 
     /// The numeric code sent in the QUIC CONNECTION_CLOSE frame.
@@ -74,6 +77,7 @@ impl CloseCode {
             CloseCode::Malformed => "malformed",
             CloseCode::Busy => "busy",
             CloseCode::HelloTimeout => "hello_timeout",
+            CloseCode::CredentialRejected => "credential_rejected",
         }
     }
 

@@ -2136,6 +2136,7 @@ dependencies = [
  "tasty-net-frame",
  "tasty-net-identity",
  "tasty-net-p2p",
+ "tasty-net-pairing",
  "tasty-net-rendezvous",
  "tasty-net-ssh",
  "tasty-net-transport",
@@ -2151,6 +2152,7 @@ dependencies = [
  "tasty-net-frame",
  "tasty-net-identity",
  "tasty-net-p2p",
+ "tasty-net-pairing",
  "tasty-net-rendezvous",
  "tasty-net-ssh",
  "tasty-net-transport",
@@ -2192,12 +2194,25 @@ dependencies = [
  "quinn",
  "rustix",
  "rustls",
- "serde",
  "serde_json",
  "socket2",
  "tasty-net-identity",
  "tasty-net-rendezvous",
  "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "tasty-net-pairing"
+version = "0.3.1"
+dependencies = [
+ "getrandom 0.4.3",
+ "hmac",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tasty-net-identity",
  "tracing",
 ]
 

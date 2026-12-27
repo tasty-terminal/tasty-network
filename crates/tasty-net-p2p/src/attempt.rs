@@ -12,7 +12,7 @@ use tasty_net_rendezvous::wire::message::{
     AnswerReason, CancelReason, DeviceMessage, Limits, PunchAnswer, PunchGo, PunchMode,
     PunchRequest, PunchResult, RefuseReason, ResultReason, Role,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 use tokio::time::Instant;
 
 use crate::close::P2pCloseReason;
@@ -23,6 +23,7 @@ use crate::endpoint::{
 use crate::error::P2pConnectError;
 use crate::events::{AttemptPhase, Cause, CauseDetail, EndpointPhase};
 use crate::info::{AddressPair, AppliedSetting, NatInfo, Side, Tracked};
+use crate::pairing::Admission;
 use crate::probe;
 use crate::server::{TlsStage, tls_stage};
 use crate::settings::{P2pParams, Source, Value};
@@ -638,7 +639,7 @@ async fn punch_once(
     };
     result(core, (generation, go.punch_id), None);
     drop(cleanup);
-    let wrapped = ConnInner::new(conn.clone(), t.id, peer);
+    let wrapped = ConnInner::new(conn.clone(), t.id, peer, Admission::Paired);
     t.update(|r| r.conn = Some(conn.clone()));
     t.to(AttemptPhase::Connected, Cause::named("quic_established"));
     tokio::spawn(crate::endpoint::watch_connection(
@@ -659,6 +660,22 @@ pub(crate) async fn accept(core: Arc<Core>, generation: u64, punch_id: u64, from
     tokio::select! {
         () = accept_punch(core.clone(), generation, punch_id, from) => {}
         _ = down.wait_for(|down| *down) => {}
+    }
+}
+
+/// How `from` is taken now, with the place among the `pairing.max_candidates` a candidate
+/// takes (`held`: the one it has already). None when it is refused, also for want of a place.
+fn admit(
+    core: &Core,
+    from: &DeviceId,
+    held: Option<OwnedSemaphorePermit>,
+) -> Option<(Admission, Option<OwnedSemaphorePermit>)> {
+    match core.pairing.admission(from) {
+        Admission::Paired => Some((Admission::Paired, None)),
+        Admission::Candidate => held
+            .or_else(|| core.candidates.clone().try_acquire_owned().ok())
+            .map(|place| (Admission::Candidate, Some(place))),
+        Admission::Denied => None,
     }
 }
 
@@ -706,11 +723,11 @@ async fn accept_punch(core: Arc<Core>, generation: u64, punch_id: u64, from: Dev
         t.to(AttemptPhase::Closed, Cause::named("limits_invalid"));
         return;
     };
-    if !core.pairing.is_paired(&from) {
+    let Some((_, mut place)) = admit(&core, &from, None) else {
         answer(false, Some(AnswerReason::NotPaired));
         t.to(AttemptPhase::Closed, Cause::named("not_paired"));
         return;
-    }
+    };
     if !answer(true, None) {
         t.to(AttemptPhase::Closed, Cause::named("rendezvous_lost"));
         return;
@@ -819,7 +836,7 @@ async fn accept_punch(core: Arc<Core>, generation: u64, punch_id: u64, from: Dev
                         let addr = crate::socket::canonical(conn.remote_address());
                         handshaking(&core, &t, addr, session.handshake);
                     }
-                    if !core.pairing.is_paired(&from) {
+                    let Some((admission, place)) = admit(&core, &from, place.take()) else {
                         conn.close(
                             P2pCloseReason::NotPaired.var_int(),
                             P2pCloseReason::NotPaired.reason(),
@@ -830,25 +847,35 @@ async fn accept_punch(core: Arc<Core>, generation: u64, punch_id: u64, from: Dev
                             Cause::with("not_paired", CauseDetail::Close(P2pCloseReason::NotPaired)),
                         );
                         return;
-                    }
+                    };
                     result(&core, key, None);
                     drop(cleanup);
                     let addr = crate::socket::canonical(conn.remote_address());
-                    let wrapped = ConnInner::new(conn.clone(), t.id, from);
+                    let wrapped = ConnInner::new(conn.clone(), t.id, from, admission);
                     t.update(|r| {
                         r.conn = Some(conn.clone());
                         r.info.remote_candidate = session.candidate(addr);
                     });
                     t.to(AttemptPhase::Connected, Cause::named("quic_established"));
-                    let _queued = core.accepted_tx.send(wrapped.clone()).is_ok();
+                    match admission {
+                        Admission::Candidate => core.pairing_queue.push(wrapped.clone()),
+                        Admission::Paired | Admission::Denied => {
+                            let _queued = core.accepted_tx.send(wrapped.clone()).is_ok();
+                        }
+                    }
                     // B observes the address from the one it hands the connection out with.
-                    tokio::spawn(crate::endpoint::watch_connection(
+                    let watch = crate::endpoint::watch_connection(
                         core.clone(),
                         t.clone(),
                         wrapped,
                         conn,
                         Some(addr),
-                    ));
+                    );
+                    tokio::spawn(async move {
+                        watch.await;
+                        // A candidate keeps its place until its connection ended.
+                        drop(place);
+                    });
                     return;
                 }
                 None => {}

@@ -23,6 +23,7 @@ use crate::close::P2pCloseReason;
 use crate::endpoint::{Blocked, Life};
 use crate::error::P2pError;
 use crate::info::P2pConnectionInfo;
+use crate::pairing::Admission;
 
 /// A signal that cancels a connection attempt or wakes the blocked calls of a stream. Clones
 /// share the signal.
@@ -240,15 +241,22 @@ pub(crate) struct ConnInner {
     pub(crate) conn: quinn::Connection,
     id: u64,
     peer: DeviceId,
+    admission: Admission,
     local_close: Mutex<Option<P2pCloseReason>>,
 }
 
 impl ConnInner {
-    pub(crate) fn new(conn: quinn::Connection, id: u64, peer: DeviceId) -> Arc<Self> {
+    pub(crate) fn new(
+        conn: quinn::Connection,
+        id: u64,
+        peer: DeviceId,
+        admission: Admission,
+    ) -> Arc<Self> {
         Arc::new(ConnInner {
             conn,
             id,
             peer,
+            admission,
             local_close: Mutex::new(None),
         })
     }
@@ -266,6 +274,11 @@ impl ConnInner {
         }
         *local = Some(reason);
         self.conn.close(reason.var_int(), reason.reason());
+    }
+
+    /// Whether the connection ended, also without a CONNECTION_CLOSE (idle timeout).
+    pub(crate) fn ended(&self) -> bool {
+        self.conn.close_reason().is_some()
     }
 
     /// Why the connection closed ([`P2pConnection::close_reason`]). Closed here by the
@@ -313,6 +326,12 @@ impl P2pConnection {
     /// The peer's device ID, checked by TLS.
     pub fn remote_device_id(&self) -> DeviceId {
         self.inner.peer
+    }
+
+    /// How the connection was taken when it came in. A connection this side opened is
+    /// [`Admission::Paired`]: its user chose the peer.
+    pub fn admission(&self) -> Admission {
+        self.inner.admission
     }
 
     /// The peer address quinn uses now.

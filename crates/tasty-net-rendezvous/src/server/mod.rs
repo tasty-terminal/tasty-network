@@ -173,6 +173,8 @@ pub struct ServerStatus {
     pub superseded: u64,
     /// Connections the access policy refused.
     pub access_denied: u64,
+    /// Connections whose credential the access policy refused.
+    pub credential_rejected: u64,
     /// Connections closed as `busy` because their send queue (`max_queued_messages`) was full.
     pub queue_full: u64,
     /// Connections not registered yet (handshake or `hello` pending).
@@ -318,6 +320,7 @@ impl Inner {
             registrations_total: get(&c.registrations_total),
             superseded: get(&c.superseded),
             access_denied: get(&c.access_denied),
+            credential_rejected: get(&c.credential_rejected),
             queue_full: get(&self.queue_full),
             pending: self.pending.load(Ordering::Relaxed),
             pending_refused: get(&c.pending_refused),
@@ -978,6 +981,18 @@ async fn connection(inner: Arc<Inner>, incoming: quinn::Incoming, pending: Pendi
         close(&conn, CloseCode::UnsupportedProto);
         return;
     }
+    if !inner
+        .access
+        .allows_credential(&device, hello.credential.as_deref())
+    {
+        inner
+            .counters
+            .credential_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        info!(device = %device, code = CloseCode::CredentialRejected.name(), "connection closed");
+        close(&conn, CloseCode::CredentialRejected);
+        return;
+    }
 
     let reflexive = canonical(conn.remote_address());
     let advertised = inner.advertised(reflexive);
@@ -1059,6 +1074,24 @@ async fn connection(inner: Arc<Inner>, incoming: quinn::Incoming, pending: Pendi
     monitor(inner.clone(), conn, device, conn_id, reflexive).await;
 }
 
+/// Logs why the connection of a registered device ended. A close by this side was logged
+/// where it was decided.
+fn log_end(device: &DeviceId, reason: &quinn::ConnectionError) {
+    match reason {
+        quinn::ConnectionError::ApplicationClosed(close) => {
+            let code = close.error_code.into_inner();
+            match CloseCode::from_code(code) {
+                Some(known) => info!(device = %device, code = known.name(), "connection ended"),
+                None => info!(device = %device, code, "connection ended"),
+            }
+        }
+        quinn::ConnectionError::TimedOut => info!(device = %device, "connection timed out"),
+        quinn::ConnectionError::LocallyClosed => {}
+        // The text of a transport close can hold the peer's words.
+        _ => info!(device = %device, "connection lost"),
+    }
+}
+
 /// The only send path of a connection: it takes [`ServerMessage`] values.
 async fn writer(
     conn: quinn::Connection,
@@ -1099,8 +1132,14 @@ async fn reader(
                 return;
             }
             Err(FrameError::Io(e)) => {
+                // quinn notes why a connection ended before it wakes the stream's reader, so a
+                // reason here means the connection ended, not the stream alone.
+                if let Some(reason) = conn.close_reason() {
+                    log_end(&device, &reason);
+                    return;
+                }
                 // A reset or failed coordination stream ends the registration: the connection
-                // is closed (a no-op when it already is) and the monitor removes the entry.
+                // is closed and the monitor removes the entry.
                 info!(device = %device, code = CloseCode::Malformed.name(), "coordination stream failed");
                 debug!(device = %device, error = %e, "coordination stream error");
                 close(&conn, CloseCode::Malformed);

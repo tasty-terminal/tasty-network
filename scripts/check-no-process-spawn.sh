@@ -54,7 +54,7 @@ TAG = "[no-process-spawn]"
 CRATES = [
     "tasty-net-frame", "tasty-net-identity", "tasty-net-topology", "tasty-net-ssh",
     "tasty-net-ssh-config", "tasty-net-transport", "tasty-net-p2p", "tasty-net-rendezvous",
-    "tasty-net-ffi",
+    "tasty-net-pairing", "tasty-net-ffi",
 ]
 SSH_CRATE = "tasty-net-ssh"
 SSH_SYSTEM_FEATURE = "system-ssh"

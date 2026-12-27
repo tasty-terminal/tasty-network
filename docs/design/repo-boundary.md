@@ -17,7 +17,8 @@
 | SSH 실행 | `tasty-net-ssh` | `ssh` 경로 찾기, 공통 옵션, `-L` 터널, 포트 발견, 셸 감지, 취소, backoff, 리스너 판정 |
 | 전송·handshake | `tasty-net-transport` | 전송 trait, 논리 채널, handshake v2 양쪽 함수, 역할, 거절 사유, bulk 자격, 요청 채널, heartbeat, 시도 취소, 강제 종료와 읽기 깨우기 |
 | 기기 ID·토큰 | `tasty-net-identity` | 기기 키 생성·저장·로드, 서명, 연결 토큰, 권한 걸린 파일, TOFU 판정 |
-| P2P | `tasty-net-p2p` | P2P 소켓, NAT 판별, 펀칭, quinn 연결, 기기 키 인증, 페어링 메시지·허용 목록 검사, 연결 정보·설정값 조회 |
+| P2P | `tasty-net-p2p` | P2P 소켓, NAT 판별, 펀칭, quinn 연결, 기기 키 인증, 페어링 허용 목록·후보 입장 검사, 연결 정보·설정값 조회 |
+| 페어링 | `tasty-net-pairing` | QR 초대 형식, 승인 교환, 확인 코드, 페어링 레코드의 형식 |
 | rendezvous 서버 | `tasty-net-rendezvous` | 조정 프로토콜, STUN 반사, 서버 본체와 실행 파일 |
 | 토폴로지 | `tasty-net-topology` | 노드·엣지 모델, 질의·결과 메시지, capability 이름, 탐색 알고리즘, 응답 측 공통 함수 |
 | rendezvous 배포물 | `rendezvous/` | 이미지 빌드 파일, 설정 예시, compose 예시, 설정 검사, 운영 안내 |

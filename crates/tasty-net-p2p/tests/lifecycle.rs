@@ -240,6 +240,7 @@ fn register_raw(
         let hello = DeviceMessage::Hello(Hello {
             proto: tasty_net_rendezvous::wire::PROTO,
             host_candidates: Vec::new(),
+            credential: None,
         });
         let frame = encode_frame(&hello.to_json().unwrap(), 1 << 16).unwrap();
         send.write_all(&frame).await.unwrap();

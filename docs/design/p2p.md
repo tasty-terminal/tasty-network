@@ -29,7 +29,7 @@
 | `rustls` | p2p, rendezvous | TLS 1.3과 RFC 7250 raw public key. `default-features = false`, `features = ["ring", "std", "logging"]`. 기본 feature의 `aws_lc_rs`·`tls12`·`prefer-post-quantum`은 넣지 않는다. 설정을 만들 때 ring provider를 명시한다(`builder_with_provider`) |
 | `tokio` | p2p, rendezvous | 런타임, UDP 소켓, 타이머 |
 | `ed25519-dalek` | identity, rendezvous(간접으로 p2p) | 기기 키 서명·검증. rendezvous는 약한 키 검사(`VerifyingKey::is_weak`)만 직접 쓰고 identity와 같은 판(`=3.0.0`, `default-features = false`)을 고정한다 |
-| `serde`·`serde_json` | rendezvous, p2p | 조정 메시지(rendezvous), 페어링 메시지(p2p) |
+| `serde`·`serde_json` | rendezvous | 조정 메시지. p2p는 예제의 출력에만 `serde_json`을 쓴다(시험 의존) |
 | `toml` | rendezvous | 서버 설정 파일(`default-features = false`, `std`·`parse`·`serde`) |
 | `socket2` | rendezvous, p2p | IPv6 소켓을 묶기 전에 `IPV6_V6ONLY`를 끄고([rendezvous](rendezvous.md#광고-주소와-바인딩-주소) 이중 스택) 묶인 소켓의 값을 읽는다. p2p는 소켓 버퍼 크기(`socket.recv_buffer`·`socket.send_buffer`)도 이것으로 정하고 읽는다. quinn의 UDP 계층과 같은 판(0.6) |
 | `getrandom` | rendezvous, p2p | OS 난수. 펀칭 토큰(rendezvous), 재연결 지연의 무작위 폭(p2p) |
@@ -107,7 +107,7 @@ A                         서버                          B
 ```
 
 1. 요청: A가 서버에 `punch_request{request_id, peer: B의 기기 ID}`를 보낸다. 서버는 B가 등록돼 있는지, 상한(동시 펀칭 수), NAT 규칙을 본다. 통과하지 못하면 `punch_refused{reason}`(`not_found`·`nat_unsupported`·`busy`·`self`)로 끝난다. A가 `punch.request_timeout` 안에 `punch_go`나 `punch_refused`를 받지 못하면 `RequestTimeout`으로 끝난다.
-2. 받는 쪽 확인: 서버가 B에게 `punch_offer{punch_id, from: A}`를 보낸다. B는 A가 자기 페어링 허용 목록에 있는지 보고 `punch_answer{punch_id, accept}`로 답한다. B가 거절하면 A는 `declined`를 받는다. 수락 전에는 서버가 양쪽 주소를 서로에게 주지 않는다. 그래서 페어링하지 않은 기기는 B의 주소를 얻지 못한다. B가 서버 설정 `offer_timeout`(기본 2 s) 안에 답하지 않으면 서버는 `not_found`로 끝낸다. B의 등록 때 `welcome.limits` 검사가 어긋나 있었으면 B는 페어링과 관계없이 `punch_answer{accept: false, reason: limits_invalid}`로 답하고 A는 `PeerLimitsInvalid`를 받는다([rendezvous](rendezvous.md#메시지-표) "한계값 검사"). 수락한 B는 `punch.go_timeout` 안에 `punch_go`나 `punch_cancel`을 기다리고, 오지 않으면 그 시도를 끝낸다.
+2. 받는 쪽 확인: 서버가 B에게 `punch_offer{punch_id, from: A}`를 보낸다. B는 A가 자기 페어링 허용 목록에 있는지(또는 초대가 열려 있어 [페어링 후보](#페어링)로 받는지) 보고 `punch_answer{punch_id, accept}`로 답한다. B가 거절하면 A는 `declined`를 받는다. 수락 전에는 서버가 양쪽 주소를 서로에게 주지 않는다. 그래서 페어링하지 않은 기기는 B의 주소를 얻지 못한다(예외: 초대가 열려 있는 동안의 후보, [위협 모델](threat-model.md) T13). B가 서버 설정 `offer_timeout`(기본 2 s) 안에 답하지 않으면 서버는 `not_found`로 끝낸다. B의 등록 때 `welcome.limits` 검사가 어긋나 있었으면 B는 페어링과 관계없이 `punch_answer{accept: false, reason: limits_invalid}`로 답하고 A는 `PeerLimitsInvalid`를 받는다([rendezvous](rendezvous.md#메시지-표) "한계값 검사"). 수락한 B는 `punch.go_timeout` 안에 `punch_go`나 `punch_cancel`을 기다리고, 오지 않으면 그 시도를 끝낸다.
 3. 통지와 시각 맞춤: 수락되면 서버가 두 기기에게 동시에 `punch_go`를 보낸다. 실린 것은 [rendezvous](rendezvous.md#메시지-표)의 표에 있다: 상대 기기 ID, 후보와 종류, 상대 `NatMapping`, 이쪽이 보낼 토큰과 상대가 보낼 토큰(서버가 만든 16바이트 난수 두 개), 역할(A는 `controlling`, B는 `controlled`), `mode`, `start_after_ms`, `window_ms`, `handshake_ms`. 두 기기의 시계는 맞추지 않는다. 서버는 자기 쪽 QUIC 연결의 RTT 추정(quinn `Connection::rtt`)으로 `start_after_ms = max(rtt_A, rtt_B)/2 + start_delay_margin − rtt_자기/2`(서버 설정, 상한 `start_delay_max`)를 계산해, 두 기기가 서버 기준으로 거의 같은 때 보내기 시작하게 한다. 두 기기 모두 받은 `punch_go`의 값을 `welcome.limits`와 자기 상한으로 다시 검사하고, 어긋나면 프로브를 보내지 않고 `punch_result{ok: false, reason: limits_invalid}`를 보낸다. `punch_go`의 상대가 이 시도의 상대(A는 요청한 기기, B는 `punch_offer.from`)와 다르거나 역할이 A의 `controlling`·B의 `controlled`와 다르면 서버의 규칙 위반으로 보고 같은 방법으로 끝낸다(A의 오류 키 `punch_go.peer`·`punch_go.role`).
 4. 후보 주소: 서버가 본 반사 주소(`server_reflexive`), 상대가 판별에서 보고한 다른 반사 주소(`reported_reflexive`), 상대가 알린 호스트 주소(`host`: 사설 IPv4, 전역 IPv6, 소켓 포트)다. `host_only`면 호스트 주소만 온다. 같은 공유기 안의 두 기기는 사설 주소로 닿는다. 허용 주소·포트, 종류별 우선순위, 상한(기본 1 + 3 + 4 = 8 ≤ `punch.max_candidates` 8)은 서버와 기기가 같은 규칙을 쓴다([rendezvous](rendezvous.md#후보-주소-규칙)). 기기는 받은 후보의 주소도 그 규칙으로 다시 거른다. 후보 수가 기기 상한을 넘은 `punch_go`는 서버의 규칙 위반이므로 잘라 쓰지 않고 `limits_invalid`로 끝낸다(흐름 3).
 5. 동시 송신: 시작 시각부터 양쪽이 상대 후보마다 STUN Binding Request를 보낸다. `punch.probe_interval`(기본 50 ms)마다 후보 하나씩 돌아가며 보낸다. 후보가 상한인 8개면 한 후보에 400 ms마다 한 번이다. 요청에는 이쪽 토큰을 속성 `TASTY-PUNCH`로 싣는다([rendezvous](rendezvous.md#펀칭-프로브)). 프로브를 받은 쪽은 토큰이 상대 토큰(`token_peer`)과 같으면 XOR-MAPPED-ADDRESS와 자기 토큰을 실은 Binding Success Response를 그 프로브가 온 주소로 돌려준다.
@@ -228,7 +228,7 @@ endpoint(서버 등록)와 연결 시도·연결이 각각 상태 기계다. 전
 | `Registered` → `Registered` | `nat_changed`(반사 주소나 `NatMapping`이 바뀜. 상태는 같고 값만 바뀐다), `server_limits_mismatch`(서버 한계값이 이 기기 설정과 어긋남. 펀칭은 `ServerLimitsInvalid`로 끝난다) |
 | `Registered` → `Backoff` | `idle_timeout`, `server_closed`, `io` |
 | `Backoff` → `Connecting` | `backoff_elapsed` |
-| `Connecting`·`Registered`·`Backoff` → `Stopped` | `superseded`, `access_denied`, `unsupported_proto`(서버 종료 코드 1·2·3), `alpn_mismatch`, `server_key_mismatch`(TLS 단계, [rendezvous](rendezvous.md#메시지-표)), `reconnect_exhausted` |
+| `Connecting`·`Registered`·`Backoff` → `Stopped` | `superseded`, `access_denied`, `unsupported_proto`, `credential_rejected`(서버 종료 코드 2·1·3·7), `alpn_mismatch`, `server_key_mismatch`(TLS 단계, [rendezvous](rendezvous.md#메시지-표)), `reconnect_exhausted` |
 | 어느 상태든 → `Off` | `disabled` |
 
 ### 연결 시도와 연결
@@ -317,6 +317,7 @@ endpoint(서버 등록)와 연결 시도·연결이 각각 상태 기계다. 전
 | `punch.max_candidates` | 8 | 서버 반사 1 + 보고 반사 3(서버 기본 `max_reported_reflexive`) + 호스트 4(서버 기본 `max_host_candidates`). 서버 값과의 관계는 `welcome.limits`로 검사한다([rendezvous](rendezvous.md#후보-주소-규칙)). 프로브 한 바퀴 400 ms. peer reflexive를 더해도 넘지 않는다. `bind`는 1 이상 64 이하만 받는다 |
 | `punch.attempts` | 2 | 일시 손실로 한 번 실패한 경우만 덮는다. 펀칭 실패는 연결 실패라는 결정에 맞춰 짧게 둔다. 이 값으로 곱한 연결 시도 전체 상한은 2^32 − 1 s 이하여야 한다([재시도와 포기](#재시도와-포기)) |
 | `punch.retry_delay` | 1 s | 반사 주소를 다시 확인할 시간 |
+| `pairing.max_candidates` | 4 | 초대가 열려 있는 동안 동시에 받는 [페어링 후보](#페어링)의 수. 보통은 하나면 되고, 끊긴 옛 연결이 idle timeout까지 자리를 잡고 있어도 다시 요청할 수 있게 조금 남긴다. 목록 밖 기기에게 주소를 내주는 수도 묶는다. `bind`는 1 이상 1024 이하만 받는다 |
 | `quic.keepalive_interval` | 15 s | 위 "연결 유지" |
 | `quic.idle_timeout` | 45 s | 위 "연결 유지" |
 | `quic.max_bidi_streams` | 64 | attach 링크 몇 개와 bulk·요청 채널을 넉넉히 덮는다(quinn 기본 100) |
@@ -416,7 +417,7 @@ quinn-proto와 rustls가 노출하지 않는 값이다. 바꿀 수 없으므로 
 | `TASTY-PUNCH` 속성 번호, 토큰 길이 | 0xC0A1, 16 B | [rendezvous](rendezvous.md#펀칭-프로브) |
 | 조정 프레임 길이 접두 | 4 B big-endian | [rendezvous](rendezvous.md#프레임) |
 | ALPN | `tasty-net/2`, `tasty-rendezvous/1` | 아래 "인증", [버전·호환](versioning.md) |
-| QUIC 종료 코드 | 기기 사이 0·1·4, 조정 연결 0~6 | [handshake v2](handshake.md#quic-종료-코드), [rendezvous](rendezvous.md#메시지-표) |
+| QUIC 종료 코드 | 기기 사이 0·1·4, 조정 연결 0~7 | [handshake v2](handshake.md#quic-종료-코드), [rendezvous](rendezvous.md#메시지-표) |
 | ed25519 SPKI 앞머리 | 12 B | RFC 8410, 아래 "인증" |
 | ed25519 PKCS#8 v1 앞머리, 키 길이 | 16 B, 32 B | RFC 8410 §7, RFC 8032 |
 | STUN 메시지 종류 | Binding 요청 0x0001, 성공 응답 0x0101, 종류 위 두 비트 0 | RFC 8489 §5·§6 |
@@ -470,14 +471,14 @@ quinn-proto와 rustls가 노출하지 않는 값이다. 바꿀 수 없으므로 
   - 세션 재개와 0-RTT는 끈다(위 "고정값"). 재개된 handshake는 CertificateVerify를 거치지 않기 때문이다.
   - handshake 뒤 quinn `Connection::peer_identity()`는 rustls의 인증서 목록(`Vec<CertificateDer>`)을 주고, raw public key일 때 그 하나가 SPKI다. 이것으로 `remote_device_id()`를 만든다.
 - dialer: 검증기가 상대 키가 요청한 기기 ID와 다르면 handshake를 실패시키고 `PeerIdentityMismatch`다. 서버 이름(SNI)은 고정값 `tasty-p2p`이고 검증에 쓰지 않는다.
-- acceptor: 검증기는 형식이 맞고 서명이 맞는 ed25519 raw public key면 받는다. 연결이 선 직후 그 기기 ID가 펀칭 세션의 상대인지([펀칭 절차](#펀칭-절차) 9, 다르면 `session_mismatch`)와 페어링 허용 목록에 있는지(없으면 `not_paired`)를 본다([handshake v2](handshake.md#quic-종료-코드)). `punch_offer` 확인이 이미 걸렀으므로 보통은 생기지 않는 경로다.
+- acceptor: 검증기는 형식이 맞고 서명이 맞는 ed25519 raw public key면 받는다. 연결이 선 직후 그 기기 ID가 펀칭 세션의 상대인지([펀칭 절차](#펀칭-절차) 9, 다르면 `session_mismatch`)와 페어링 허용 목록에 있거나 후보로 받을 수 있는지(아니면 `not_paired`)를 본다([handshake v2](handshake.md#quic-종료-코드)). `punch_offer` 확인이 이미 걸렀으므로 보통은 생기지 않는 경로다.
 - handshake v2와의 정리: 지금 [handshake v2](handshake.md#흐름-p2p-경로)의 P2P 흐름(토큰·nonce·서명 없음, 메시지 1의 `device_id`가 연결의 상대 기기 ID와 같은지만 봄, hello → ACK)을 그대로 쓴다. 기기 확인은 TLS가 한 번만 하고, handshake v2는 그 결과와 메시지 필드가 맞는지만 본다. 인스턴스 ID 비교, 역할, `caps`, bulk 자격은 handshake v2 몫으로 남는다.
 - 서버 인증: 기기는 서버의 raw public key를 설정에서 받은 값과 비교한다(키 고정). 서버는 기기의 raw public key로 기기 ID를 정한다. 자세한 것은 [rendezvous](rendezvous.md#기기-인증).
 - ALPN: 기기 사이 연결은 `tasty-net/2`, 서버 연결은 `tasty-rendezvous/1`이다. 기기 사이 ALPN 숫자는 handshake `proto`와 같이 움직인다([버전·호환](versioning.md)).
 
 ## endpoint와 런타임
 
-- `P2pEndpoint::bind(config)`가 tokio 런타임을 만들고 소켓을 연다. config: `enabled`, 기기 키, rendezvous 서버(주소와 서버 공개키), 페어링 허용 목록 저장소, `settings`([설정값](#설정값)). 켜져 있는데 서버를 주지 않으면 `bind`가 오류다.
+- `P2pEndpoint::bind(config)`가 tokio 런타임을 만들고 소켓을 연다. config: `enabled`, 기기 키, rendezvous 서버(주소와 서버 공개키), 페어링 허용 목록 저장소, 서버 접근 자격(선택), `settings`([설정값](#설정값)). 자격은 등록마다 `hello.credential`로 보내고, `P2pEndpoint::set_server_credential`로 바꾸면 다음 등록부터 쓴다. `Debug`와 로그에는 자격이 나오지 않는다. 켜져 있는데 서버를 주지 않으면 `bind`가 오류다.
 - 소유 런타임의 작업 스레드 수와 종료 대기 상한은 설정값이다(`runtime.worker_threads`·`runtime.shutdown_timeout`). 비동기 작업 안에서 블로킹 API를 부르면 `P2pError::InAsyncContext`다(`spawn_blocking` 안은 된다). `tokio::task::coop::unconstrained`로 감싼 작업은 가려내지 못해 거절되지 않고 그 워커를 막는다(한계는 [전송 추상화](transport.md#동기비동기-경계)).
 - endpoint는 마지막 clone과 그 endpoint의 마지막 `P2pConnection`·스트림이 모두 drop될 때, 또는 `close()`에서 끝난다(연결만 쥐고 endpoint를 놓아도 연결은 계속 쓸 수 있다). 끝날 때는 새 블로킹 호출을 받지 않고, 런타임 안에서 막힌 호출(`accept` 등)을 `P2pError::Closed`로 깨우고, QUIC을 `closed`로 닫고, 받지 않은 연결과 소켓을 놓은 뒤 `Off`가 된다(`Off`는 소켓 없음). `close()` 뒤의 블로킹 호출은 런타임에 들어가지 않고 `Closed`(스트림은 `ConnectionAborted`)다.
 - 동기 API와 소유 런타임의 관계(블로킹 호출, 소유 스레드에서의 종료·회수, 예산이 있는 비동기 작업 안에서 부르면 `InAsyncContext` 오류, 예산이 없는 `unconstrained` 작업 안에서는 워커를 막고 소유 런타임의 `runtime.worker_threads` = 1이면 교착할 수 있음)는 [전송 추상화](transport.md#동기비동기-경계)에 적힌 규칙을 이 크레이트가 자기 API에 지킨다. 어댑터는 그 위에 아무것도 더하지 않는다.
@@ -493,6 +494,7 @@ quinn-proto와 rustls가 노출하지 않는 값이다. 바꿀 수 없으므로 
 | `P2pEndpoint::connect(device_id)`·`accept()` → `P2pConnection` | `Transport`·`Listener` 구현, `AttemptCancel` 등록, 연결 공유 목록 |
 | `P2pCancel::attempt()`: `connect_with_cancel`이 그 신호로 시작한 시도의 번호(`P2pConnectionInfo::id`) | 연결 목록 항목이 펀칭 동안 자기 시도만 따른다. 같은 endpoint를 다른 transport나 직접 `connect`가 같이 써도 남의 시도를 따르지 않는다 |
 | `P2pEndpoint::accept_with_cancel(limit, &P2pCancel)`: 신호가 서면 `Ok(None)`으로 끝나고 그때 연결을 가져가지 않는다. 기한은 `accept_timeout`처럼 `TimedOut`이다 | 받는 쪽 리스너를 놓을 때 accept 스레드를 바로 깨워 join한다(`path.poll_interval`까지 기다리지 않는다) |
+| `P2pEndpoint::accept_pairing(limit)`·`accept_pairing_with_cancel`: 페어링 후보의 연결만 낸다. `accept`는 후보의 연결을 내지 않는다 | 쓰지 않는다. 소비자가 직접 받아 [승인 교환](pairing.md#승인-교환)을 돌린다 |
 | `in_async_context()`: 블로킹 호출이 맨 먼저 하는 비동기 작업 판정(위 "endpoint와 런타임")을 따로 부른다. 런타임에 들어가지 않고 아무것도 기다리지 않는다. 꺼낸 예산은 모두 되돌리고, 남은 예산이 없으면 더 묻지 않아 스케줄러에 waker를 남기지 않는다. `tokio_unstable` 런타임 메트릭을 켠 빌드에서는 작업 안의 판정 한 번이 `budget_forced_yield_count`를 하나 늘린다(tokio에 예산을 읽기만 하는 공개 호출이 없다) | 어댑터가 `tasty-net-p2p`를 부르기 전에 자기 블로킹 대기(받는 쪽 대기 큐 등)를 같은 판정으로 거절한다 |
 | `P2pConnection::open_bi()`·`accept_bi()` → `P2pStream`(동기 읽기·쓰기, 읽기·쓰기 시간 제한, `finish`, `reset`·`stop`, 막힌 호출 깨우기) | `RawChannel`로 감싸기, 프레임 읽기·쓰기, handshake v2 |
 | `P2pConnection::open_bi_with_cancel(limit, &P2pCancel)`: 상대가 스트림을 더 허용하지 않는 동안의 열기 대기를 기한(`TimedOut`)이나 신호(`ConnectionAborted`)로 끝낸다. 끝난 대기는 스트림을 열지 않는다 | 채널을 여는 시도의 `AttemptCancel`이 열기 대기를 끝낸다. 열기마다 따로 스레드를 두지 않는다 |
@@ -507,8 +509,22 @@ quinn-proto와 rustls가 노출하지 않는 값이다. 바꿀 수 없으므로 
 
 ## 페어링
 
-- 페어링은 양쪽 사람이 승인한다. 기기를 찾는 키는 기기 ID 하나이고, 주소는 저장하지 않는다(서버가 연결할 때마다 알려 준다). 그래서 페어링 메시지는 `PairingOffer{device_id, display_name}`, `PairingAccept{device_id, display_name}`이다. 이 레포는 형식과 허용 목록 검사를 준다. 메시지를 나르는 경로(이미 있는 attach 링크, 사용자가 복사하는 문자열 등)와 승인 화면은 tasty가 정한다.
-- 허용 목록은 두 곳에서 본다. `punch_offer`를 받을 때(없으면 거절, 주소를 내주지 않는다)와 QUIC 연결을 받은 직후(없으면 `not_paired`로 닫는다).
+초대의 형식, 승인 교환, 저장과 해제는 [페어링](pairing.md)이 정본이다. 이 크레이트는 누구의 연결을 받을지만 판정하고 페어링 메시지를 모른다. 처음 설계의 메시지 타입 둘(기기 ID와 표시 이름만 담던 제안과 수락)은 그 규약으로 바뀌어 없앴다.
+
+- 기기를 찾는 키는 기기 ID 하나이고, 주소는 저장하지 않는다(서버가 연결할 때마다 알려 준다).
+- 판정은 `PairingStore::admission(기기 ID)`이고 셋 중 하나다.
+
+| 입장 | 때 | 결과 |
+|---|---|---|
+| `Paired` | 허용 목록에 있다 | 받는다. 연결은 `accept()`로 나온다. 후보 입장이 열려 있어도 같으므로, 다시 페어링하려면 목록에서 먼저 지운다([승인 교환](pairing.md#승인-교환)) |
+| `Candidate` | 목록에 없고 소비자가 후보 입장을 열어 두었다(초대가 열려 있다) | 동시 후보가 `pairing.max_candidates`보다 적으면 받는다. 연결은 `accept_pairing()`으로만 나온다. 상한이면 `Denied`와 같다 |
+| `Denied` | 그 밖 | 거절한다 |
+
+- 판정은 두 곳에서 한다. `punch_offer`를 받을 때(`Denied`면 거절하고 주소를 내주지 않는다)와 QUIC 연결을 받은 직후(`Denied`면 `not_paired`로 닫는다). 어느 큐로 나올지는 뒤의 판정이 정한다.
+- 후보 하나는 `punch_offer`를 수락한 때부터 그 시도가 끝나거나 연결이 닫힐 때까지 상한에 센다.
+- 끝난 후보 연결은 `accept_pairing`으로 나오지 않고 큐에 남지 않는다. 큐에 넣을 때와 꺼낼 때 버리므로, 아무도 꺼내지 않아도 큐의 연결은 `pairing.max_candidates`를 넘지 않는다.
+- `PairingList`는 `set_candidates_open(bool)`로 후보 입장을 여닫는다. 닫아도 이미 선 후보 연결은 끊지 않는다. 그 연결은 승인 교환에서 거절되고 소비자가 닫는다.
+- 연결의 입장은 `P2pConnection::admission()`으로 읽는다. 거는 쪽의 연결은 언제나 `Paired`다(사용자가 고른 상대다).
 
 ## 펀칭 실험
 
