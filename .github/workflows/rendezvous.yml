@@ -3,25 +3,24 @@ name: rendezvous
 # Check of the rendezvous server settings example (rendezvous/rendezvous.toml):
 # the server built from this commit starts with it, the primary and the
 # alternate port answer STUN, and the settings query works. This is criterion
-# D5 (a) of docs/design/done-criteria.md. It runs on every push, not only on
-# changes under rendezvous/, so that each develop commit has a run to cite. The
+# D5 (a) of docs/design/done-criteria.md. It runs only on version tag
+# pushes and manual runs, not on branch pushes or pull requests. There is no
+# paths filter, so a tag that changes nothing under rendezvous/ runs it too. The
 # job is in docs/dev-guide/ci.md.
 
 on:
   push:
-    branches: [develop, release, main]
-  pull_request:
-    branches: [develop, release, main]
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# Same grouping as ci.yml: one group per branch and commit for pushes and
-# manual runs, one group per pull request with older runs cancelled.
+# Same grouping as ci.yml: one group per ref and commit, nothing running is
+# cancelled.
 concurrency:
-  group: rendezvous-${{ github.event_name == 'pull_request' && github.ref || format('{0}-{1}', github.ref, github.sha) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: rendezvous-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always

@@ -37,7 +37,8 @@ push 전에 아래 단계를 `scripts/check.sh`로 돌린다. 앞 단계가 실�
 | B.7 | `scripts/check.sh check` |
 | B.8 | `scripts/check.sh no-process-spawn` (Python 3이 PATH에 있어야 한다) |
 
-- 시험(`cargo test`)은 돌리지 않는다. 실제 `ssh`·포트를 쓰는 시험이 있어 환경에 따라 실패할 수 있다. 시험은 [CI](ci.md)가 세 OS에서 돌린다.
+- 시험(`cargo test`)은 돌리지 않는다. 실제 `ssh`·포트를 쓰는 시험이 있어 환경에 따라 실패할 수 있다. [CI](ci.md)는 버전 태그 push와 수동 실행에서만 세 OS로 시험을 돌린다. 개발 중에는 `bash scripts/check.sh test`로 직접 돌린다.
+- release 프로필로 빌드하는 단계가 없어 태그 push에서도 단계가 같다.
 - 검사 명령에는 git이 훅에 넘기는 저장소 변수(`git rev-parse --local-env-vars`)를 지우고 넘긴다.
 
 ### 로그
@@ -58,8 +59,8 @@ git config tasty-net.remoteCheck /path/to/remote-check
 - pre-commit A.2는 커밋 대상(인덱스)의 트리로 ref 없는 임시 커밋 객체를 만들어(부모는 HEAD, 첫 커밋이라 HEAD가 없으면 부모가 없다) 그 sha와 `fmt`를 넘긴다. 커밋마다 원격 호출이 한 번 는다(커밋 대상에 `.rs`가 있을 때만).
 - pre-push는 git이 stdin으로 주는 ref 줄의 local sha마다 한 번 부른다. 같은 sha는 한 번만, 지우는 push는 넘기지 않는다. 인자 없이 직접 실행하면 stdin을 읽지 않고 HEAD를 넘긴다.
 - 판정은 명령의 종료 코드로 한다. 0은 통과, 1은 실패다. 그 밖의 코드(연결 실패, 실행 못 함 등)는 판정 불가로 보고 커밋·push를 막는다.
-- 명령이 그 sha에서 단계를 실제로 돌리고 결과를 종료 코드로 돌려줄 책임은 설정한 사람에게 있다. 검사 없이 0을 돌려주면 그 단계는 검사되지 않는다. 보낸 커밋은 CI가 그대로 검사한다.
-- 판정과 인자 처리의 정본은 `scripts/lib/remote-check.sh`, 갈래별 동작은 `scripts/test-githooks.sh`(`scripts/check.sh shell`이 돌린다)다. 훅 시험은 CI의 Linux 잡(`repo-checks`)에서 돈다.
+- 명령이 그 sha에서 단계를 실제로 돌리고 결과를 종료 코드로 돌려줄 책임은 설정한 사람에게 있다. 검사 없이 0을 돌려주면 그 단계는 검사되지 않는다. 브랜치 push에서는 CI가 돌지 않아 훅이 유일한 자동 검사이고, 그 커밋을 CI가 검사하는 것은 버전 태그 push나 수동 실행 때다.
+- 판정과 인자 처리의 정본은 `scripts/lib/remote-check.sh`, 갈래별 동작은 `scripts/test-githooks.sh`(`scripts/check.sh shell`이 돌린다)다. 훅 시험은 로컬 pre-push의 B.2(`scripts/check.sh shell`)와 CI의 Linux 잡(`repo-checks`, 버전 태그 push와 수동 실행)에서 돈다.
 
 ## 알려진 한계
 
@@ -67,5 +68,5 @@ tasty 훅과 같은 동작이다.
 
 - pre-commit의 A.2(원격 검사를 설정하지 않았을 때)·A.3은 커밋 대상 파일 이름을 인덱스에서 가져오지만 검사는 작업 트리의 파일 내용으로 한다. 파일 일부만 스테이징하면 커밋될 내용이 아니라 작업 트리의 내용이 검사된다. 그래서 인덱스에 남은 오류를 놓치거나, 작업 트리에만 있는 오류로 커밋이 막힐 수 있다. 부분 스테이징을 했으면 커밋한 뒤 `bash scripts/check.sh fmt`·`bash scripts/check.sh shell`로 다시 본다.
 - A.3은 커밋 대상 경로 목록을 공백으로 나눠 넘긴다. 공백이 든 경로의 셸 파일은 제대로 검사되지 않는다. 셸 파일 이름에 공백을 쓰지 않는다.
-- 원격 검사를 설정하지 않은 pre-push와, 설정했을 때의 로컬 단계(B.2·B.5·B.8)는 git이 넘기는 push 대상 ref가 아니라 지금 checkout된 작업 트리를 검사한다. 체크아웃하지 않은 다른 브랜치를 push하거나, 커밋하지 않은 수정이 작업 트리에 있으면 실제로 보내는 커밋과 다른 내용이 검사된다. push할 브랜치를 checkout하고 작업 트리가 깨끗한 상태에서 push한다. 보낸 커밋 자체는 CI가 검사한다.
+- 원격 검사를 설정하지 않은 pre-push와, 설정했을 때의 로컬 단계(B.2·B.5·B.8)는 git이 넘기는 push 대상 ref가 아니라 지금 checkout된 작업 트리를 검사한다. 체크아웃하지 않은 다른 브랜치를 push하거나, 커밋하지 않은 수정이 작업 트리에 있으면 실제로 보내는 커밋과 다른 내용이 검사된다. push할 브랜치를 checkout하고 작업 트리가 깨끗한 상태에서 push한다. 브랜치 push에서는 CI가 돌지 않으므로 여기서 놓친 것은 버전 태그 push나 수동 실행 때에야 CI에서 드러난다.
 

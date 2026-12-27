@@ -17,11 +17,13 @@
 
 검사 명령은 `scripts/check.sh` 하나다. git 훅과 CI가 같은 단계를 부른다. 인자 없이 돌리면 전체 검사(`all`)이고, 단계 이름을 주면 그 단계만 돈다. 단계 목록과 단계별로 하는 일, `all`에 들지 않는 단계의 정본은 `bash scripts/check.sh help`다. `Cargo.lock`은 커밋한다. 의존을 해석하는 cargo 명령(clippy·test·check·tree·doc·metadata·deny·fetch)은 `--locked`로 돌린다. `cargo fmt`는 의존을 해석하지 않아 그 옵션이 없다.
 
+개발 중 빌드·검사는 debug 프로필로 한다. GitHub 검사 CI는 버전 태그(`v*`) push와 수동 실행에서만 돈다. 브랜치 push에서는 로컬 훅이 유일한 자동 검사이고, 훅은 시험을 돌리지 않는다([CI](docs/dev-guide/ci.md)).
+
 ## 버전·태그
 
 - 모든 크레이트가 workspace 버전 하나를 쓰고 crates.io에 올리지 않는다(`publish = false`).
 - 태그는 `v<semver>`이고 `main`의 버전 커밋에만 붙인다.
-- 태그는 버전 커밋과 한 번에 push하지 않는다. 버전 커밋을 먼저 push하고 그 커밋의 CI(모바일 cross check 포함)가 모두 success인 것을 본 뒤에 태그를 push한다(hotfix도 같다).
+- 태그는 버전 커밋과 한 번에 push하지 않는다. 버전 커밋을 먼저 push하고 그 커밋에서 수동 실행한 CI(`ci.yml`·`rendezvous.yml`, 모바일 cross check 포함)가 모두 success인 것을 본 뒤에 태그를 push한다(hotfix도 같다).
 - 규칙의 정본은 [버전·호환](docs/design/versioning.md)이다.
 
 ## Git 규칙

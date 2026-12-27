@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # push 전에 형식, 셸 자산, tasty 의존 없음, P2P 크레이트 격리, 숨은 동작값 없음, Clippy, workspace 컴파일을 검사한다.
-# 시험(cargo test)은 실제 ssh·포트를 쓰는 것이 있어 여기서 돌리지 않는다. CI가 세 OS에서 돌린다.
+# 시험(cargo test)은 실제 ssh·포트를 쓰는 것이 있어 여기서 돌리지 않는다. CI는 버전 태그 push와 수동 실행에서만 돌린다(docs/dev-guide/ci.md).
 # 설치: bash scripts/dev-setup.sh (core.hooksPath = .githooks)
 # 검사별 범위: docs/dev-guide/git-hooks.md
 set -e -o pipefail

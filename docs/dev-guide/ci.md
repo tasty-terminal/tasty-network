@@ -1,6 +1,12 @@
 # CI
 
-워크플로는 `.github/workflows/ci.yml`과 `.github/workflows/rendezvous.yml` 두 개다. 둘 다 `develop`·`release`·`main` push, 이 세 브랜치를 base로 한 PR, 수동 실행(`workflow_dispatch`)에서 돈다. `ci.yml`의 검사는 `scripts/check.sh`의 단계를, `rendezvous.yml`의 검사는 `rendezvous/check-config.sh`와 `rendezvous/container-check.sh --self-test`를 부르므로 로컬과 훅에서 같은 명령으로 다시 돌릴 수 있다.
+워크플로는 `.github/workflows/ci.yml`과 `.github/workflows/rendezvous.yml` 두 개다. 둘 다 버전 태그(`v*`) push와 수동 실행(`workflow_dispatch`)에서만 돈다. 브랜치 push와 PR에서는 돌지 않는다(사용자 결정 2026-12-27, 이유는 작업 속도). `ci.yml`의 검사는 `scripts/check.sh`의 단계를, `rendezvous.yml`의 검사는 `rendezvous/check-config.sh`와 `rendezvous/container-check.sh --self-test`를 부르므로 로컬과 훅에서 같은 명령으로 다시 돌릴 수 있다.
+
+개발 중에는 다음과 같다.
+
+- 브랜치 push에서 자동으로 도는 검사는 로컬 훅뿐이다([Git 훅](git-hooks.md)).
+- 훅은 시험을 돌리지 않는다. 시험과 훅에 없는 단계는 `bash scripts/check.sh <단계>`로 직접 돌리거나 이 워크플로를 수동 실행해 본다.
+- 빌드·검사는 debug 프로필로 한다.
 
 ## 잡
 
@@ -16,10 +22,9 @@
 | `rendezvous-check` (`rendezvous.yml`) | `ubuntu-latest` | `bash rendezvous/check-config.sh --self-test`, `bash rendezvous/check-config.sh`, `bash rendezvous/container-check.sh --self-test`(D5 (b) 검사의 판정 함수만. docker 없이 돈다) |
 
 - 러너는 GitHub 호스트 러너다([시험](../design/testing.md)). 잡마다 `timeout-minutes`가 있고 권한은 `contents: read`뿐이다.
-- `rendezvous.yml`은 `rendezvous/` 밖만 바뀐 커밋에서도 돈다. `develop`의 어느 커밋이든 D5 (a)의 실행 ID를 남기기 위해서다. 아래 concurrency 규칙은 두 워크플로가 같고 그룹 이름의 앞머리(`ci-`·`rendezvous-`)만 다르다.
+- `rendezvous.yml`에는 paths 필터가 없어 `rendezvous/` 밖만 바뀐 태그에서도 돈다. `develop` 커밋의 D5 (a) 실행 ID는 그 커밋에서 수동 실행해 만든다. 아래 concurrency 규칙은 두 워크플로가 같고 그룹 이름의 앞머리(`ci-`·`rendezvous-`)만 다르다.
 - `rendezvous-check`는 서버를 이미지가 아니라 그 커밋에서 빌드한 실행 파일로 띄운다(`cargo build --locked -p tasty-net-rendezvous --bin tasty-rendezvous --example stun_probe`). D5 (a)가 보는 것(예시 설정으로 뜸, 주·보조 포트의 STUN 응답, 설정값 조회)은 이미지 안과 같은 실행 파일의 동작이고, 이미지 빌드는 러너에서 몇 분을 더 쓴다. STUN 응답은 이 레포의 STUN 코덱을 쓰는 `stun_probe` 예제로 보므로 외부 STUN 클라이언트가 없다. 이미지로 띄운 서버는 CI가 아니라 원격 빌드 환경의 `rendezvous/container-check.sh`(D5 (b))가 본다. 그 스크립트는 `CONTAINER_CHECK_IMAGE`를 주지 않으면 실행마다 이미지를 빌드한다.
-- push와 수동 실행은 브랜치와 커밋마다 다른 concurrency 그룹을 쓴다. 그래서 서로 다른 커밋의 push는 각자 실행이 남는다. 같은 ref·같은 커밋의 push와 수동 실행은 그룹을 함께 쓰므로, 그 그룹에서 대기 중인 앞 실행은 같은 ref·커밋의 새 요청에 밀려 취소될 수 있다.
-- PR은 PR마다 그룹 하나를 쓰고, 새 커밋이 오면 앞 커밋의 실행을 취소한다.
+- concurrency 그룹은 ref와 커밋마다 하나이고, 도는 실행을 취소하지 않는다. 같은 커밋이라도 브랜치에서 수동 실행한 것과 태그 push 실행은 ref가 달라 둘 다 남는다. 같은 ref·같은 커밋의 실행은 그룹을 함께 쓰므로, 그 그룹에서 대기 중인 앞 실행은 새 요청에 밀려 취소될 수 있다.
 - Windows 잡은 Git Bash(`shell: bash`)로 돈다.
 
 ## SSH 없는 transport
@@ -112,6 +117,7 @@ bash check-mobile-deps.sh --manifest-path <앱 작업 공간>/Cargo.toml --app \
 
 ## 동작 수준 기준과의 관계
 
+- 판정 sha의 실행은 그 커밋에서 수동 실행한 것이거나 태그 push 실행이다.
 - D1(세 OS CI)은 이 워크플로 실행 하나의 `fmt` 잡과 `clippy-test` 세 잡의 결론으로 본다. P2P 예제 두 프로세스 부분은 `clippy-test` 세 잡의 `p2p example pair` 단계 결론으로 본다. 이 단계는 서버 실행 파일과 `p2p_peer` 예제를 빌드해 루프백에 서버 하나와 예제 두 개를 띄우고, echo와 세 프로세스의 종료를 확인한다.
 - D2(SSH 정방향 attach)는 `clippy-test` 세 잡의 시험 단계 로그에서 `ssh_attach` 시험마다의 `test <이름> ... ok` 줄과 `[ssh_attach] sshd=` 줄로 본다.
 - D3(SSH 역할 반전 attach)는 같은 로그에서 `ssh_reverse_attach` 시험마다의 `test <이름> ... ok` 줄과 `[ssh_reverse_attach] sshd=` 줄로 본다.

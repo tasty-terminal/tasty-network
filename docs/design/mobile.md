@@ -454,7 +454,7 @@ D11(모바일 target 빌드 검사)을 [동작 수준 기준](done-criteria.md)�
 
 | 항목 | 상태 |
 |---|---|
-| hotfix 태그의 판정 순서 | hotfix를 포함한 모든 태그는 버전 커밋을 먼저 push하고 그 커밋의 CI(모바일 cross check 포함)가 모두 success인 것을 본 뒤에 태그를 push한다. 버전 커밋과 태그를 한 번에 push하지 않는다. hotfix는 태그 없이 `main`에 push한 버전 커밋의 CI로 판정한다([버전·호환](versioning.md#태그와-브랜치)) |
+| hotfix 태그의 판정 순서 | hotfix를 포함한 모든 태그는 버전 커밋을 먼저 push하고 그 커밋에서 수동 실행한 CI(`ci.yml`·`rendezvous.yml`, 모바일 cross check 포함)가 모두 success인 것을 본 뒤에 태그를 push한다. 버전 커밋과 태그를 한 번에 push하지 않는다. hotfix는 태그 없이 `main`에 push한 버전 커밋에서 수동 실행한 CI로 판정한다([버전·호환](versioning.md#태그와-브랜치)) |
 | tasty 전환 뒤 태그의 모바일 조건 | 그 순서가 모든 태그에 적용되므로 tasty 전환 태그 뒤의 태그도 그 커밋의 모바일 cross check가 success여야 한다 |
 | FFI의 요청 클라이언트와 오류 | 정했다(1단계). 객체 `RequestChannel`(`call`·`caps`·`has_cap`·`peer`·`finish`), `params`와 결과는 JSON 문자열, `Remote`는 `error_json`(JSON 문자열), attach 링크 쪽 `caps`도 낸다(`AttachLink::peer`·`has_cap`), `PeerTooOld`는 `HandshakeFailure::PeerTooOld { evidence }`. `TargetMismatch`는 SSH 경로와 함께 들어왔다(위 "바인딩 API (2단계, SSH)") |
 | Kotlin 패키지 이름의 값 | 정했다(1단계). `uniffi.tasty_net`. 생성 검사가 두 네임스페이스의 Kotlin이 모두 입력 라이브러리(시험 cdylib) 이름을 싣는지 본다 |

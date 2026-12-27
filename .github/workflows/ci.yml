@@ -4,25 +4,25 @@ name: CI
 # repository checks. Every check goes through scripts/check.sh, so CI, the git
 # hooks, and local runs use the same commands. Jobs are listed in
 # docs/dev-guide/ci.md.
+#
+# Runs only on version tag pushes and manual runs, not on branch pushes or pull
+# requests.
 
 on:
   push:
-    branches: [develop, release, main]
-  pull_request:
-    branches: [develop, release, main]
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# Pushes and manual runs get one group per branch and commit, so pushes of
-# different commits each keep their own run. A push and a manual run of the same
+# One group per ref and commit. A manual run on a branch and the tag run of the
+# same commit have different refs, so each keeps its own run. Runs of the same
 # ref and commit share a group: a run that is still waiting there can be
-# cancelled by a newer request for the same ref and commit. Pull requests share
-# one group per pull request, and a new commit cancels the run of the older one.
+# cancelled by a newer request for the same ref and commit.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || format('{0}-{1}', github.ref, github.sha) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always

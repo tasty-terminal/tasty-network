@@ -15,6 +15,8 @@ workflow 파일:
 | `.github/workflows/ci.yml` | fmt(한 OS), clippy·test(세 OS 매트릭스, `fail-fast: false`), SSH·P2P 통합 시험 준비 단계, P2P 크레이트 단독 시험·격리 검사, 설정값 정적 검사, 모바일 target cross check(Android·iOS) |
 | `.github/workflows/rendezvous.yml` | rendezvous 서버 설정 검사와 STUN 응답 확인(Linux) |
 
+두 워크플로는 버전 태그 push와 수동 실행에서만 돈다([CI](../dev-guide/ci.md)).
+
 CI 밖에서 돌리는 시험(같은 망의 실제 서버 확인, 무거운 반복 측정)은 프로젝트의 원격 빌드 환경에서 한다. 그 환경의 위치는 이 레포에 적지 않는다. 결과는 같은 sha 기준으로 [동작 수준 기준](done-criteria.md)의 증거 표에 옮긴다.
 
 ## SSH 통합 시험의 sshd

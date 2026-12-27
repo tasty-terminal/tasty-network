@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 커밋 전에 merge 커밋, 코드 형식, 셸 자산을 검사한다. 무거운 검사는 pre-push와 CI가 한다.
+# 커밋 전에 merge 커밋, 코드 형식, 셸 자산을 검사한다. 무거운 검사는 pre-push가 하고, CI는 버전 태그 push와 수동 실행 때 돈다.
 # 설치: bash scripts/dev-setup.sh (core.hooksPath = .githooks)
 # 검사별 범위: docs/dev-guide/git-hooks.md
 
