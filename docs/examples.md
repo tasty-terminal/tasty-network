@@ -1,6 +1,6 @@
 # 예제
 
-`crates/tasty-net-demo`의 예제 바이너리로 두 프로세스 사이의 SSH 정방향 attach(연결·끊기·재연결), 역할 반전 attach, transport 위 P2P 링크를 손으로 돌려 보고, 같은 흐름을 자동으로 확인하는 통합 시험을 돌리는 방법이다. 크레이트의 자리와 바이너리 이름은 [크레이트 구성](design/crates.md)이 정본이다.
+`crates/tasty-net-demo`의 예제 바이너리로 두 프로세스 사이의 SSH 정방향 attach(연결·끊기·재연결), 역할 반전 attach, transport 위 P2P 링크를 손으로 돌려 보고, 같은 흐름을 자동으로 확인하는 통합 시험을 돌리는 방법이다. Android QR 페어링 실험의 PC 쪽(`scripts/pairing-host.py`)도 다룬다. 크레이트의 자리와 바이너리 이름은 [크레이트 구성](design/crates.md)이 정본이다.
 
 ## 바이너리
 
@@ -110,6 +110,58 @@ quit
 
 - B의 `--peer`에서 A를 빼면 B가 서버의 제안을 거절하고, A는 `dialer declined ...`를 찍고 종료 코드 3으로 끝난다. B는 `listener attempt-closed id=... cause=not_paired`를 찍는다.
 - 연결 목록의 P2P 항목은 `via=rendezvous`이고 소개한 서버의 주소·공개키(`via_server`, `via_server_key`), 성공한 상대 후보 종류(`via_candidate`), `tasty-net-p2p`의 연결 번호(`p2p_id`), `udp` 구간(`local_bind`·`local_ip`·`local_reflexive` ↔ 상대 주소)을 싣는다. A(QUIC 클라이언트)의 `local_ip`는 늘 `unknown`이다([전송 추상화](design/transport.md) "연결 목록").
+
+## Android QR 페어링 실험 (PC 쪽)
+
+`scripts/pairing-host.py`는 QR 초대로 휴대폰 하나를 승인한 뒤, 그 휴대폰만 받는 rendezvous 서버와 `p2p-link --listen`을 PC에 띄운다. 상대는 tasty-android의 debug 런처 "Tasty P2P Lab"이고, 휴대폰 쪽 동작은 tasty-android의 문서가 정본이다. 터미널·셸·workspace는 열지 않는다.
+
+필요한 것:
+
+- Linux, Python 3.10 이상, `-addext`를 받는 OpenSSL(1.1.1 이상), Python 패키지 `qrcode[pil]`
+- 휴대폰이 닿는 PC의 사설 IPv4 주소(`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`). 마지막 자리가 0이나 255인 주소는 쓸 수 없다
+- 새 휴대폰을 승인할 대화형 터미널. stdin이 파이프나 파일이면 초대를 시작하지 않고 끝난다. `--resume`은 승인을 묻지 않으므로 터미널이 없어도 된다
+- 연속한 UDP 포트 둘(기본 43478·43479, `--port`로 첫 포트를 바꾼다)
+- 방화벽에서 위 UDP 포트와 승인용 임시 TCP 포트로 오는 연결 허용. TCP 포트는 초대마다 OS가 고르고 QR에 들어 있다
+
+레포 루트에서 돌린다. 바이너리가 `target/debug`에 없으면 `--bin <폴더>`를 준다.
+
+```bash
+cargo build -p tasty-net-demo --bin p2p-link --locked
+cargo build -p tasty-net-rendezvous --bin tasty-rendezvous --locked
+python3 -m venv "$HOME/.venvs/tasty-qr"
+"$HOME/.venvs/tasty-qr/bin/pip" install 'qrcode[pil]'
+
+LAN_IP=192.168.0.10   # 이 PC의 사설 IPv4 주소
+"$HOME/.venvs/tasty-qr/bin/python" scripts/pairing-host.py "$LAN_IP" --state "$HOME/.local/state/tasty-qr"
+# PC <PC 기기 ID 앞 12자> - Scan within 300s: <state 폴더>/invite-.../invitation.png
+# Compare this device number on Android: <휴대폰 기기 ID 앞 12자>
+# Type yes to approve, anything else to reject.
+```
+
+1. 찍힌 경로의 PNG를 PC에서 열어 휴대폰으로 스캔하고, 휴대폰에 나온 PC ID 앞 12자가 PC 터미널의 `PC <12자>` 줄과 같은지 본다. 스캔하는 것만으로는 PC에 아무것도 보내지 않는다.
+2. 같으면 휴대폰에서 페어링을 요청한다(Tasty P2P Lab 화면의 "PC에 페어링 요청"). 그때 휴대폰이 승인용 TCP 포트로 `pair-v1` 줄을 보내고, PC 터미널에 `Compare this device number on Android: ...` 줄이 나온다. 요청하지 않으면 그 줄은 나오지 않고 초대가 5분 뒤 만료된다.
+3. PC 터미널에 나온 휴대폰 ID 앞 12자와 휴대폰 화면의 이 기기 번호 앞 12자를 비교하고, 같으면 PC 터미널에 `yes`를 친다. 다른 답은 거절이고 프로그램이 끝난다. 번호가 나오기 전에 친 입력은 버린다.
+4. 승인하면 서버와 `p2p-link`가 뜨고 `listener ...` 줄이 나온다. Ctrl+C로 끝낸다.
+
+초대는 5분 동안 유효하다. QR에는 임시 자격(ticket)이 들어 있으므로 남에게 보이지 않는다.
+
+`--resume`을 주면 초대 없이 마지막으로 승인한 휴대폰을 쓴다. 주소와 포트는 저장하지 않으므로 처음과 같은 주소·`--port`·`--state`를 다시 준다. 휴대폰은 하나만 받으며, 새로 승인하면 이전 휴대폰을 대신한다.
+
+초대와 승인:
+
+- QR의 글은 `|`로 나눈 아홉 필드다: `tasty-pair-v1`, PC 주소, 서버의 UDP 포트, 서버 공개키, PC 기기 ID, 승인용 TCP 포트, 만료 시각(Unix 초), ticket(16진수 64자), 승인용 TLS 인증서(DER의 URL-safe Base64).
+- 승인용 TCP 포트는 초대마다 새로 만든 자체 서명 인증서로 TLS를 연다. 휴대폰이 `pair-v1 <ticket> <휴대폰 기기 ID>` 한 줄(LF로 끝남)을 보내면 PC가 `Y`(승인)나 `N`(거절) 한 바이트로 답한다. 맞는 ticket은 승인이든 거절이든 한 번만 쓰인다. ticket이 틀리거나 형식이 다르면 답 없이 닫고 만료까지 계속 기다린다. 휴대폰 ID가 PC나 서버의 ID와 같으면 묻지 않고 거절한다.
+- 이 승인은 rendezvous 프로토콜과 따로 돌고, rendezvous 프로토콜은 바뀌지 않는다.
+
+`--state` 폴더는 소유자만 읽는 폴더(0700)여야 하고 checkout 밖에 둔다. 없으면 만든다. 같은 `--state`로는 한 번에 한 실행만 돈다.
+
+| 파일 | 내용 |
+|---|---|
+| `server/`, `pc/` | rendezvous 서버 키와 PC 기기 키(비밀) |
+| `approved` | 마지막으로 승인한 휴대폰의 기기 ID |
+| `allow` | 서버의 허용 목록. PC와 휴대폰의 기기 ID 두 줄 |
+| `rendezvous.toml` | 서버 설정. 실행할 때마다 다시 쓴다 |
+| `invite-*/` | 초대 중에만 있는 폴더. 승인용 TLS 키는 읽은 직후 지우고, QR PNG는 초대가 끝나면 폴더째 지운다. 강제 종료(SIGKILL)로 남은 폴더는 같은 `--state`로 다시 돌릴 때 지운다 |
 
 ## 통합 시험
 
