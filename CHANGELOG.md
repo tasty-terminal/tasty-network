@@ -13,6 +13,8 @@ All crates share one workspace version and are not published to crates.io. Consu
 ### API
 
 - The embedded SSH backend supports interactive shells through `SshConnector::shell` and `ExecStdinHandle::resize`. UniFFI exposes `TastyNet::ssh_shell` and `ExecChannel::resize_pty`. Regenerate the mobile bindings when updating.
+- `tasty-net-ssh` writes files and manages names over SFTP, with either backend ([SSH backends](docs/design/ssh-backends.md#공개-api-tasty-net-ssh)). `SftpClient::write` replaces a file in one step through a temporary name and `posix-rename@openssh.com`, and `SftpClient::upload` streams a new file from a `Read` with progress. Both take a deadline and a cancel, and their `SftpWriteError` tells whether the final rename was not sent, refused, or left without an answer (then look at the remote file again). `read_stamped` and `read_at_stamped` give the stamp that `SftpWriteOptions::if_unchanged` checks. `create_file`, `create_dir`, `rename`, `remove_file` and `remove_dir` are new too. `tasty-net-ffi` does not expose these yet.
+- `SftpError` (`#[non_exhaustive]`) has the new variants `TimedOut`, `AlreadyExists`, `DirNotEmpty`, `NoSpace`, `Unsupported` and `Changed`. Only the new calls return them: the reading calls give the same errors as before.
 
 ## v0.3.1
 

@@ -97,6 +97,8 @@ struct Stream {
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// `sftp.max_concurrent_reads` of these tests (its default).
 const CONCURRENT_READS: usize = 16;
+/// `sftp.max_concurrent_writes` of these tests (its default).
+const CONCURRENT_WRITES: usize = 16;
 
 /// A stream whose writes go `chunk` bytes at a time.
 fn stream(chunk: usize) -> Stream {
@@ -113,6 +115,7 @@ fn stream_with(chunk: usize, request_timeout: Duration) -> Stream {
         max_packet: MAX_PACKET,
         request_timeout,
         max_concurrent_reads: CONCURRENT_READS,
+        max_concurrent_writes: CONCURRENT_WRITES,
     };
     stream_to(Box::pin(outgoing), limits, written)
 }
@@ -321,11 +324,12 @@ fn an_answer_to_no_read_goes_on() {
 
 /// Requests whose answers never come (a server that drops them, or answers only some, while
 /// the client gives up and asks again) count until their answers come, however long; one past
-/// [`ASKED_PER_CONCURRENT_READ`] times `sftp.max_concurrent_reads` ends the stream, and the
-/// stream's writes and reads end with it. Requests that were answered do not count.
+/// [`ASKED_PER_CONCURRENT_READ`] times `sftp.max_concurrent_reads` and
+/// `sftp.max_concurrent_writes` more ends the stream, and the stream's writes and reads end
+/// with it. Requests that were answered do not count.
 #[test]
 fn the_requests_waiting_are_bounded_and_one_past_them_ends_the_stream() {
-    let most = ASKED_PER_CONCURRENT_READ * CONCURRENT_READS;
+    let most = ASKED_PER_CONCURRENT_READ * CONCURRENT_READS + CONCURRENT_WRITES;
     let mut s = stream_with(usize::MAX, Duration::from_millis(50));
     versioned(&mut s);
     for id in 1..=u32::try_from(most).unwrap() {
@@ -425,6 +429,233 @@ fn a_status_code_russh_sftp_does_not_know_is_kept_for_its_request() {
     assert_eq!(s.state.status_code(1), None, "taken once");
     assert_eq!(s.state.status_code(2), None);
     assert_eq!(s.state.status_code(3), Some(9));
+}
+
+/// Of the refused WRITEs of the write that runs, the code of the one that went out first is
+/// kept, one russh-sftp knows or not, whatever order the answers and the request ids are in;
+/// the refusals of other requests, of the write before and an accepted WRITE are not.
+#[test]
+fn the_code_of_the_first_refused_write_is_kept_for_the_write() {
+    let mut s = stream(usize::MAX);
+    versioned(&mut s);
+    let answer = |s: &mut Stream, id: u32, code: u32| {
+        let mut body = id.to_be_bytes().to_vec();
+        body.extend_from_slice(&code.to_be_bytes());
+        body.extend_from_slice(&[0; 8]);
+        let answer = packet(SSH_FXP_STATUS, &body);
+        s.feed.data(&answer).unwrap();
+        assert_eq!(take(&mut s.link, answer.len()), answer);
+    };
+    let piece = |id: u32| {
+        let mut body = id.to_be_bytes().to_vec();
+        body.extend_from_slice(&1u32.to_be_bytes());
+        body.push(b'h');
+        body.extend_from_slice(&0u64.to_be_bytes());
+        body.extend_from_slice(&2u32.to_be_bytes());
+        body.extend_from_slice(b"ab");
+        packet(SSH_FXP_WRITE, &body)
+    };
+    s.state.start_writing("/t");
+    write(&mut s.link, &stat(1));
+    write(&mut s.link, &piece(2));
+    answer(&mut s, 1, 3);
+    answer(&mut s, 2, 0);
+    assert_eq!(s.state.take_write_refusal(), None);
+    // The first of the two went out before the ids start again, and is answered last.
+    for (first, second) in [(3, 4), (u32::MAX, 0)] {
+        for answers in [[(first, 14), (second, 3)], [(second, 3), (first, 14)]] {
+            s.state.start_writing("/t");
+            write(&mut s.link, &piece(first));
+            write(&mut s.link, &piece(second));
+            for (id, code) in answers {
+                answer(&mut s, id, code);
+            }
+            assert_eq!(s.state.take_write_refusal(), Some(14), "{answers:?}");
+            assert_eq!(s.state.take_write_refusal(), None, "taken once");
+        }
+    }
+    // Of the write before: refused before the next one starts, and after.
+    write(&mut s.link, &piece(5));
+    write(&mut s.link, &piece(6));
+    answer(&mut s, 5, 4);
+    s.state.start_writing("/t");
+    assert_eq!(s.state.take_write_refusal(), None);
+    answer(&mut s, 6, 4);
+    assert_eq!(s.state.take_write_refusal(), None);
+    // It does not take the place of the next one's own either.
+    write(&mut s.link, &piece(7));
+    s.state.start_writing("/t");
+    write(&mut s.link, &piece(8));
+    answer(&mut s, 7, 14);
+    answer(&mut s, 8, 3);
+    assert_eq!(s.state.take_write_refusal(), Some(3));
+}
+
+/// A packet of `kind` with an id and one string, and `more` after it: an OPEN, a CLOSE, a HANDLE.
+fn with_string(kind: u8, id: u32, string: &[u8], more: &[u8]) -> Vec<u8> {
+    let mut body = id.to_be_bytes().to_vec();
+    body.extend_from_slice(&u32::try_from(string.len()).unwrap().to_be_bytes());
+    body.extend_from_slice(string);
+    body.extend_from_slice(more);
+    packet(kind, &body)
+}
+
+fn open(id: u32, name: &str) -> Vec<u8> {
+    // The flags, and no attributes.
+    with_string(SSH_FXP_OPEN, id, name.as_bytes(), &[0; 8])
+}
+
+fn close(id: u32, handle: &[u8]) -> Vec<u8> {
+    with_string(SSH_FXP_CLOSE, id, handle, &[])
+}
+
+/// The server answers with `answer`, `piece` bytes at a time, and russh-sftp reads it as it was.
+fn answered(s: &mut Stream, answer: &[u8], piece: usize) {
+    for piece in answer.chunks(piece) {
+        s.feed.data(piece).unwrap();
+    }
+    assert_eq!(take(&mut s.link, answer.len()), answer);
+}
+
+fn gives_handle(s: &mut Stream, id: u32, handle: &[u8]) {
+    answered(s, &with_string(SSH_FXP_HANDLE, id, handle, &[]), usize::MAX);
+}
+
+fn gives_status(s: &mut Stream, id: u32, code: u32) {
+    let mut body = id.to_be_bytes().to_vec();
+    body.extend_from_slice(&code.to_be_bytes());
+    body.extend_from_slice(&[0; 8]);
+    answered(s, &packet(SSH_FXP_STATUS, &body), usize::MAX);
+}
+
+/// The code of the refused CLOSE of the temporary file is kept once, however the requests and
+/// the answers are cut into pieces; an accepted CLOSE leaves none.
+#[test]
+fn the_code_of_the_refused_close_of_the_temporary_file_is_kept() {
+    for piece in [1, 7, usize::MAX] {
+        let mut s = stream(piece);
+        versioned(&mut s);
+        for (code, kept) in [(3, Some(3)), (31, Some(31)), (0, None)] {
+            s.state.start_writing("/d/t");
+            write(&mut s.link, &open(1, "/d/t"));
+            answered(
+                &mut s,
+                &with_string(SSH_FXP_HANDLE, 1, b"\x00\xffh", &[]),
+                piece,
+            );
+            write(&mut s.link, &close(2, b"\x00\xffh"));
+            gives_status(&mut s, 2, code);
+            assert_eq!(s.state.take_close_refusal(), kept, "{piece} {code}");
+            assert_eq!(s.state.take_close_refusal(), None, "taken once");
+            assert_eq!(s.state.take_write_refusal(), None);
+        }
+    }
+    // The longest handle of the protocol is kept, and one past it is not.
+    for (length, kept) in [(HANDLE_MAX, Some(3)), (HANDLE_MAX + 1, None)] {
+        let mut s = stream(usize::MAX);
+        versioned(&mut s);
+        let handle = vec![7; length];
+        s.state.start_writing("/d/t");
+        write(&mut s.link, &open(1, "/d/t"));
+        gives_handle(&mut s, 1, &handle);
+        write(&mut s.link, &close(2, &handle));
+        gives_status(&mut s, 2, 3);
+        assert_eq!(s.state.take_close_refusal(), kept, "{length}");
+    }
+}
+
+/// The refused CLOSE of another file is not the write's: a file with another name, the handle
+/// of the temporary file given again after its CLOSE, and the temporary file of a write before.
+#[test]
+fn the_refused_close_of_another_file_is_not_kept_for_the_write() {
+    let mut s = stream(usize::MAX);
+    versioned(&mut s);
+    s.state.start_writing("/d/t");
+    write(&mut s.link, &open(1, "/d/other"));
+    write(&mut s.link, &open(2, "/d/t"));
+    gives_handle(&mut s, 2, b"mine");
+    gives_handle(&mut s, 1, b"other");
+    write(&mut s.link, &close(3, b"other"));
+    gives_status(&mut s, 3, 3);
+    assert_eq!(s.state.take_close_refusal(), None);
+    // The temporary file opened again by its name (a reader that listed it) is another file.
+    write(&mut s.link, &open(4, "/d/t"));
+    gives_handle(&mut s, 4, b"again");
+    write(&mut s.link, &close(5, b"again"));
+    gives_status(&mut s, 5, 3);
+    assert_eq!(s.state.take_close_refusal(), None);
+    write(&mut s.link, &close(6, b"mine"));
+    gives_status(&mut s, 6, 0);
+    write(&mut s.link, &open(7, "/d/other"));
+    gives_handle(&mut s, 7, b"mine");
+    write(&mut s.link, &close(8, b"mine"));
+    gives_status(&mut s, 8, 3);
+    assert_eq!(s.state.take_close_refusal(), None);
+
+    // The HANDLE of the write before comes once the next one runs.
+    s.state.start_writing("/d/before");
+    write(&mut s.link, &open(9, "/d/before"));
+    s.state.start_writing("/d/next");
+    gives_handle(&mut s, 9, b"before");
+    write(&mut s.link, &close(10, b"before"));
+    gives_status(&mut s, 10, 3);
+    assert_eq!(s.state.take_close_refusal(), None);
+    // Its refusal comes before the next one starts, and after.
+    for late in [false, true] {
+        s.state.start_writing("/d/before");
+        write(&mut s.link, &open(11, "/d/before"));
+        gives_handle(&mut s, 11, b"before");
+        write(&mut s.link, &close(12, b"before"));
+        if late {
+            s.state.start_writing("/d/next");
+            gives_status(&mut s, 12, 3);
+        } else {
+            gives_status(&mut s, 12, 3);
+            s.state.start_writing("/d/next");
+        }
+        assert_eq!(s.state.take_close_refusal(), None, "{late}");
+    }
+}
+
+/// The extensions of the version are there once russh-sftp read it, although it came byte by
+/// byte; a version that is not well formed tells none, and goes on to russh-sftp as it came.
+#[test]
+fn the_extensions_of_the_version_are_kept_however_it_comes() {
+    let text = |body: &mut Vec<u8>, text: &str| {
+        body.extend_from_slice(&u32::try_from(text.len()).unwrap().to_be_bytes());
+        body.extend_from_slice(text.as_bytes());
+    };
+    let mut body = 3u32.to_be_bytes().to_vec();
+    for told in ["posix-rename@openssh.com", "1", "statvfs@openssh.com", "2"] {
+        text(&mut body, told);
+    }
+    let version = packet(SSH_FXP_VERSION, &body);
+    for piece in [1, 7, version.len()] {
+        let mut s = stream(usize::MAX);
+        write(&mut s.link, &init());
+        for piece in version.chunks(piece) {
+            s.feed.data(piece).unwrap();
+        }
+        // An answer right behind it is not taken for a part of it.
+        s.feed.data(&status(1)).unwrap();
+        assert_eq!(take(&mut s.link, version.len()), version);
+        assert!(s.state.has_extension("posix-rename@openssh.com", "1"));
+        assert!(s.state.has_extension("statvfs@openssh.com", "2"));
+        assert!(!s.state.has_extension("statvfs@openssh.com", "1"));
+        assert!(!s.state.has_extension("fsync@openssh.com", "1"));
+    }
+    // The last string is longer than what is left of the packet.
+    let mut body = 3u32.to_be_bytes().to_vec();
+    text(&mut body, "posix-rename@openssh.com");
+    text(&mut body, "1");
+    body.extend_from_slice(&[0, 0, 0, 9, b'x']);
+    let broken = packet(SSH_FXP_VERSION, &body);
+    let mut s = stream(usize::MAX);
+    write(&mut s.link, &init());
+    s.feed.data(&broken).unwrap();
+    assert_eq!(take(&mut s.link, broken.len()), broken);
+    assert!(!s.state.has_extension("posix-rename@openssh.com", "1"));
+    assert_eq!(s.state.settled(None), None);
 }
 
 /// On a stream that began with a version, a packet head longer than `sftp.max_packet` ends the
@@ -581,6 +812,7 @@ fn limits(request_timeout: Duration) -> LinkLimits {
         max_packet: MAX_PACKET,
         request_timeout,
         max_concurrent_reads: CONCURRENT_READS,
+        max_concurrent_writes: CONCURRENT_WRITES,
     }
 }
 

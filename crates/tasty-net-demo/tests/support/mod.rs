@@ -11,6 +11,8 @@ pub mod process;
 pub mod rendezvous;
 pub mod russh_server;
 pub mod scene;
+#[cfg(feature = "embedded-ssh")]
+pub mod sftp;
 pub mod sshd;
 pub mod table;
 

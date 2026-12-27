@@ -11,7 +11,8 @@
 //!   A request counts until its answer comes, however late (russh-sftp keeps the reads ahead of
 //!   an open file with no timer running while the file is not read, and takes their answers
 //!   when it reads again). The requests waiting are at most [`ASKED_PER_CONCURRENT_READ`] times
-//!   `sftp.max_concurrent_reads`: a request past them ends the stream
+//!   `sftp.max_concurrent_reads`, and `sftp.max_concurrent_writes` more for the one file that is
+//!   written at a time: a request past them ends the stream
 //!   ([`LinkEnd::OutOfBounds`]), so a server that never answers (and a client that gives up and
 //!   asks again) does not pile them up.
 //!   A backend never waits for room: past the bound the server sent what nothing asked for, and
@@ -43,6 +44,15 @@
 //!   ends, and with it the stream and what it holds.
 //! - A status code past those russh-sftp knows is kept for the call that gets the status
 //!   ([`LinkState::status_code`]): russh-sftp reads it as `SSH_FX_FAILURE`.
+//! - The code of a refused WRITE is kept for the write that runs ([`LinkState::write_refused`]),
+//!   as russh-sftp hands its failure on as text: only of that write's own WRITEs, and of those
+//!   the one that went out first, whatever order the answers come in.
+//! - The code of a refused CLOSE of the file being written is kept for that write too
+//!   ([`LinkState::close_refused`]), for the same reason. The file is told by its handle: the
+//!   answer to the OPEN of the write's temporary name gives it, and the CLOSE that carries it is
+//!   the write's. The CLOSE of any other file is not looked at.
+//! - The extensions `SSH_FXP_VERSION` tells are kept ([`LinkState::has_extension`]): russh-sftp
+//!   does not show them.
 
 use std::collections::HashMap;
 use std::io;
@@ -54,17 +64,23 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 
-use super::{LinkEnd, LinkState};
+use super::{LinkEnd, LinkState, WriteAsked};
 use crate::settings::SshSettings;
 
 /// The packet types this side looks at (the SFTP version 3 draft, the one russh-sftp speaks).
 const SSH_FXP_INIT: u8 = 1;
 const SSH_FXP_VERSION: u8 = 2;
+const SSH_FXP_OPEN: u8 = 3;
+const SSH_FXP_CLOSE: u8 = 4;
 const SSH_FXP_READ: u8 = 5;
+const SSH_FXP_WRITE: u8 = 6;
 const SSH_FXP_READDIR: u8 = 12;
 const SSH_FXP_STATUS: u8 = 101;
+const SSH_FXP_HANDLE: u8 = 102;
 const SSH_FXP_DATA: u8 = 103;
 const SSH_FXP_NAME: u8 = 104;
+/// The status code of a request that was done.
+const SSH_FX_OK: u32 = 0;
 /// The last status code russh-sftp knows (`SSH_FX_OP_UNSUPPORTED`); it reads any later one as
 /// `SSH_FX_FAILURE`.
 const SSH_FX_OP_UNSUPPORTED: u32 = 8;
@@ -92,8 +108,11 @@ const U64: usize = size_of::<u64>();
 const TYPE: usize = size_of::<u8>();
 /// The head of an answer this side reads: the length, the type, the id and a DATA's length.
 const ANSWER_HEAD: usize = U32 + TYPE + U32 + U32;
-/// A READ up to its handle: the length, the type, the id and the handle's length.
-const READ_BEFORE_HANDLE: usize = U32 + TYPE + U32 + U32;
+/// A READ or a CLOSE up to its handle, an OPEN up to its file name: the length, the type, the id
+/// and the length of that string.
+const BEFORE_STRING: usize = U32 + TYPE + U32 + U32;
+/// The longest handle of the protocol, in bytes. A longer one is not kept.
+const HANDLE_MAX: usize = 256;
 
 /// One piece the backend puts on a [`Link`].
 enum Piece {
@@ -115,6 +134,12 @@ enum Request {
     Init,
     /// A request with its id and what it asks.
     Asked(u32, Asked),
+    /// `SSH_FXP_WRITE` with its id, which the ledger gives its place.
+    Write(u32),
+    /// `SSH_FXP_OPEN` with its id and its file name.
+    Open(u32, Vec<u8>),
+    /// `SSH_FXP_CLOSE` with its id and its handle.
+    Close(u32, Vec<u8>),
 }
 
 /// What a request that went out asks, as far as its answer is looked at.
@@ -124,6 +149,14 @@ enum Asked {
     Read(Range),
     /// `SSH_FXP_READDIR`: a page of a listing.
     List,
+    /// `SSH_FXP_WRITE`: a piece of the file being written, with the write it is of and its
+    /// place.
+    Write(WriteAsked),
+    /// `SSH_FXP_OPEN` of the temporary file of a write, with that write
+    /// ([`LinkState::temporary_opened`]).
+    OpenTemporary(u64),
+    /// `SSH_FXP_CLOSE` of that file.
+    CloseTemporary(u64),
     Other,
 }
 
@@ -169,7 +202,8 @@ struct Bounds {
     ledger: Mutex<Ledger>,
     /// The longest packet russh-sftp takes and its length field: what one answer may hold.
     answer: u64,
-    /// The most requests that wait for answers ([`ASKED_PER_CONCURRENT_READ`]).
+    /// The most requests that wait for answers ([`ASKED_PER_CONCURRENT_READ`] for each of
+    /// `sftp.max_concurrent_reads`, and `sftp.max_concurrent_writes`).
     most_asked: usize,
     /// The most entries and bytes of one listing ([`MAX_PACKET_PER_LISTED`],
     /// [`LISTED_PACKETS`]).
@@ -254,21 +288,32 @@ impl Bounds {
         if ledger.out {
             return;
         }
-        match request {
-            Request::Init => ledger.init = true,
-            Request::Asked(id, asked) => {
-                if !ledger.asked.contains_key(&id) && ledger.asked.len() >= self.most_asked {
-                    let detail = format!(
-                        "the SFTP client has {} requests waiting for answers, the most \
-                         sftp.max_concurrent_reads allows",
-                        self.most_asked
-                    );
-                    self.out_of_bounds(ledger, detail);
-                    return;
-                }
-                ledger.asked.insert(id, asked);
+        let (id, asked) = match request {
+            Request::Init => {
+                ledger.init = true;
+                return;
             }
+            Request::Asked(id, asked) => (id, asked),
+            Request::Write(id) => (id, Asked::Write(self.state.write_asked())),
+            Request::Open(id, name) => {
+                let write = self.state.temporary_opened(&name);
+                (id, write.map_or(Asked::Other, Asked::OpenTemporary))
+            }
+            Request::Close(id, handle) => {
+                let write = self.state.temporary_closed(&handle);
+                (id, write.map_or(Asked::Other, Asked::CloseTemporary))
+            }
+        };
+        if !ledger.asked.contains_key(&id) && ledger.asked.len() >= self.most_asked {
+            let detail = format!(
+                "the SFTP client has {} requests waiting for answers, the most \
+                 sftp.max_concurrent_reads and sftp.max_concurrent_writes allow",
+                self.most_asked
+            );
+            self.out_of_bounds(ledger, detail);
+            return;
         }
+        ledger.asked.insert(id, asked);
     }
 
     /// russh-sftp read `n` bytes.
@@ -303,11 +348,21 @@ impl Bounds {
             ledger.init = false;
             ledger.versioned = true;
             self.state.version_came();
+            return Some(Answer::Version(whole));
         } else if let Some(id) = take_u32(&mut wire)
             && let Some(asked) = ledger.asked.remove(&id)
         {
-            // A DATA's length, a STATUS's code, a NAME's count.
+            // A DATA's length, a STATUS's code, a HANDLE's length, a NAME's count.
             let after_id = take_u32(&mut wire);
+            if let (Some(SSH_FXP_STATUS), Some(code)) = (kind, after_id)
+                && code != SSH_FX_OK
+            {
+                match asked {
+                    Asked::Write(write) => self.state.write_refused(write, code),
+                    Asked::CloseTemporary(write) => self.state.close_refused(write, code),
+                    Asked::Read(_) | Asked::List | Asked::OpenTemporary(_) | Asked::Other => {}
+                }
+            }
             match (kind, asked, after_id) {
                 (Some(SSH_FXP_STATUS), _, Some(code)) if code > SSH_FX_OP_UNSUPPORTED => {
                     self.state.keep_status_code(id, code, self.keep_code);
@@ -323,11 +378,20 @@ impl Bounds {
                     self.out_of_bounds(ledger, detail);
                     return Some(Answer::OutOfBounds);
                 }
+                (Some(SSH_FXP_HANDLE), Asked::OpenTemporary(write), Some(_))
+                    if whole <= ANSWER_HEAD + HANDLE_MAX =>
+                {
+                    return Some(Answer::Handle { whole, write });
+                }
                 // A page of the listing, or another name (a link's target) while it runs.
                 (Some(SSH_FXP_NAME), asked, count) => {
                     let page = match asked {
                         Asked::List => count,
-                        Asked::Read(_) | Asked::Other => None,
+                        Asked::Read(_)
+                        | Asked::Write(_)
+                        | Asked::OpenTemporary(_)
+                        | Asked::CloseTemporary(_)
+                        | Asked::Other => None,
                     };
                     let Some((entries, bytes)) = self.state.listed(page, length) else {
                         return Some(Answer::Pass(whole));
@@ -353,6 +417,11 @@ impl Bounds {
 enum Answer {
     /// The packet goes to russh-sftp: its whole length.
     Pass(usize),
+    /// [`Answer::Pass`] for `SSH_FXP_VERSION`, whose extensions the stream reads as it passes.
+    Version(usize),
+    /// [`Answer::Pass`] for the `SSH_FXP_HANDLE` of the temporary file of `write`, which the
+    /// stream reads as it passes.
+    Handle { whole: usize, write: u64 },
     /// The stream ended out of bounds.
     OutOfBounds,
 }
@@ -465,6 +534,8 @@ pub(crate) struct LinkLimits {
     pub(crate) request_timeout: Duration,
     /// `sftp.max_concurrent_reads`.
     pub(crate) max_concurrent_reads: usize,
+    /// `sftp.max_concurrent_writes`.
+    pub(crate) max_concurrent_writes: usize,
 }
 
 impl LinkLimits {
@@ -473,6 +544,7 @@ impl LinkLimits {
             max_packet: settings.sftp_max_packet(),
             request_timeout: settings.sftp_request_timeout(),
             max_concurrent_reads: settings.sftp_max_concurrent_reads(),
+            max_concurrent_writes: settings.sftp_max_concurrent_writes(),
         }
     }
 }
@@ -498,7 +570,8 @@ pub(crate) fn feed(state: Arc<LinkState>, limits: LinkLimits, cut: Cut) -> (Feed
         answer: max_packet.saturating_add(U32 as u64),
         most_asked: limits
             .max_concurrent_reads
-            .saturating_mul(ASKED_PER_CONCURRENT_READ),
+            .saturating_mul(ASKED_PER_CONCURRENT_READ)
+            .saturating_add(limits.max_concurrent_writes),
         most_listed: max_packet / u64::from(MAX_PACKET_PER_LISTED),
         most_listed_bytes: max_packet.saturating_mul(LISTED_PACKETS),
         request_timeout: limits.request_timeout,
@@ -514,6 +587,14 @@ pub(crate) fn feed(state: Arc<LinkState>, limits: LinkLimits, cut: Cut) -> (Feed
     (feed, Incoming { from_feed, bounds })
 }
 
+/// What the stream reads of a packet that it gathers while it passes.
+enum Gathered {
+    /// The extensions of `SSH_FXP_VERSION`.
+    Extensions,
+    /// The handle of the temporary file of this write.
+    Handle(u64),
+}
+
 /// The byte stream russh-sftp runs on: what the backend read comes from the [`Feed`], what
 /// russh-sftp writes goes to `outgoing`.
 pub(crate) struct Link {
@@ -525,6 +606,10 @@ pub(crate) struct Link {
     passed: usize,
     /// The bytes of the packet being passed that have not come yet.
     owed: usize,
+    /// The packet being passed, as far as it came, when the stream reads it: an
+    /// `SSH_FXP_VERSION` (at most `sftp.max_packet`, as any packet that is passed) or an
+    /// `SSH_FXP_HANDLE` (at most [`HANDLE_MAX`] and its head).
+    gathered: Option<(Gathered, Vec<u8>)>,
     ended: bool,
     /// russh-sftp read the stream's end.
     end_read: bool,
@@ -548,6 +633,7 @@ impl Link {
             at: usize::MIN,
             passed: usize::MIN,
             owed: usize::MIN,
+            gathered: None,
             ended: false,
             end_read: false,
             sent: Sent::default(),
@@ -613,8 +699,31 @@ impl AsyncRead for Link {
                 // The rest of the packet being passed, as it comes.
                 let n = this.owed.min(come);
                 if n > usize::MIN {
-                    this.passed += n;
+                    let next = this.passed + n;
+                    if let Some((_, packet)) = &mut this.gathered {
+                        packet.extend_from_slice(
+                            this.held.get(this.passed..next).unwrap_or_default(),
+                        );
+                    }
+                    this.passed = next;
                     this.owed -= n;
+                    // Whole before russh-sftp reads its last bytes, so what it tells is there
+                    // when the open (of the session, of the file) returns.
+                    if this.owed == usize::MIN
+                        && let Some((what, packet)) = this.gathered.take()
+                    {
+                        let state = &this.bounds.state;
+                        match what {
+                            Gathered::Extensions => {
+                                state.set_extensions(extensions(&packet).unwrap_or_default());
+                            }
+                            Gathered::Handle(write) => {
+                                if let Some(handle) = handle(&packet) {
+                                    state.keep_temporary_handle(write, handle);
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
             } else if come > usize::MIN {
@@ -626,6 +735,16 @@ impl AsyncRead for Link {
                 {
                     Some(Answer::Pass(whole)) => {
                         this.owed = whole;
+                        continue;
+                    }
+                    Some(Answer::Version(whole)) => {
+                        this.owed = whole;
+                        this.gathered = Some((Gathered::Extensions, Vec::new()));
+                        continue;
+                    }
+                    Some(Answer::Handle { whole, write }) => {
+                        this.owed = whole;
+                        this.gathered = Some((Gathered::Handle(write), Vec::new()));
                         continue;
                     }
                     Some(Answer::OutOfBounds) => {
@@ -748,7 +867,7 @@ impl Sent {
 }
 
 /// How much of an outgoing packet that starts `head` tells its request (the type and the id;
-/// a READ's range too), within the packet; and the packet's whole length once it is known.
+/// a READ's range, an OPEN's file name and a CLOSE's handle too), within the packet; and the packet's whole length once it is known.
 fn request_head(head: &[u8]) -> (usize, usize) {
     let mut wire = head;
     let Some(length) = take_u32(&mut wire) else {
@@ -757,14 +876,19 @@ fn request_head(head: &[u8]) -> (usize, usize) {
     let whole = U32.saturating_add(usize::try_from(length).unwrap_or(usize::MAX));
     let need = match take_u8(&mut wire) {
         None => U32 + TYPE,
-        Some(SSH_FXP_READ) => match head
-            .get(READ_BEFORE_HANDLE - U32..)
+        Some(kind @ (SSH_FXP_OPEN | SSH_FXP_CLOSE | SSH_FXP_READ)) => match head
+            .get(BEFORE_STRING - U32..)
             .map(|mut w| take_u32(&mut w))
         {
-            Some(Some(handle)) => READ_BEFORE_HANDLE
-                .saturating_add(usize::try_from(handle).unwrap_or(usize::MAX))
-                .saturating_add(U64 + U32),
-            _ => READ_BEFORE_HANDLE,
+            Some(Some(string)) => {
+                let through =
+                    BEFORE_STRING.saturating_add(usize::try_from(string).unwrap_or(usize::MAX));
+                match kind {
+                    SSH_FXP_READ => through.saturating_add(U64 + U32),
+                    _ => through,
+                }
+            }
+            _ => BEFORE_STRING,
         },
         // Up to the id (`SSH_FXP_INIT`'s version is where the id is in the others).
         Some(_) => U32 + TYPE + U32,
@@ -785,9 +909,52 @@ fn request(head: &[u8]) -> Option<Request> {
             let len = take_u32(&mut wire)?;
             Some(Request::Asked(id, Asked::Read(Range { offset, len })))
         }
+        SSH_FXP_WRITE => Some(Request::Write(take_u32(&mut wire)?)),
+        SSH_FXP_OPEN => {
+            let id = take_u32(&mut wire)?;
+            Some(Request::Open(id, take_bytes(&mut wire)?.to_vec()))
+        }
+        SSH_FXP_CLOSE => {
+            let id = take_u32(&mut wire)?;
+            Some(Request::Close(id, take_bytes(&mut wire)?.to_vec()))
+        }
         SSH_FXP_READDIR => Some(Request::Asked(take_u32(&mut wire)?, Asked::List)),
         _ => Some(Request::Asked(take_u32(&mut wire)?, Asked::Other)),
     }
+}
+
+/// The extensions (name and value) of a whole `SSH_FXP_VERSION` packet, `None` when it is not
+/// well formed (russh-sftp refuses it then).
+fn extensions(packet: &[u8]) -> Option<HashMap<String, String>> {
+    let mut wire = packet.get(U32 + TYPE..)?;
+    let _version = take_u32(&mut wire)?;
+    let mut found = HashMap::new();
+    while !wire.is_empty() {
+        let name = take_string(&mut wire)?;
+        let value = take_string(&mut wire)?;
+        found.insert(name, value);
+    }
+    Some(found)
+}
+
+/// The handle of a whole `SSH_FXP_HANDLE` packet, `None` when it is not well formed.
+fn handle(packet: &[u8]) -> Option<Vec<u8>> {
+    let mut wire = packet.get(U32 + TYPE..)?;
+    let _id = take_u32(&mut wire)?;
+    Some(take_bytes(&mut wire)?.to_vec())
+}
+
+/// A `string` of the wire; bytes that are not UTF-8 are replaced.
+fn take_string(wire: &mut &[u8]) -> Option<String> {
+    Some(String::from_utf8_lossy(take_bytes(wire)?).into_owned())
+}
+
+/// The bytes of a `string` of the wire.
+fn take_bytes<'a>(wire: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let length = usize::try_from(take_u32(wire)?).ok()?;
+    let (bytes, rest) = wire.split_at_checked(length)?;
+    *wire = rest;
+    Some(bytes)
 }
 
 fn take_u8(wire: &mut &[u8]) -> Option<u8> {

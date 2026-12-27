@@ -117,7 +117,10 @@ pub use settings::{
     SshSettings,
 };
 #[cfg(feature = "embedded-ssh")]
-pub use sftp::{SftpClient, SftpEntry, SftpError, SftpFile, SftpFileKind, SftpMetadata};
+pub use sftp::{
+    SftpClient, SftpEntry, SftpError, SftpFile, SftpFileKind, SftpMetadata, SftpRead, SftpRename,
+    SftpRenameState, SftpStamp, SftpWriteError, SftpWriteOptions,
+};
 #[cfg(feature = "system-ssh")]
 pub use system::discovery::{detect_port_mode, discover_remote_port};
 #[cfg(feature = "system-ssh")]

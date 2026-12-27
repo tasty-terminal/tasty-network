@@ -84,7 +84,7 @@ fn stat_of(path: &str, follow: bool) -> Result<FileAttributes, StatusCode> {
     }
 }
 
-fn ok(id: u32) -> Status {
+pub(super) fn ok(id: u32) -> Status {
     Status {
         id,
         status_code: StatusCode::Ok,
@@ -346,19 +346,23 @@ impl Backside for Ends {
 
 /// A session over an in-memory stream to `fake`, with the sender that can end the stream as
 /// a backend would, and whether the client asked its backend side to end.
-struct Pair {
-    client: Result<SftpClient, SftpError>,
-    state: Arc<LinkState>,
-    to_link: Feed,
+pub(super) struct Pair {
+    pub(super) client: Result<SftpClient, SftpError>,
+    pub(super) state: Arc<LinkState>,
+    pub(super) to_link: Feed,
     ended: Arc<AtomicBool>,
 }
 
-fn pair(settings: &SshSettings, fake: Fake) -> Pair {
+pub(super) fn pair<H: Handler + Send + 'static>(settings: &SshSettings, fake: H) -> Pair {
     pair_with(settings, fake, None)
 }
 
 /// [`pair`] with a backend side that holds `session`.
-fn pair_with(settings: &SshSettings, fake: Fake, session: Option<Arc<ListedSession>>) -> Pair {
+fn pair_with<H: Handler + Send + 'static>(
+    settings: &SshSettings,
+    fake: H,
+    session: Option<Arc<ListedSession>>,
+) -> Pair {
     let rt = runtime(settings);
     let state = Arc::new(LinkState::default());
     let (to_link, incoming) = test_feed(&state, settings);

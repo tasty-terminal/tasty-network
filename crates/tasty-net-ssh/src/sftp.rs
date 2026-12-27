@@ -9,7 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{self, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -26,6 +26,9 @@ use crate::exec::ExitStatus;
 use crate::settings::SshSettings;
 
 mod link;
+mod write;
+
+pub use write::{SftpRename, SftpRenameState, SftpWriteError, SftpWriteOptions};
 
 pub(crate) use link::{Cut, Feed, Link, LinkLimits, Refused, feed};
 
@@ -65,6 +68,34 @@ pub struct SftpMetadata {
     pub modified: Option<SystemTime>,
     /// The permission bits of the mode (`mode & 0o7777`).
     pub permissions: Option<u32>,
+}
+
+impl SftpMetadata {
+    /// What [`SftpWriteOptions::if_unchanged`] compares.
+    pub fn stamp(&self) -> SftpStamp {
+        SftpStamp {
+            modified: self.modified,
+            size: self.size,
+        }
+    }
+}
+
+/// What tells one state of a file from a later one: its modification time and its size, each
+/// `None` when the server did not send it. The time is in whole seconds, so a change within the
+/// second of the last one that keeps the size is not seen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SftpStamp {
+    pub modified: Option<SystemTime>,
+    pub size: Option<u64>,
+}
+
+/// What [`SftpClient::read_stamped`] and [`SftpClient::read_at_stamped`] read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SftpRead {
+    pub bytes: Vec<u8>,
+    /// The file's stamp from before the bytes were read (`SSH_FXP_FSTAT` of the open file): a
+    /// change while they were read makes a later write with it [`SftpError::Changed`].
+    pub stamp: SftpStamp,
 }
 
 /// One entry of [`SftpClient::read_dir`] (`.` and `..` are left out).
@@ -115,13 +146,29 @@ pub enum SftpError {
     /// The embedded backend's channel carried nothing for the `ChannelTimeout` of the
     /// configuration and was closed.
     ChannelTimeout { idle: Duration },
-    /// A cancel of the calling thread's [`crate::SshCancelScope`] stopped the open.
+    /// A cancel of the calling thread's [`crate::SshCancelScope`] stopped the open, or that one
+    /// or [`SftpWriteOptions::cancel`] stopped a write.
     Cancelled,
+    /// [`SftpWriteOptions::deadline`] passed ([`SftpError::Timeout`] is the bound of one
+    /// request).
+    TimedOut,
+    /// Something is at the name already.
+    AlreadyExists,
+    /// The directory to remove has entries.
+    DirNotEmpty,
+    /// The server's file system (or the user's quota, when the server tells it) has no room.
+    NoSpace,
+    /// The server does not do the operation: `SSH_FX_OP_UNSUPPORTED`, or it does not tell the
+    /// extension a replacing rename needs (`posix-rename@openssh.com`).
+    Unsupported,
+    /// The file is not the one [`SftpWriteOptions::if_unchanged`] tells: what is there now
+    /// (`None`: nothing).
+    Changed { found: Option<SftpMetadata> },
     /// The resolution refused the target, or the session or the channel did not open.
     Backend(SshBackendError),
     /// Any other failure: an SFTP status with its code as the server sent it (a code past
-    /// `SSH_FX_OP_UNSUPPORTED` (8) too), or `None` for one of this side. A file's reads and
-    /// its close give `None` for a status too: russh-sftp hands those on as text.
+    /// `SSH_FX_OP_UNSUPPORTED` (8) too), or `None` for one of this side. An [`SftpFile`]'s reads
+    /// and its close give `None` for a status too: russh-sftp hands those on as text.
     Other { code: Option<u32>, message: String },
 }
 
@@ -144,7 +191,14 @@ impl fmt::Display for SftpError {
                 f,
                 "the SFTP channel carried nothing for {idle:?} (ChannelTimeout)"
             ),
-            Self::Cancelled => write!(f, "the SFTP open was cancelled"),
+            Self::Cancelled => write!(f, "the SFTP call was cancelled"),
+            Self::TimedOut => write!(f, "the SFTP call's deadline passed"),
+            Self::AlreadyExists => write!(f, "SFTP: the name exists already"),
+            Self::DirNotEmpty => write!(f, "SFTP: the directory is not empty"),
+            Self::NoSpace => write!(f, "SFTP: no space left on the server"),
+            Self::Unsupported => write!(f, "SFTP: the server does not support the operation"),
+            Self::Changed { found: Some(_) } => write!(f, "SFTP: the file changed"),
+            Self::Changed { found: None } => write!(f, "SFTP: the file is gone"),
             Self::Backend(e) => write!(f, "{e}"),
             Self::Other {
                 code: Some(code),
@@ -231,6 +285,38 @@ pub(crate) struct LinkState {
     /// The entries and bytes of the listing that runs, since [`Self::start_listing`] (none
     /// between listings).
     listing: Mutex<Option<(u64, u64)>>,
+    /// The extensions of `SSH_FXP_VERSION`, once it came whole.
+    extensions: OnceLock<HashMap<String, String>>,
+    /// The WRITEs and the CLOSE of the write that runs.
+    writes: Mutex<Writes>,
+}
+
+/// What the stream keeps of the WRITEs and the CLOSE, for the write that runs ([`Shared::writing`]).
+#[derive(Default)]
+struct Writes {
+    /// Which write runs: one more at each [`LinkState::start_writing`].
+    write: u64,
+    /// The WRITEs that went out so far.
+    asked: u64,
+    /// Of the refused WRITEs of the write that runs, the one that went out first: its place
+    /// and its status code.
+    refused: Option<(u64, u32)>,
+    /// The temporary file of the write that runs, until its OPEN goes out.
+    temporary: Option<String>,
+    /// The handle of that file, from the answer to its OPEN until its CLOSE goes out (the
+    /// server may give the same bytes to another file after that).
+    handle: Option<Vec<u8>>,
+    /// The status code of that CLOSE, once it was refused.
+    close_refused: Option<u32>,
+}
+
+/// A WRITE as the stream saw it go out.
+#[derive(Clone, Copy)]
+pub(crate) struct WriteAsked {
+    /// [`Writes::write`] then.
+    write: u64,
+    /// Its place among all WRITEs (not its request id, which starts again after `u32`).
+    order: u64,
 }
 
 impl LinkState {
@@ -320,6 +406,106 @@ impl LinkState {
         *listing
     }
 
+    /// What the first `SSH_FXP_VERSION` tells (russh-sftp refuses another).
+    pub(crate) fn set_extensions(&self, extensions: HashMap<String, String>) {
+        self.extensions.get_or_init(|| extensions);
+    }
+
+    /// The server told the extension `name` at `version`.
+    fn has_extension(&self, name: &str, version: &str) -> bool {
+        self.extensions
+            .get()
+            .and_then(|told| told.get(name))
+            .is_some_and(|told| told == version)
+    }
+
+    fn writes(&self) -> std::sync::MutexGuard<'_, Writes> {
+        self.writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A file's write starts (one at a time, [`Shared::writing`]): no refusal of it came yet,
+    /// and one that still comes for a WRITE that went out before is not its own. The WRITEs of
+    /// the write before all went out by then: the requests go in order, and this write had an
+    /// answer (its look at the target) already. `temporary` is the file it is about to open.
+    fn start_writing(&self, temporary: &str) {
+        let mut writes = self.writes();
+        writes.write += 1;
+        writes.refused = None;
+        writes.temporary = Some(temporary.to_string());
+        writes.handle = None;
+        writes.close_refused = None;
+    }
+
+    /// A WRITE goes out.
+    pub(crate) fn write_asked(&self) -> WriteAsked {
+        let mut writes = self.writes();
+        writes.asked += 1;
+        WriteAsked {
+            write: writes.write,
+            order: writes.asked,
+        }
+    }
+
+    /// The server refused the WRITE `asked` with `code`. It is kept for the write that runs if
+    /// it is of that write and no WRITE before it was refused, in whatever order the answers
+    /// come: russh-sftp tells the failure of the oldest WRITE.
+    pub(crate) fn write_refused(&self, asked: WriteAsked, code: u32) {
+        let mut writes = self.writes();
+        if asked.write == writes.write
+            && writes.refused.is_none_or(|(order, _)| asked.order < order)
+        {
+            writes.refused = Some((asked.order, code));
+        }
+    }
+
+    /// The code of the refusal that ended the write that runs.
+    fn take_write_refusal(&self) -> Option<u32> {
+        self.writes().refused.take().map(|(_, code)| code)
+    }
+
+    /// An OPEN of `name` goes out: the write it is of, if it opens the temporary file of the
+    /// write that runs. Only the first one does.
+    pub(crate) fn temporary_opened(&self, name: &[u8]) -> Option<u64> {
+        let mut writes = self.writes();
+        writes
+            .temporary
+            .take_if(|temporary| temporary.as_bytes() == name)?;
+        Some(writes.write)
+    }
+
+    /// The server gave `handle` for the temporary file of `write`, which is kept while that
+    /// write runs.
+    pub(crate) fn keep_temporary_handle(&self, write: u64, handle: Vec<u8>) {
+        let mut writes = self.writes();
+        if write == writes.write {
+            writes.handle = Some(handle);
+        }
+    }
+
+    /// A CLOSE of `handle` goes out: the write it is of, if it closes the temporary file of the
+    /// write that runs.
+    pub(crate) fn temporary_closed(&self, handle: &[u8]) -> Option<u64> {
+        let mut writes = self.writes();
+        writes.handle.take_if(|kept| kept.as_slice() == handle)?;
+        Some(writes.write)
+    }
+
+    /// The server refused the CLOSE of the temporary file of `write` with `code`, which is kept
+    /// while that write runs.
+    pub(crate) fn close_refused(&self, write: u64, code: u32) {
+        let mut writes = self.writes();
+        if write == writes.write {
+            writes.close_refused = Some(code);
+        }
+    }
+
+    /// The code the CLOSE of the write that runs was refused with.
+    fn take_close_refusal(&self) -> Option<u32> {
+        self.writes().close_refused.take()
+    }
+
     /// An end is recorded.
     #[cfg(feature = "system-ssh")]
     pub(crate) fn is_ended(&self) -> bool {
@@ -341,6 +527,33 @@ impl LinkState {
             })
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         kept.clone()
+    }
+
+    /// [`Self::settled`] within `bound` for a call with bounds of its own: it also ends at
+    /// `deadline`, and `stopped`, looked at then and every `poll`, tells the failure that ends
+    /// it. An end that is recorded comes before that failure.
+    fn settled_unless(
+        &self,
+        bound: Duration,
+        poll: Duration,
+        deadline: Option<Instant>,
+        stopped: impl Fn() -> Result<(), SftpError>,
+    ) -> Result<Option<LinkEnd>, SftpError> {
+        let started = Instant::now();
+        loop {
+            let left = bound.saturating_sub(started.elapsed());
+            let step = deadline.map_or(poll, |at| {
+                poll.min(at.saturating_duration_since(Instant::now()))
+            });
+            let end = self.settled(Some(left.min(step)));
+            if !matches!(end, None | Some(LinkEnd::OutputEnded { .. })) {
+                return Ok(end);
+            }
+            stopped()?;
+            if left <= step {
+                return Ok(end);
+            }
+        }
     }
 }
 
@@ -405,6 +618,16 @@ struct Shared {
     closed: AtomicBool,
     /// One listing at a time, so the stream counts the entries of one ([`LinkState::listed`]).
     listing: Arc<tokio::sync::Mutex<()>>,
+    /// One file is written at a time, so a WRITE's refusal is that file's
+    /// ([`LinkState::write_refused`]).
+    writing: Arc<tokio::sync::Mutex<()>>,
+    /// The bytes of a file one WRITE carries ([`write::chunk`]).
+    write_chunk: usize,
+    /// `sftp.request_timeout`.
+    request_timeout: Duration,
+    /// `discovery.poll_max`: how often a write looks at its cancel, also while a failure of it
+    /// waits for the stream's end.
+    poll: Duration,
 }
 
 impl Shared {
@@ -445,6 +668,41 @@ impl Shared {
 
     fn failed(&self, e: RawError) -> SftpError {
         failed(e, &self.state, Some(self.settle))
+    }
+
+    /// [`Self::failed`] for a call with bounds of its own, which end the wait for the stream's
+    /// end too ([`LinkState::settled_unless`]).
+    fn failed_unless(
+        &self,
+        e: RawError,
+        deadline: Option<Instant>,
+        stopped: impl Fn() -> Result<(), SftpError>,
+    ) -> SftpError {
+        if !matches!(e, RawError::Status(_) | RawError::Timeout)
+            && let Err(stopped) =
+                self.state
+                    .settled_unless(self.settle, self.poll, deadline, stopped)
+        {
+            return stopped;
+        }
+        // The wait above was the one for the end.
+        failed(e, &self.state, None)
+    }
+
+    /// [`Self::failed_unless`] for a failure that russh-sftp gave as text.
+    fn failed_text_unless(
+        &self,
+        message: String,
+        deadline: Option<Instant>,
+        stopped: impl Fn() -> Result<(), SftpError>,
+    ) -> SftpError {
+        match self
+            .state
+            .settled_unless(self.settle, self.poll, deadline, stopped)
+        {
+            Ok(end) => ended_or_text(end, message),
+            Err(stopped) => stopped,
+        }
     }
 }
 
@@ -578,7 +836,12 @@ fn failed_io(e: io::Error, state: &LinkState, settle: Duration) -> SftpError {
 }
 
 fn failed_io_text(message: String, state: &LinkState, settle: Duration) -> SftpError {
-    match state.settled(Some(settle)) {
+    ended_or_text(state.settled(Some(settle)), message)
+}
+
+/// A failure given as text: the stream's `end` when it ended, or `message`.
+fn ended_or_text(end: Option<LinkEnd>, message: String) -> SftpError {
+    match end {
         Some(end) => after_end(end),
         None => SftpError::Other {
             code: None,
@@ -715,6 +978,10 @@ pub(crate) fn start(
         read_chunk: usize::try_from(settings.sftp_max_packet()).unwrap_or(usize::MAX),
         closed: AtomicBool::new(false),
         listing: Arc::new(tokio::sync::Mutex::new(())),
+        writing: Arc::new(tokio::sync::Mutex::new(())),
+        write_chunk: write::chunk(settings.sftp_max_write_packet()),
+        request_timeout: settings.sftp_request_timeout(),
+        poll,
     });
     let watch = cancel.clone();
     let versioned = Arc::clone(&state);
@@ -824,6 +1091,29 @@ impl SftpClient {
         let bytes = read?;
         closed?;
         Ok(bytes)
+    }
+
+    /// [`Self::read`] with the file's stamp, for [`SftpWriteOptions::if_unchanged`].
+    pub fn read_stamped(&self, path: &str, limit: u64) -> Result<SftpRead, SftpError> {
+        self.read_at_stamped(path, u64::MIN, limit)
+    }
+
+    /// [`Self::read_at`] with the file's stamp, for [`SftpWriteOptions::if_unchanged`].
+    pub fn read_at_stamped(
+        &self,
+        path: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<SftpRead, SftpError> {
+        within_offsets(offset, len)?;
+        let file = self.open(path)?;
+        let read = file
+            .metadata()
+            .and_then(|m| Ok((m.stamp(), file.read_at(offset, len)?)));
+        let closed = file.close();
+        let (stamp, bytes) = read?;
+        closed?;
+        Ok(SftpRead { bytes, stamp })
     }
 
     /// The entries of the directory `path` (`SSH_FXP_READDIR`), with the target of each
