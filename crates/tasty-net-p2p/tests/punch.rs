@@ -857,12 +857,12 @@ fn late_probe_success_still_gets_handshake_time() {
     let mut ss = server_settings();
     ss.set(
         "punch_window",
-        ServerValue::Duration(Duration::from_secs(2)),
+        ServerValue::Duration(Duration::from_secs(6)),
     )
     .unwrap();
     ss.set(
         "quic_handshake_timeout",
-        ServerValue::Duration(Duration::from_secs(3)),
+        ServerValue::Duration(Duration::from_secs(5)),
     )
     .unwrap();
     let s = w.server(1, ss);
@@ -888,14 +888,30 @@ fn late_probe_success_still_gets_handshake_time() {
             la.wait(&a.ep, LONG, attempt_to(AttemptPhase::Punching))
                 .is_some()
         );
-        let window_end = Instant::now() + Duration::from_secs(2);
-        // Probes get through only in the last 300 ms of the window, and the handshake ends
-        // after the window.
-        std::thread::sleep(Duration::from_millis(1700));
-        *hold.lock().unwrap() = Some(window_end + Duration::from_millis(500));
+        // The device's own window end: the event may be seen late, so its time does not tell
+        // when the window started. The snapshot is taken between `seen` and `after`, so
+        // `seen + left` is never later than the real end and `after + left` is never earlier.
+        let seen = Instant::now();
+        let infos = a.ep.connections();
+        let after = Instant::now();
+        let info = infos
+            .into_iter()
+            .find(|i| i.state == AttemptPhase::Punching)
+            .expect("an attempt in Punching");
+        let left = info.attempt.window_end_in.expect("window end");
+        let window_end_min = seen + left;
+        let window_end_max = after + left;
+        // The gate opens by the earlier value, so probes get through at least 1.5 s before the
+        // real window closes. QUIC is released, and the end asserted, by the later value, so
+        // the handshake ends only after the real window has closed.
+        let open_at = window_end_min - Duration::from_millis(1500);
+        if let Some(left) = open_at.checked_duration_since(Instant::now()) {
+            std::thread::sleep(left);
+        }
+        *hold.lock().unwrap() = Some(window_end_max + Duration::from_millis(500));
         open.store(true, Ordering::Relaxed);
         let ca = h.join().unwrap().expect("connected after the window");
-        assert!(Instant::now() > window_end);
+        assert!(Instant::now() > window_end_max);
         let cb = b.ep.accept_timeout(Some(Duration::from_secs(5))).unwrap();
         echo(&ca, &cb);
     });
