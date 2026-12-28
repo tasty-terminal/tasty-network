@@ -1,4 +1,5 @@
-//! SFTP reads over SSH (android #4, docs/design/mobile.md "바인딩 API (2단계, SSH)").
+//! The SFTP session over SSH, its reads and its errors (android #4, docs/design/mobile.md
+//! "바인딩 API (2단계, SSH)"). Its writes are in `sftp_write`.
 //!
 //! [`SftpSession::force_close`] ends the session through the core's shared close: calls that
 //! start after it fail with `AlreadyClosed` on the session and `SessionLost` on its readers,
@@ -6,7 +7,7 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::{Duration, SystemTime};
 
 use tasty_net_ssh::{
@@ -14,6 +15,7 @@ use tasty_net_ssh::{
 };
 
 use crate::exec::ExitRecord;
+use crate::sftp_write::HandOver;
 use crate::ssh_error::SshFailure;
 
 /// What kind of file an entry is (`SftpFileKind`).
@@ -41,6 +43,17 @@ impl From<SftpFileKind> for SftpFileKindRecord {
     }
 }
 
+impl From<SftpFileKindRecord> for SftpFileKind {
+    fn from(kind: SftpFileKindRecord) -> Self {
+        match kind {
+            SftpFileKindRecord::File => Self::File,
+            SftpFileKindRecord::Dir => Self::Dir,
+            SftpFileKindRecord::Symlink => Self::Symlink,
+            SftpFileKindRecord::Other => Self::Other,
+        }
+    }
+}
+
 /// What the server tells of a file (`SftpMetadata`); the optional fields are none when the
 /// server did not send them.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -57,6 +70,17 @@ pub struct SftpMetadataRecord {
 
 impl From<SftpMetadata> for SftpMetadataRecord {
     fn from(m: SftpMetadata) -> Self {
+        Self {
+            kind: m.kind.into(),
+            size: m.size,
+            modified: m.modified,
+            permissions: m.permissions,
+        }
+    }
+}
+
+impl From<SftpMetadataRecord> for SftpMetadata {
+    fn from(m: SftpMetadataRecord) -> Self {
         Self {
             kind: m.kind.into(),
             size: m.size,
@@ -123,8 +147,23 @@ pub enum SftpFailure {
         /// The idle time.
         idle: Duration,
     },
-    /// The `CancelHandle` stopped the open.
+    /// The `CancelHandle` stopped the open or the write, or `SftpWriter::abort` the upload.
     Cancelled,
+    /// The deadline of the write passed (`Timeout` is the bound of one request).
+    TimedOut,
+    /// Something is at the name already.
+    AlreadyExists,
+    /// The directory to remove has entries.
+    DirNotEmpty,
+    /// The server's file system, or the user's quota when the server tells it, has no room.
+    NoSpace,
+    /// The server does not do the operation.
+    Unsupported,
+    /// The file is not the one `SftpWriteOptionsInput.if_unchanged` tells.
+    Changed {
+        /// What is there now; none when nothing is.
+        found: Option<SftpMetadataRecord>,
+    },
     /// The resolution refused the target, or the session or the channel did not open.
     Ssh {
         /// The SSH failure.
@@ -187,6 +226,14 @@ impl From<&SftpError> for SftpFailure {
             SftpError::Timeout => Self::Timeout,
             SftpError::ChannelTimeout { idle } => Self::ChannelTimeout { idle: *idle },
             SftpError::Cancelled => Self::Cancelled,
+            SftpError::TimedOut => Self::TimedOut,
+            SftpError::AlreadyExists => Self::AlreadyExists,
+            SftpError::DirNotEmpty => Self::DirNotEmpty,
+            SftpError::NoSpace => Self::NoSpace,
+            SftpError::Unsupported => Self::Unsupported,
+            SftpError::Changed { found } => Self::Changed {
+                found: found.clone().map(SftpMetadataRecord::from),
+            },
             SftpError::Backend(e) => Self::Ssh {
                 failure: SshFailure::from(e),
             },
@@ -219,6 +266,14 @@ impl fmt::Display for SftpFailure {
             Self::Timeout => SftpError::Timeout,
             Self::ChannelTimeout { idle } => SftpError::ChannelTimeout { idle: *idle },
             Self::Cancelled => SftpError::Cancelled,
+            Self::TimedOut => SftpError::TimedOut,
+            Self::AlreadyExists => SftpError::AlreadyExists,
+            Self::DirNotEmpty => SftpError::DirNotEmpty,
+            Self::NoSpace => SftpError::NoSpace,
+            Self::Unsupported => SftpError::Unsupported,
+            Self::Changed { found } => SftpError::Changed {
+                found: found.clone().map(SftpMetadata::from),
+            },
             Self::Ssh { failure } => return write!(f, "{failure}"),
             Self::Other { code, detail } => SftpError::Other {
                 code: *code,
@@ -236,7 +291,7 @@ impl fmt::Display for SftpFailure {
 
 impl std::error::Error for SftpFailure {}
 
-fn failure(e: SftpError) -> SftpFailure {
+pub(crate) fn failure(e: SftpError) -> SftpFailure {
     SftpFailure::from(&e)
 }
 
@@ -247,12 +302,16 @@ pub(crate) fn max_len_of(max_len: u64) -> usize {
 }
 
 /// An SFTP session to an SSH target ([`TastyNet::sftp`](crate::TastyNet::sftp)). Dropping it
-/// and every [`SftpReader`] it opened closes the SFTP channel; [`SftpSession::force_close`]
+/// and every [`SftpReader`] and
+/// [`SftpWriter`](crate::SftpWriter) it opened closes the SFTP channel; [`SftpSession::force_close`]
 /// closes it at once. Other handles on the same SSH session stay.
 #[derive(uniffi::Object)]
 pub struct SftpSession {
-    client: SftpClient,
+    /// Shared with the threads of its uploads.
+    client: Arc<SftpClient>,
     closed: AtomicBool,
+    /// The uploads that may still wait for the app, which the client's shutdown does not wake.
+    uploads: Mutex<Vec<Weak<HandOver>>>,
 }
 
 impl fmt::Debug for SftpSession {
@@ -266,17 +325,32 @@ impl fmt::Debug for SftpSession {
 impl SftpSession {
     pub(crate) fn new(client: SftpClient) -> Self {
         Self {
-            client,
+            client: Arc::new(client),
             closed: AtomicBool::new(false),
+            uploads: Mutex::default(),
         }
     }
 
-    fn client(&self) -> Result<&SftpClient, SftpFailure> {
+    pub(crate) fn client(&self) -> Result<&Arc<SftpClient>, SftpFailure> {
         if self.closed.load(Ordering::SeqCst) {
             Err(SftpFailure::AlreadyClosed)
         } else {
             Ok(&self.client)
         }
+    }
+
+    fn uploads(&self) -> MutexGuard<'_, Vec<Weak<HandOver>>> {
+        self.uploads.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Notes a new upload for [`SftpSession::force_close`] to end. The session is looked at
+    /// under the lock: an upload is either refused here or ended there.
+    pub(crate) fn admit(&self, upload: &Arc<HandOver>) -> Result<(), SftpFailure> {
+        let mut uploads = self.uploads();
+        self.client()?;
+        uploads.retain(|open| open.upgrade().is_some());
+        uploads.push(Arc::downgrade(upload));
+        Ok(())
     }
 }
 
@@ -331,13 +405,30 @@ impl SftpSession {
 
     /// Ends the SFTP session now, also while other calls run: calls that start after it fail
     /// with `AlreadyClosed`, and reads of its readers with `SessionLost`; a call already under
-    /// way can still give its result. Blocks until the backend records the end (a bounded
-    /// wait).
+    /// way can still give its result. Blocks until the backend records the end (a bounded wait).
+    ///
+    /// Every upload that has not finished ends without a further call, also one that waits for
+    /// the app's next piece or for its turn, and a blocked `write` or `finish` of its
+    /// [`SftpWriter`](crate::SftpWriter) is let go. That call, or else the first `write` or
+    /// `finish` after it, tells how the upload really ended. Usually that is `NotSent` and
+    /// `SessionLost`. An upload that had failed before the close gives that failure, such as
+    /// `NotSent` and `TimedOut` when its `deadline` had ended it; a `deadline` that passes during
+    /// the close can give `TimedOut` too. A `finish` whose rename was already asked for tells how
+    /// that went (it can succeed, be `Refused`, or be `Unanswered`). The temporary file may stay
+    /// at the server.
     pub fn force_close(&self) -> Result<(), SftpFailure> {
         if self.closed.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
-        self.client.shutdown().map_err(failure)
+        let closed = self.client.shutdown().map_err(failure);
+        // Only now: an upload takes this for the end of its file, and the closed client is what
+        // keeps it from giving a part of the file its name.
+        for upload in self.uploads().drain(..) {
+            if let Some(upload) = upload.upgrade() {
+                upload.end();
+            }
+        }
+        closed
     }
 }
 

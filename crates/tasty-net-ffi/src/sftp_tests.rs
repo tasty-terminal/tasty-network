@@ -42,6 +42,20 @@ fn every_sftp_error() -> Vec<SftpError> {
             idle: Duration::from_secs(9),
         },
         SftpError::Cancelled,
+        SftpError::TimedOut,
+        SftpError::AlreadyExists,
+        SftpError::DirNotEmpty,
+        SftpError::NoSpace,
+        SftpError::Unsupported,
+        SftpError::Changed { found: None },
+        SftpError::Changed {
+            found: Some(SftpMetadata {
+                kind: SftpFileKind::File,
+                size: Some(7),
+                modified: Some(UNIX_EPOCH),
+                permissions: Some(0o600),
+            }),
+        },
         SftpError::Backend(SshBackendError::Session {
             detail: "lost".to_string(),
         }),
@@ -61,8 +75,18 @@ fn every_sftp_error_keeps_its_fields_and_the_core_sentence() {
     for e in every_sftp_error() {
         let ffi = SftpFailure::from(&e);
         assert_eq!(ffi.to_string(), e.to_string(), "{e:?}");
+        // Only the core's `Other` may come as `Other`: an app tells the rest by the variant.
+        assert_eq!(
+            matches!(ffi, SftpFailure::Other { .. }),
+            matches!(e, SftpError::Other { .. }),
+            "{e:?} came as {ffi:?}"
+        );
     }
-    match SftpFailure::from(&every_sftp_error()[4]) {
+    let exited = SftpError::EndedBeforeSftp {
+        ssh_exit: Some(ExitStatus::Code(127)),
+        stderr_tail: "sftp-server: not found".to_string(),
+    };
+    match SftpFailure::from(&exited) {
         SftpFailure::EndedBeforeSftp {
             ssh_exit,
             stderr_tail,
@@ -72,13 +96,58 @@ fn every_sftp_error_keeps_its_fields_and_the_core_sentence() {
         }
         other => panic!("{other:?}"),
     }
-    match SftpFailure::from(&every_sftp_error()[10]) {
+    let lost = SftpError::Backend(SshBackendError::Session {
+        detail: "lost".to_string(),
+    });
+    match SftpFailure::from(&lost) {
         SftpFailure::Ssh { failure } => assert!(matches!(failure, SshFailure::Session { .. })),
         other => panic!("{other:?}"),
     }
-    match SftpFailure::from(&every_sftp_error()[11]) {
+    let odd = SftpError::Other {
+        code: Some(31),
+        message: "odd".to_string(),
+    };
+    match SftpFailure::from(&odd) {
         SftpFailure::Other { code, detail } => {
             assert_eq!((code, detail.as_str()), (Some(31), "odd"))
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn each_failure_of_a_write_has_its_own_variant() {
+    let of = |e: SftpError| SftpFailure::from(&e);
+    assert!(matches!(of(SftpError::TimedOut), SftpFailure::TimedOut));
+    assert!(matches!(
+        of(SftpError::AlreadyExists),
+        SftpFailure::AlreadyExists
+    ));
+    assert!(matches!(
+        of(SftpError::DirNotEmpty),
+        SftpFailure::DirNotEmpty
+    ));
+    assert!(matches!(of(SftpError::NoSpace), SftpFailure::NoSpace));
+    assert!(matches!(
+        of(SftpError::Unsupported),
+        SftpFailure::Unsupported
+    ));
+    assert!(matches!(
+        of(SftpError::Changed { found: None }),
+        SftpFailure::Changed { found: None }
+    ));
+    let meta = SftpMetadata {
+        kind: SftpFileKind::File,
+        size: Some(7),
+        modified: Some(UNIX_EPOCH),
+        permissions: Some(0o600),
+    };
+    match of(SftpError::Changed {
+        found: Some(meta.clone()),
+    }) {
+        SftpFailure::Changed { found: Some(found) } => {
+            assert_eq!(found, SftpMetadataRecord::from(meta.clone()));
+            assert_eq!(SftpMetadata::from(found), meta);
         }
         other => panic!("{other:?}"),
     }
@@ -128,6 +197,7 @@ fn entries_and_metadata_keep_their_fields() {
         (SftpFileKind::Other, SftpFileKindRecord::Other),
     ] {
         assert_eq!(SftpFileKindRecord::from(core), want);
+        assert_eq!(SftpFileKind::from(want), core);
     }
 }
 

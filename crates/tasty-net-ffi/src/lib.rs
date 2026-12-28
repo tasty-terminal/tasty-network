@@ -7,16 +7,16 @@
 //!   gives, owns the connection table and the P2P endpoint, and opens attach links and
 //!   request channels. [`TastyNet::new_with_ssh`] adds an SSH setup in the app's folder:
 //!   SSH targets by alias, attach and request over SSH, remote commands
-//!   ([`TastyNet::ssh_exec`]), SFTP reads ([`TastyNet::sftp`]), the SSH session list
-//!   ([`TastyNet::ssh_sessions`]) and the settings query ([`TastyNet::ssh_inspect`]).
+//!   ([`TastyNet::ssh_exec`]), SFTP reads and writes ([`TastyNet::sftp`]), the SSH session
+//!   list ([`TastyNet::ssh_sessions`]) and the settings query ([`TastyNet::ssh_inspect`]).
 //! - [`parse_invitation`], [`TastyNet::pair`]: pairing with the device whose QR code the app
 //!   scanned. The app shows the code [`PairingCodeListener`] gets and keeps the record.
 //! - [`EventStream`]: the connection table's events and, with an SSH setup, the SSH session
 //!   list's events, pulled with a blocking [`EventStream::next`] on an app thread.
 //! - [`AttachLink`], [`FrameChannel`], [`BulkChannel`], [`RequestChannel`]: the links and
 //!   channels after handshake v2. Frame payloads are the app's.
-//! - [`ExecChannel`], [`SftpSession`], [`SftpReader`]: a remote command and an SFTP session
-//!   over SSH. Their output and file contents are the app's.
+//! - [`ExecChannel`], [`SftpSession`], [`SftpReader`], [`SftpWriter`]: a remote command and an
+//!   SFTP session over SSH. Their output and file contents are the app's.
 //! - [`PeerKeyStore`]: the app's trust store of peer device IDs (TOFU), called only inside a
 //!   connection attempt, on the attempt's thread.
 //! - [`SshPrompt`]: the app's answers to SSH questions (passphrase, password,
@@ -56,6 +56,7 @@ mod records;
 mod sessions;
 mod settings;
 mod sftp;
+mod sftp_write;
 mod ssh;
 mod ssh_error;
 mod store;
@@ -103,6 +104,10 @@ pub use sessions::{
 pub use sftp::{
     SftpEntryRecord, SftpFailure, SftpFileKindRecord, SftpMetadataRecord, SftpReader, SftpSession,
 };
+pub use sftp_write::{
+    SftpReadRecord, SftpRenameKind, SftpStampRecord, SftpWriteFailure, SftpWriteOptionsInput,
+    SftpWriter,
+};
 pub use ssh::{
     KeyFingerprintRecord, MemoryKeyFailure, PortDiscoveryInput, PortModeKind, SshKey,
     SshSettingInput, SshSettingValue, SshSetup, SshTargetFailure, SshTargetInput, SshTargetRecord,
@@ -124,6 +129,8 @@ mod p2p_tests;
 mod sessions_tests;
 #[cfg(test)]
 mod sftp_tests;
+#[cfg(test)]
+mod sftp_write_tests;
 #[cfg(test)]
 mod ssh_error_tests;
 #[cfg(test)]

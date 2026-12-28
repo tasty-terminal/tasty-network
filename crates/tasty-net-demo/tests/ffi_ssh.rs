@@ -20,7 +20,8 @@ use tasty_net_ffi::{
     AttachOptions, CancelHandle, ExecChannel, ExecEventRecord, ExecFailure, ExecOptionsInput,
     ExecStreamKind, ExitRecord, FrameTag, HandshakeFailure, HostKeyQuestionRecord,
     HostKeyReasonKind, KeyboardInteractiveRecord, LinkHolder, MemoryKeyFailure, PortDiscoveryInput,
-    PortModeKind, RequestOptions, SftpFailure, SftpFileKindRecord, SshBackendChoiceRecord,
+    PortModeKind, RequestOptions, SftpFailure, SftpFileKindRecord, SftpRenameKind, SftpSession,
+    SftpStampRecord, SftpWriteFailure, SftpWriteOptionsInput, SshBackendChoiceRecord,
     SshBackendKindRecord, SshFailure, SshKey, SshPrompt, SshPromptError, SshPurposeInput,
     SshSettingInput, SshSettingValue, SshSetup, SshTargetInput, TastyNet, TastyNetConfig,
 };
@@ -952,50 +953,106 @@ fn a_refused_login_in_the_discovery_keeps_its_ssh_failure() {
     ssh.stop();
 }
 
+/// An SFTP session of the bindings to the test OpenSSH sshd, and the folder of its files.
+struct SftpScene {
+    sshd: SshServer,
+    _app: App,
+    tree: TempDir,
+    net: Arc<TastyNet>,
+    session: Arc<SftpSession>,
+}
+
+impl SftpScene {
+    /// None, with a line in the log, where no OpenSSH sshd serves.
+    fn start(what: &str) -> Option<Self> {
+        let sshd = SshServer::start();
+        if sshd.kind() != "openssh" {
+            support::process::log("ffi sftp: no OpenSSH sshd, the Rust server has no SFTP");
+            let _gone = sshd.stop();
+            return None;
+        }
+        let app = App::new(what);
+        std::fs::write(app.config(), "").expect("the configuration");
+        let tree = TempDir::new(&format!("{what}-tree"));
+        let net = app.net(vec![], None);
+        let mut options = sshd.client_options();
+        options.extend([
+            "BatchMode=yes".to_string(),
+            "IdentityAgent=none".to_string(),
+        ]);
+        net.set_ssh_target(
+            "s".to_string(),
+            SshTargetInput {
+                destination: sshd.destination(),
+                port: Some(sshd.port),
+                identity_file: Some(sshd.identity.display().to_string()),
+                options,
+                discovery: None,
+                keys: vec![],
+            },
+        )
+        .expect("target");
+        let session = net.sftp("s".to_string(), None).expect("sftp");
+        Some(Self {
+            sshd,
+            _app: app,
+            tree,
+            net,
+            session,
+        })
+    }
+
+    fn local(&self, name: &str) -> PathBuf {
+        self.tree.path().join(name)
+    }
+
+    fn remote(&self, name: &str) -> String {
+        self.local(name).display().to_string()
+    }
+
+    /// The names in the folder, as the session lists them.
+    fn names(&self) -> Vec<String> {
+        let root = self.tree.path().display().to_string();
+        let mut names: Vec<String> = self
+            .session
+            .list(root)
+            .expect("list")
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn stop(self) {
+        let Self {
+            sshd, net, session, ..
+        } = self;
+        drop((session, net));
+        let _gone = sshd.stop();
+    }
+}
+
+fn write_options() -> SftpWriteOptionsInput {
+    SftpWriteOptionsInput {
+        if_unchanged: None,
+        deadline: None,
+    }
+}
+
 /// E4: SFTP reads over the bindings on the test OpenSSH sshd, and `force_close`.
 #[test]
 fn sftp_reads_and_ends_at_force_close() {
-    let sshd = SshServer::start();
-    if sshd.kind() != "openssh" {
-        support::process::log("ffi sftp: no OpenSSH sshd, the Rust server has no SFTP");
-        let _gone = sshd.stop();
+    let Some(scene) = SftpScene::start("ffi-sftp") else {
         return;
-    }
-    let app = App::new("ffi-sftp");
-    std::fs::write(app.config(), "").expect("the configuration");
-    let tree = TempDir::new("ffi-sftp-tree");
+    };
     let content: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
-    std::fs::write(tree.path().join("f.bin"), &content).expect("f.bin");
-    std::fs::create_dir(tree.path().join("d")).expect("d");
-    std::os::unix::fs::symlink("f.bin", tree.path().join("link")).expect("link");
-    let net = app.net(vec![], None);
-    let mut options = sshd.client_options();
-    options.extend([
-        "BatchMode=yes".to_string(),
-        "IdentityAgent=none".to_string(),
-    ]);
-    net.set_ssh_target(
-        "s".to_string(),
-        SshTargetInput {
-            destination: sshd.destination(),
-            port: Some(sshd.port),
-            identity_file: Some(sshd.identity.display().to_string()),
-            options,
-            discovery: None,
-            keys: vec![],
-        },
-    )
-    .expect("target");
-    let root = tree.path().display().to_string();
-    let session = net.sftp("s".to_string(), None).expect("sftp");
-    let mut names: Vec<String> = session
-        .list(root.clone())
-        .expect("list")
-        .into_iter()
-        .map(|e| e.name)
-        .collect();
-    names.sort();
-    assert_eq!(names, ["d", "f.bin", "link"]);
+    std::fs::write(scene.local("f.bin"), &content).expect("f.bin");
+    std::fs::create_dir(scene.local("d")).expect("d");
+    std::os::unix::fs::symlink("f.bin", scene.local("link")).expect("link");
+    let session = Arc::clone(&scene.session);
+    let root = scene.tree.path().display().to_string();
+    assert_eq!(scene.names(), ["d", "f.bin", "link"]);
     let file = format!("{root}/f.bin");
     assert_eq!(
         session.stat(file.clone()).expect("stat").size,
@@ -1039,8 +1096,295 @@ fn sftp_reads_and_ends_at_force_close() {
         Err(SftpFailure::AlreadyClosed)
     ));
     assert!(matches!(reader.read(10), Err(SftpFailure::SessionLost)));
-    drop((reader, other, session, net));
-    let _gone = sshd.stop();
+    drop((reader, other, session));
+    scene.stop();
+}
+
+/// Why a write that left its target alone failed.
+fn not_sent<T: std::fmt::Debug>(outcome: Result<T, SftpWriteFailure>) -> SftpFailure {
+    match outcome {
+        Err(SftpWriteFailure::NotSent { failure }) => *failure,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// E5: whole-file writes over the bindings, with the check of a stamp and a cancel.
+#[test]
+fn sftp_writes_replace_a_file_and_refuse_one_that_changed() {
+    let Some(scene) = SftpScene::start("ffi-sftp-write") else {
+        return;
+    };
+    let session = &scene.session;
+    let path = scene.remote("f");
+    let write = |data: &[u8], options| session.write(path.clone(), data.to_vec(), options, None);
+    let content: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    write(&content, write_options()).expect("a new file");
+    assert_eq!(
+        session.read_all(path.clone(), 1_000_000).expect("read_all"),
+        content
+    );
+    write(b"short", write_options()).expect("replaced");
+    assert_eq!(std::fs::read(scene.local("f")).expect("f"), b"short");
+
+    let read = session
+        .read_all_stamped(path.clone(), 100)
+        .expect("read_all_stamped");
+    assert_eq!(read.bytes, b"short");
+    assert_eq!(read.stamp.size, Some(5));
+    let part = session
+        .read_at_stamped(path.clone(), 1, 3)
+        .expect("read_at_stamped");
+    assert_eq!((part.bytes, part.stamp), (b"hor".to_vec(), read.stamp));
+    let checked = |stamp| SftpWriteOptionsInput {
+        if_unchanged: Some(stamp),
+        deadline: Some(STEP),
+    };
+    write(b"second", checked(read.stamp)).expect("unchanged");
+    std::fs::write(scene.local("f"), b"another program").expect("a change");
+    match not_sent(write(b"third", checked(read.stamp))) {
+        SftpFailure::Changed { found: Some(found) } => assert_eq!(found.size, Some(15)),
+        other => panic!("{other:?}"),
+    }
+    std::fs::remove_file(scene.local("f")).expect("gone");
+    assert!(matches!(
+        not_sent(write(b"third", checked(read.stamp))),
+        SftpFailure::Changed { found: None }
+    ));
+
+    let cancel = CancelHandle::new();
+    cancel.cancel();
+    assert!(matches!(
+        not_sent(session.write(path.clone(), vec![1], write_options(), Some(cancel))),
+        SftpFailure::Cancelled
+    ));
+    assert!(matches!(
+        not_sent(session.write(
+            scene.remote("none/f"),
+            vec![1],
+            write_options(),
+            Some(CancelHandle::new())
+        )),
+        SftpFailure::NotFound
+    ));
+    assert!(scene.names().is_empty());
+    scene.stop();
+}
+
+/// E5: names are made, renamed and removed, each refusal with its own variant.
+#[test]
+fn sftp_makes_renames_and_removes_files_and_directories() {
+    let Some(scene) = SftpScene::start("ffi-sftp-manage") else {
+        return;
+    };
+    let session = &scene.session;
+    let at = |name: &str| scene.remote(name);
+    session.create_dir(at("d")).expect("create_dir");
+    session.create_file(at("d/a")).expect("create_file");
+    session.create_file(at("b")).expect("create_file");
+    std::fs::write(scene.local("b"), b"b").expect("b");
+    assert_eq!(scene.names(), ["b", "d"]);
+    for again in [session.create_file(at("b")), session.create_dir(at("d"))] {
+        assert!(
+            matches!(again, Err(SftpFailure::AlreadyExists)),
+            "{again:?}"
+        );
+    }
+    let rename = |from: &str, to: &str, how| session.rename(at(from), at(to), how);
+    assert!(matches!(
+        rename("b", "d/a", SftpRenameKind::NoReplace),
+        Err(SftpFailure::AlreadyExists)
+    ));
+    rename("b", "d/a", SftpRenameKind::Replace).expect("replace");
+    assert_eq!(std::fs::read(scene.local("d/a")).expect("d/a"), b"b");
+    assert!(matches!(
+        session.remove_dir(at("d")),
+        Err(SftpFailure::DirNotEmpty)
+    ));
+    rename("d/a", "c", SftpRenameKind::NoReplace).expect("move");
+    session.remove_dir(at("d")).expect("remove_dir");
+    session.remove_file(at("c")).expect("remove_file");
+    assert!(scene.names().is_empty());
+    for missing in [
+        session.remove_file(at("none")),
+        rename("none", "new", SftpRenameKind::NoReplace),
+    ] {
+        assert!(matches!(missing, Err(SftpFailure::NotFound)), "{missing:?}");
+    }
+    scene.stop();
+}
+
+/// E5: an upload in pieces, and the ways it ends without a file: a name that exists, `abort`,
+/// a drop, the deadline while the app hands nothing over, and `force_close`.
+#[test]
+fn an_sftp_upload_takes_pieces_and_leaves_nothing_when_it_ends_early() {
+    let Some(scene) = SftpScene::start("ffi-sftp-upload") else {
+        return;
+    };
+    let session = &scene.session;
+    let closed = |e: Result<(), SftpWriteFailure>| {
+        assert!(matches!(not_sent(e), SftpFailure::AlreadyClosed));
+    };
+    let content: Vec<u8> = (0..900_000u32).map(|i| (i % 253) as u8).collect();
+    let open = |name: &str| {
+        session
+            .open_upload(scene.remote(name), write_options())
+            .expect("open_upload")
+    };
+    let writer = open("up");
+    for piece in content.chunks(200_000) {
+        writer.write(piece.to_vec()).expect("a piece");
+        writer.write(vec![]).expect("an empty piece");
+    }
+    assert_eq!(writer.finish().expect("finish"), 900_000);
+    assert!(std::fs::read(scene.local("up")).expect("up") == content);
+    closed(writer.write(vec![1]));
+    closed(writer.finish().map(|_| ()));
+
+    let writer = open("up");
+    assert!(matches!(
+        not_sent(writer.write(b"again".to_vec())),
+        SftpFailure::AlreadyExists
+    ));
+    closed(writer.write(vec![1]));
+
+    // An upload with a stamp fails for a name that exists and for a new one.
+    let with_stamp = |name: &str| {
+        let options = SftpWriteOptionsInput {
+            if_unchanged: Some(SftpStampRecord {
+                modified: None,
+                size: Some(1),
+            }),
+            deadline: Some(STEP),
+        };
+        let writer = session
+            .open_upload(scene.remote(name), options)
+            .expect("open_upload");
+        not_sent(writer.finish())
+    };
+    assert!(matches!(with_stamp("up"), SftpFailure::AlreadyExists));
+    assert!(matches!(
+        with_stamp("new"),
+        SftpFailure::Changed { found: None }
+    ));
+    assert_eq!(scene.names(), ["up"]);
+    assert!(std::fs::read(scene.local("up")).expect("up") == content);
+
+    // The upload reads its first piece once the temporary file is open.
+    let writer = open("aborted");
+    writer.write(content.clone()).expect("a piece");
+    writer.abort();
+    assert_eq!(scene.names(), ["up"]);
+    closed(writer.write(vec![1]));
+    writer.abort();
+
+    // A dropped writer lets the next write of the session go on, after its file is gone.
+    let writer = open("dropped");
+    writer.write(content.clone()).expect("a piece");
+    drop(writer);
+    session
+        .write(scene.remote("after"), vec![1], write_options(), None)
+        .expect("write");
+    assert_eq!(scene.names(), ["after", "up"]);
+
+    let options = SftpWriteOptionsInput {
+        if_unchanged: None,
+        deadline: Some(Duration::from_millis(500)),
+    };
+    let writer = session
+        .open_upload(scene.remote("late"), options)
+        .expect("open_upload");
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(matches!(
+        not_sent(writer.write(vec![1])),
+        SftpFailure::TimedOut
+    ));
+    assert_eq!(scene.names(), ["after", "up"]);
+
+    let writer = open("lost");
+    writer.write(vec![1]).expect("a piece");
+    session.force_close().expect("force_close");
+    let lost = writer.finish();
+    assert!(matches!(not_sent(lost), SftpFailure::SessionLost));
+    assert!(!scene.local("lost").exists());
+    closed(session.write(scene.remote("x"), vec![1], write_options(), None));
+    closed(
+        session
+            .open_upload(scene.remote("x"), write_options())
+            .map(|_| ()),
+    );
+    assert!(matches!(
+        session.create_dir(scene.remote("x")),
+        Err(SftpFailure::AlreadyClosed)
+    ));
+    scene.stop();
+}
+
+/// An abort from another thread ends an upload that waits for the app or for its turn.
+#[test]
+fn an_abort_ends_an_upload_that_waits_for_another() {
+    let Some(scene) = SftpScene::start("ffi-sftp-abort") else {
+        return;
+    };
+    let open = |name: &str| {
+        scene
+            .session
+            .open_upload(scene.remote(name), write_options())
+            .expect("open_upload")
+    };
+    let first = open("first");
+    first.write(vec![1]).expect("a piece");
+    // Its write waits, as the first upload is the session's one write.
+    let second = open("second");
+    let (tx, rx) = mpsc::channel();
+    let waiting = Arc::clone(&second);
+    let app = std::thread::spawn(move || tx.send(waiting.write(vec![2])));
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+    second.abort();
+    let ended = rx.recv_timeout(STEP).expect("the write returns");
+    assert!(matches!(not_sent(ended), SftpFailure::Cancelled));
+    app.join().expect("the app's thread").expect("sent");
+    assert_eq!(first.finish().expect("finish"), 1);
+    assert_eq!(scene.names(), ["first"]);
+    drop((first, second));
+    scene.stop();
+}
+
+/// `force_close` ends the uploads that wait for the app and for their turn, with no other call
+/// on their writers.
+#[test]
+fn a_force_close_ends_the_uploads_that_wait() {
+    let Some(scene) = SftpScene::start("ffi-sftp-close") else {
+        return;
+    };
+    let open = |name: &str| {
+        scene
+            .session
+            .open_upload(scene.remote(name), write_options())
+            .expect("open_upload")
+    };
+    let first = open("first");
+    first.write(vec![1]).expect("a piece");
+    // Its write waits, as the first upload is the session's one write.
+    let second = open("second");
+    let (tx, rx) = mpsc::channel();
+    let (waiting, sender) = (Arc::clone(&second), tx.clone());
+    let app = std::thread::spawn(move || sender.send(waiting.write(vec![2])));
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+    scene.session.force_close().expect("force_close");
+    let ended = rx.recv_timeout(STEP).expect("the write returns");
+    assert!(matches!(not_sent(ended), SftpFailure::SessionLost));
+    app.join().expect("the app's thread").expect("sent");
+    // The second upload got its turn, so the first one is over already.
+    let finishing = Arc::clone(&first);
+    let app = std::thread::spawn(move || tx.send(finishing.finish().map(|_| ())));
+    let ended = rx.recv_timeout(STEP).expect("the finish returns");
+    assert!(matches!(not_sent(ended), SftpFailure::SessionLost));
+    app.join().expect("the app's thread").expect("sent");
+    for name in ["first", "second"] {
+        assert!(!scene.local(name).exists(), "{name}");
+    }
+    drop((first, second));
+    scene.stop();
 }
 
 /// The middle line of a key file's text: a piece only that key has.
