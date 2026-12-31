@@ -2838,11 +2838,8 @@ fn a_key_file_that_does_not_answer_holds_no_runtime_worker() {
     drop(end);
 }
 
-// Retrying a refused tunnel channel by its reason code (docs/design/ssh-backends.md "리스너
-// 판정", conductor M4 2단계 D6).
-
-/// A channel the server refuses with code 1 or 3 is not retried, with code 4 it is: the code
-/// the verdict gives for the connection decides.
+/// The server can refuse a channel because of a temporary resource shortage (code 4).
+/// Policy and channel type errors (codes 1 and 3) persist across retries.
 #[test]
 fn a_refused_tunnel_channel_is_retried_only_for_a_passing_reason() {
     use crate::embedded::test_server::{DirectReply, ExecReply, TestServer};
@@ -2870,12 +2867,8 @@ fn a_refused_tunnel_channel_is_retried_only_for_a_passing_reason() {
     }
 }
 
-// Naming the local connection before it is made (docs/design/ssh-backends.md "리스너 판정",
-// conductor M4 2단계 D7).
-
-/// A local connection to `tunnel` and its verdict, made as the transport makes them: the
-/// verdict is taken, the socket is bound to a loopback port, the verdict names that address,
-/// and then the socket connects.
+/// Bind before connecting so the verdict can identify the connection by its local
+/// address even if the listener accepts the connection immediately.
 /// The calling test shares the loopback port lock (`crate::test_ports`) through the
 /// `TestServer` behind `tunnel`.
 fn connect_named(tunnel: &crate::SshTunnel) -> (crate::ListenerVerdict, std::net::TcpStream) {
