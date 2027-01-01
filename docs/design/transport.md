@@ -71,6 +71,7 @@ transport의 P2P 어댑터와 `tasty-net-p2p` 의존은 feature `p2p` 뒤에 있
 | 항목 | 지금 자리 | 비고 |
 |---|---|---|
 | `P2pTransport`, `P2pListener`, `P2pListenerConfig`, `P2pInbound` | `src/p2p/`, `src/lib.rs` 다시 내보내기 | 모듈 `p2p`째 빠진다 |
+| `AppEvent` 다시 내보내기, `ConnectionTable::app_event` | `src/reject.rs`, `src/lib.rs`, `src/connection_table/lifecycle.rs` | 앱 수명 이벤트는 `tasty-net-p2p`가 정의한다 |
 | `P2pCloseReason` 다시 내보내기 | `src/reject.rs`, `src/lib.rs` | 정의는 `tasty-net-p2p`에 있다 |
 | `ConnectError::P2p(P2pError)` | `src/transport.rs` | `ConnectError`는 `#[non_exhaustive]` |
 | `HandshakeError::Closed(P2pCloseReason)` | `src/reject.rs` | `HandshakeError`는 `#[non_exhaustive]` |
@@ -81,6 +82,7 @@ transport의 P2P 어댑터와 `tasty-net-p2p` 의존은 feature `p2p` 뒤에 있
 | `ChannelControl::close_reason`(기본 구현이 있는 trait 메서드), `Link::close_reason` | `src/channel.rs`, `src/link.rs` | 반환 타입이 `P2pCloseReason`이다 |
 
 - 원인 코드 문자열 `p2p_connect_failed`·`p2p_closed`와 `tasty-net-p2p`의 원인 이름은 꺼진 빌드에서 나오지 않을 뿐 다른 뜻으로 다시 쓰지 않는다.
+- 두 빌드에 `lifecycle.*` 설정 키와 조회·설정 메서드, `OnNetworkChange`·`InBackground`, `ConnectOptions::home`·`is_home`, `ConnectionInfo.home`, `Cause`의 앱·망 원인 네 가지가 남는다. `p2p`가 꺼져 있으면 항상 포그라운드이고 망이 있는 것으로 동작한다.
 - 남는 공개 항목: `TransportKind::P2p`, `DialAuth::P2p`, `PathKind::P2pUdp`, `EdgeTransport::P2pUdp`, `HandshakeError::PeerMismatch`, `ConnectError::SelfAttach`, `Cause::P2pUnavailable`, `P2pFailureKind`, `ConnectionInfo.p2p_id`, `accept_p2p_handshake`, `settings::P2P_ACCEPT_QUEUE_LIMIT`과 `DEFAULTS`의 `p2p.accept_queue_limit` 행. 설정 조회에는 P2P 받는 쪽이 없으므로 그 행이 보이지 않는다(`ssh_transport.*` 행과 같다).
 - 꺼진 빌드의 `ConnectError::SelfAttach`는 연결 목록에서 `Cause::HandshakeFailed`(재시도 안 함)로 분류한다. `ConnectError::is_retryable`의 `SelfAttach`가 false인 것과 같다. 꺼진 빌드에서 그 변형을 내는 곳은 없다(만드는 곳은 P2P 어댑터뿐이다).
 - 꺼진 빌드에서 handshake의 실패 분류는 QUIC 종료 코드를 보지 않는다. 채널이 종료 코드를 주지 않는 지금의 SSH·메모리 채널 순서와 같다.
@@ -403,6 +405,7 @@ ACK 뒤 순서 채널의 첫 Control(descriptor, O2)은 언제나 workspace 제�
 |---|---|---|---|---|
 | `id`, `previous`, `parent` | 위 "항목의 단위와 ID" | 터널 항목 | TCP 연결 항목. bulk면 `parent` | QUIC 연결 항목 |
 | `peer` | 상대 기기 ID, 인스턴스 ID(handshake 뒤), 소비자가 준 표시 이름. `instance_verified`는 인스턴스 ID를 handshake가 확인했는지다. 인스턴스 ID는 이 끝의 비밀을 가린 표시형이다(`PeerInfo::shown_instance_id`, 발견 레코드의 값은 그 레코드의 토큰으로 가린다, 위 "상대 글의 비밀 가림"). 같은 상대 판정에는 쓰지 않는다 | handshake가 확인한 값. handshake 전에는 발견 레코드의 인스턴스 ID를 `instance_verified = false`로 싣고, handshake 전에 끝난 연결은 그 값으로 남는다 | handshake가 확인한 값 | QUIC가 확인한 기기 ID + handshake의 인스턴스 ID |
+| `home` | `ConnectOptions::home(true)`로 표시한 홈 대상. 기본은 거짓이다. 기존 항목을 재연결할 때 `Redialer`가 대기 항목과 시도 옵션에 물려준다 | 공유 터널에 홈 대상이 합류하면 참 | 거짓 | 홈 대상의 등록을 붙들 때 쓴다 |
 | `path` | `PathKind`(관측한 자리) | `ssh_forward` · `ssh_role_reversed`(프로필이 고른 방향. 터널 위 각 링크의 실제 방향은 `links`의 holder와 `direction`에 있다) | `ssh_inbound`(루프백으로 받은 연결. 이 쪽은 SSH인지 알 수 없고 루프백 포트가 SSH 포워딩 전용이라는 tasty의 전제를 따른다, [위협 모델](threat-model.md) T2·T3) | `p2p_udp` |
 | `direction` | 항목 위 attach 링크들의 방향 요약. 링크가 하나면(또는 모두 같으면) 그 방향 `forward`(holder = dialer) · `role_reversed`(holder = acceptor), 방향이 다른 링크가 섞이면 `mixed`, attach 링크가 없으면 `none`. 엣지 값은 이 요약이 아니라 링크마다 정한다(아래 "토폴로지와의 관계") | 위 규칙 | 받는 쪽 항목은 채널 하나라 그 링크의 holder | 위 규칙 |
 | `local_side` | 이 기기가 물리 연결을 열었는지 받았는지(`dialer` · `acceptor`) | `dialer` | `acceptor` | P2P `side` |
@@ -417,9 +420,13 @@ ACK 뒤 순서 채널의 첫 Control(descriptor, O2)은 언제나 workspace 제�
 | `applied` | 이 연결에 적용된 설정값. 항목마다 `{key, value, source}`. 재연결 시도 번호와 다음 시도까지 남은 시간은 `redial` 필드에 있다 | 적용된 시간 값(`LinkTimeouts`, `redial.*`, `ssh_transport.*`)과 SSH 크레이트의 수·시간 설정값(`embedded.*` 제외), 각 출처(`default`·`configured`, 대상의 ssh 옵션이나 `ssh.overrides`가 이긴 `ConnectTimeout`은 `target`·`override`, 위 "전송 설정값"). 한 터널 위 링크·채널은 시간 값이 서로 다를 수 있어, 항목의 `link.*`는 항목을 처음 `connected`로 만든 채널의 값이고 링크마다의 값은 `links`의 `applied`에 있다 | 적용된 시간 값과 출처 | P2P 연결의 `applied`(출처 `server` 포함)·`attempt`를 그대로. `applied`에는 그 위 링크의 `link.*` 값도 함께 있고, `attempt`는 항목의 `attempt` 필드다 |
 | `ssh` | SSH 백엔드의 선택과 해석(`transport` `ssh` feature 빌드에만). `SshEntryInfo{backend, resolved, config_notes, session_id}`([SSH 백엔드 연결 정보](ssh-backends.md#transport-연결-목록)). `session_id`는 그 커넥터의 [SSH 세션 목록](ssh-backends.md#ssh-세션-목록)(`SshTransport::connector().sessions()`)의 같은 세션 번호다 | 백엔드를 고른 직후 채운다. 고르지 못한 시도도 이유(`not_found{searched}`)가 남는다. 원인 `ssh_backend_unavailable`(프로그램 없음, 재시도함)·`ssh_config_refused`(해석 거부, 재시도하지 않음)·`target_mismatch`(포트 발견과 터널의 대상이 다름, 재시도하지 않음)·`local_network_denied`(앱의 지역망 판정이 거절, 재시도하지 않음)·`local_network_blocked`(Android가 지역망 연결을 막음, 재시도하지 않음) | `None` | `None` |
 
+- 앱 수명의 `app_background`, `app_foreground`, `network_changed`, `network_lost`는 재시도할 수 있는 원인이다. 망 변경으로 닫는 SSH 터널은 `network_changed`, P2P 연결은 `p2p_closed`(코드 0, `closed`)로 끝난다.
 - 같은 SSH 터널을 양쪽에서 보면 항목은 두 기기에 하나씩(받는 쪽은 채널마다) 생긴다. 토폴로지 엣지는 attach 링크마다 하나이고 양쪽 보고를 `link_id`로 합쳐 하나로 만든다(아래 "토폴로지와의 관계").
 
 ### 보관 상한과 재연결 도우미
+
+- [앱 수명](mobile.md#앱-수명) 이벤트를 받으면 망이 있고, 포그라운드이거나 `lifecycle.background_redial = keep`이거나 홈 대상이면서 `lifecycle.home_background = keep`인 경우에만 다시 건다. 멈춘 동안 `next_attempt_in`은 없고 망이 없는 시간은 `give_up_after`에서 뺀다. 조건이 다시 맞거나 망이 바뀌면 즉시 한 번 시도하고 대기 간격을 처음으로 되돌린다.
+- `ConnectionTableConfig`가 SSH 터널과 홈 대상 정책을, `RedialerConfig`가 백그라운드 재연결 정책을 정한다. 홈 대상 유지 정책은 연결 목록에서 끝나지 않은 `p2p_udp` 홈 항목이 있는 동안 그 표에 연결한 `P2pTransport`의 endpoint에 등록 유지를 요청한다.
 
 - 이력 상한: 항목마다 `connections.history_limit`(기본 32)개다. 넘치면 오래된 것부터 버리고 버린 수를 센다. 근거: 재연결 몇 번 분량의 상태 전이와 주소 변화를 담는다. P2P의 `history.limit`과 같은 값이다.
 - 끝난 항목: `disconnected` 항목은 `connections.keep_closed`(기본 16)개까지 최근 것만 남기고 지운다. 근거: 끊긴 이유를 사용자가 볼 수 있게 하되 목록이 끝없이 자라지 않게 한다. 재연결 사슬(`previous`)이 지워진 항목을 가리키면 조회에 `previous_dropped`로 보인다.
@@ -431,12 +438,15 @@ ACK 뒤 순서 채널의 첫 Control(descriptor, O2)은 언제나 workspace 제�
 | `connections.history_limit` | 32 | 위 |
 | `connections.keep_closed` | 16 | 위 |
 | `connections.event_queue_limit` | 256 | 위 |
+| `lifecycle.ssh_on_network_change` | `reconnect` | 범위 `reconnect`·`keep`. SSH 터널은 TCP라 로컬 주소가 바뀌면 이어지지 않는다. keepalive가 끊김을 볼 때까지(`ssh.server_alive_interval × ssh.server_alive_count_max`) 기다리지 않는다 |
+| `lifecycle.home_background` | `pause` | 범위 `pause`·`keep`. OS 허가가 앱 몫이라 기본은 다른 대상과 같다 |
 | `redial.initial` | 500 ms | `tasty-net-ssh` `Backoff::new()`의 처음 간격과 같다. 지금 tasty 자동 재attach가 그 `Backoff`를 쓴다 |
 | `redial.multiplier` | 2 | 같은 `Backoff`의 배수 |
 | `redial.max_delay` | 30 s | 같은 `Backoff`의 상한. 상대 기기가 돌아온 뒤 30초 안에 다시 붙는다 |
 | `redial.jitter` | 0.2 | 지금 tasty가 backoff 간격에 0.8~1.2배를 곱하는 것과 같은 폭. 같은 때 끊긴 링크들이 같은 때 다시 걸지 않게 |
 | `redial.give_up_after` | 300 s | 끊김을 판정한 때부터 다시 거는 시간. 지금 tasty 설정 "재연결 시도 시간"의 기본 300과 같다. 0이면 자동 재연결을 하지 않는다. 지나면 `disconnected{cause: redial_exhausted}` |
 | `redial.max_attempts` | 0(횟수 상한 없음, 위 시간으로만 끝냄) | 상한을 주면 그 횟수 뒤 같은 원인으로 끝낸다 |
+| `lifecycle.background_redial` | `pause` | 범위 `pause`·`keep`. 실행이 멈출 앱에서 backoff 시도를 쓰지 않고, 복귀 때 바로 시도한다 |
 
 - backoff는 새 항목이 `connected`가 되면 처음 간격으로 돌아간다(`Backoff::reset`과 같다). 다시 거는 대상이 아닌 끊김(사용자가 끊음, 상대가 강제로 끊음, `is_retryable()`이 false)에는 `Redialer`가 움직이지 않는다.
 - 조회: 위 값은 `ConnectionTable::settings()`와 `Redialer::settings()`가 `{key, value, source}`로 돌려준다. 바꾸기는 `ConnectionTableConfig`·`RedialerConfig`로 준다. 이 값들은 [크레이트 구성](crates.md#설정값-규칙)의 규칙을 처음부터 따른다. transport의 다른 시간·횟수·상한은 위 "전송 설정값"이다.

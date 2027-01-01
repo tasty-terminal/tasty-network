@@ -10,7 +10,7 @@ use tasty_net_identity::{DeviceId, StoreError};
 /// values, so the enum is defined there and shown here again (docs/design/handshake.md "QUIC
 /// 종료 코드").
 #[cfg(feature = "p2p")]
-pub use tasty_net_p2p::P2pCloseReason;
+pub use tasty_net_p2p::{AppEvent, P2pCloseReason};
 #[cfg(feature = "ssh")]
 use tasty_net_ssh::{ChannelOpenRefused, RemoteListenerAbsent};
 

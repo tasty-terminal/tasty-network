@@ -113,7 +113,7 @@ pub use memory::{MemoryListener, MemoryTransport, memory_channel_pair, memory_tr
 pub use p2p::{P2pInbound, P2pListener, P2pListenerConfig, P2pTransport};
 pub use redial::{RedialError, Redialer, RedialerConfig};
 #[cfg(feature = "p2p")]
-pub use reject::P2pCloseReason;
+pub use reject::{AppEvent, P2pCloseReason};
 pub use reject::{HandshakeError, RejectReason, TooOldEvidence};
 pub use request::{
     RESPONSE_TOO_LARGE, RequestClient, RequestError, RequestHandler, RequestServer, ServeError,
@@ -121,7 +121,7 @@ pub use request::{
 pub use role::{Holder, Roles, Side, roles};
 #[cfg(feature = "ssh")]
 pub use settings::LOCAL_CONNECT_TIMEOUT;
-pub use settings::{DEFAULT_DRAIN_CAP, DEFAULT_MAX_HANDSHAKES};
+pub use settings::{DEFAULT_DRAIN_CAP, DEFAULT_MAX_HANDSHAKES, InBackground, OnNetworkChange};
 #[cfg(feature = "ssh")]
 pub use ssh::{FORWARDED_SEPARATOR, SshTransport};
 pub use transport::{

@@ -156,29 +156,20 @@ TastyNet::app_event(AppEvent)         // tasty-net-ffi: 위 둘에 차례로 넘
 - `AppEvent`는 `tasty-net-p2p`가 정의하고 transport가 feature `p2p`일 때 다시 내보낸다(`P2pCloseReason`과 같은 방식, [크레이트 구성](crates.md#p2p-크레이트-격리)).
 - 이벤트는 연결 목록과 P2P 상태 기계의 전이 원인(`app_background`, `app_foreground`, `network_changed`, `network_lost`, 붙들기의 `background_hold`·`background_hold_released`, 설정 바뀜의 `setting_changed`)으로 기록된다.
 - 데스크톱 소비자는 부르지 않아도 된다. 부르지 않으면 지금의 동작 그대로다.
-- 이 API의 구현은 후속 작업이다. P2P 상태 기계에 아래 `Paused` 상태와 전이를 더하는 일, [P2P](p2p.md#상태-기계) 표를 고치는 일도 그 작업이 한다.
+- `P2pEndpoint`의 `app_event`·`hold_background_registration(bool)`·`set_background_registration(bool)`은 입력을 큐에 넣고 돌아온다. 꺼졌거나 닫힌 endpoint는 무시한다. 실행 중 설정 변경은 `true`가 `keep`이고 반영 뒤 조회 출처는 `configured`다.
+- `ConnectionTable::app_event`는 feature `p2p`에서 받는다. SSH 터널 종료를 기다릴 수 있으므로 차단 호출이 가능한 스레드에서 부른다. 두 곳으로 전달하는 FFI `TastyNet::app_event`는 후속 작업이다.
 
 ### 이벤트 처리 규칙
 
 - 이벤트는 들어온 순서대로 두 값을 바꾼다: 앞·뒤(`Foreground`·`Background`), 망 있음·없음(`NetworkChanged`는 있음, `NetworkLost`는 없음). 처음 값은 앞·망 있음이다. 같은 값이 다시 오면 값은 그대로이고, `NetworkChanged`만은 값이 같아도 "망 바뀜" 처리를 한다.
 - endpoint는 이벤트마다 두 값과 붙들기 값 하나로 목표를 다시 계산한다. 목표가 "등록"인 조건은 `망 있음 && (앞 || lifecycle.background_registration = keep || 붙들기)`이고, 아니면 "멈춤"이다. 늦게 온 `NetworkChanged`가 백그라운드에서 등록을 다시 켜지 않는 것은 이 규칙 때문이다.
-- 붙들기 값은 transport가 준다. p2p는 어느 대상이 `home`인지 모르기 때문이다(`home`은 transport의 연결 옵션이다). transport는 `home` 표시가 있는 P2P 대상이 하나라도 있고 `lifecycle.home_background = keep`일 때 `P2pEndpoint::hold_background_registration(true)`를, 그 조건이 풀리면 `false`를 부른다. 처음 값은 `false`다. 이 호출도 이벤트처럼 목표를 다시 계산하고, 전이 원인은 `background_hold`(켜짐)·`background_hold_released`(꺼짐)다.
-- 전이는 목표로 정한다. 아래 표의 원인은 모두 "그 이벤트 뒤 다시 계산한 목표"로 걸러진다: 목표가 "멈춤"인 동안에는 어떤 원인으로도 `Connecting`·`Backoff`로 가지 않고(재시도할 오류도 `Paused`로 간다), 목표가 "등록"인 동안에는 `Paused`로 가지 않는다. 실행 중에 `lifecycle.background_registration`이 어느 방향으로 바뀌든 목표를 다시 계산하고 그 목표의 기존 행을 따른다(원인 `setting_changed`).
+- 붙들기 값은 transport가 준다. p2p는 어느 대상이 `home`인지 모르기 때문이다(`home`은 transport의 연결 옵션이다). transport는 `home` 표시가 있는 P2P 대상이 하나라도 있고 `lifecycle.home_background = keep`일 때 [약한 핸들](p2p.md#endpoint와-런타임)로 `BackgroundRegistration::hold(true)`를 부르고, 그 조건이 풀리면 `hold(false)`를 부른다. 처음 값은 `false`다. 이 호출도 이벤트처럼 목표를 다시 계산하고, 전이 원인은 `background_hold`(켜짐)·`background_hold_released`(꺼짐)다.
+- 전이는 목표로 정한다. [P2P 전이 표](p2p.md#endpoint)의 원인은 모두 "그 이벤트 뒤 다시 계산한 목표"로 걸러진다: 목표가 "멈춤"인 동안에는 어떤 원인으로도 `Connecting`·`Backoff`로 가지 않고(재시도할 오류도 `Paused`로 간다), 목표가 "등록"인 동안에는 `Paused`로 가지 않는다. 실행 중에 `lifecycle.background_registration`이 어느 방향으로 바뀌든 목표를 다시 계산하고 그 목표의 기존 행을 따른다(원인 `setting_changed`).
 - 예정된 닫기: `Registered`에서 목표가 "멈춤"이 되면(`app_background`, `background_hold_released`, `setting_changed`) 바로 닫지 않고 `lifecycle.background_grace` 뒤로 닫기를 예약한다(`network_lost`는 예약 없이 바로 `Paused`). 예약이 끝나기 전에 목표가 다시 "등록"이 되면(`app_foreground`, `background_hold`, 설정 바뀜) 예약을 취소한다. endpoint는 `Registered` 그대로이고 이력에는 취소한 원인만 남는다. 예약이 끝나는 때에 목표를 한 번 더 보고, 그때도 "멈춤"일 때만 닫는다.
 
-### endpoint 상태 (p2p.md에 더할 것)
+### endpoint 상태
 
-| 전이 | 원인(그 뒤 목표) |
-|---|---|
-| `Registered` → `Paused` | 예약한 닫기가 끝남(목표 "멈춤", 서버 연결을 코드 0으로 닫음), `network_lost`(바로) |
-| `Registered`(닫기 예약 중, 목표 "멈춤") → `Paused` | 조정 연결이 예약보다 먼저 끊김(`idle_timeout`, `io` 등 P2P 정본이 `Backoff`로 보내는 원인). 목표가 "멈춤"이므로 `Backoff`로 가지 않는다. 예약을 지우고 backoff 대기도 만들지 않는다. 원인은 끊긴 원인 그대로 남긴다. `Stopped`로 가는 재시도하지 않는 원인(`superseded`·`access_denied` 등)은 P2P 정본 그대로 `Stopped`다 |
-| `Registered`(닫기 예약 중, 목표 "멈춤") → `Paused` | `network_changed`. 옛 망의 조정 연결을 예약 끝까지 둘 까닭이 없으므로 예약을 지우고 바로 코드 0으로 닫는다. 다시 등록은 목표가 "등록"이 될 때(`Paused → Connecting`)다 |
-| `Connecting`·`Backoff` → `Paused` | `app_background`, `background_hold_released`, `setting_changed`, `network_lost`(모두 목표 "멈춤"일 때, 바로). 하던 시도와 backoff 대기를 멈춘다 |
-| `Paused` → `Connecting` | `app_foreground`, `background_hold`, `network_changed`, `setting_changed`(목표 "등록"일 때). backoff 시도 번호를 1로 되돌린다. `network_lost` 뒤 망이 없으면 `app_foreground`로도 나가지 않는다 |
-| `Backoff` → `Connecting` | `network_changed`(목표 "등록"일 때, 대기를 끝내고 바로, 시도 번호 1). 목표가 "멈춤"이면 위 `Paused` 행이다 |
-| `Registered` → `Connecting` | `network_changed`(목표 "등록"일 때, 아래 "망 바뀜") |
-
-- `Paused`가 싣는 값: 원인, 멈춘 시각. 소켓 `L`은 닫지 않는다(P2P를 끄는 것이 아니다).
+상태와 전이의 정본은 [P2P의 endpoint 표](p2p.md#endpoint)다. 닫기 예약 자체는 이벤트를 내지 않는다. 유예가 끝나면 목표를 멈춤으로 바꾼 원인과 멈춘 시각이 `Paused`에 남는다. 유예 중 조정 연결이 먼저 끊기면 끊긴 원인이 남고 재시도 대기는 없다. 재시도하지 않는 원인은 그대로 `Stopped`로 간다.
 
 ### 망 바뀜 (`NetworkChanged`)
 
@@ -186,13 +177,13 @@ P2P 정본의 흐름 번호([P2P 흐름](p2p.md#흐름))로 적는다.
 
 | 상태 | 하는 일 |
 |---|---|
-| `Registered` | 목표가 "등록"이면 조정 연결(서버와의 QUIC 연결)을 코드 0(`closed`)으로 닫고 backoff 없이 흐름 1~4(흐름 14와 같다, 시도 번호 1)를 한다. 옛 연결은 로컬에서 먼저 닫고 퇴역시킨다. 옛 경로가 이미 죽어 CLOSE가 서버에 가지 않으면 서버는 새 등록 때 옛 연결에 `superseded`(코드 2)를 보낼 수 있다([rendezvous](rendezvous.md#메시지-표)). 퇴역한 조정 연결에서 오는 종료는 원인과 관계없이 endpoint 전이에 반영하지 않으므로, 그 `superseded`가 endpoint를 `Stopped`로 보내지 않는다. 서버는 등록 제거를 연결로 가려서 하므로 새 등록은 지워지지 않는다. 조정 연결이 새 망에서 살아 있는지 판정하지 않고 늘 다시 맺는다. 근거: rendezvous 프로토콜에는 등록 뒤 서버가 답하는 요청이 없어(흐름 4 `nat_report`도 응답이 없다) 새 망으로 보낸 것이 전달됐다는 증거를 받을 수 없다. quinn `Connection`에는 ping API가 없고, `Connection::stats()`의 `udp_rx.datagrams`는 패킷 인증 전에 늘고 같은 연결의 아무 패킷이나 세므로 증거가 아니다. 흐름 3(STUN)은 조정 연결 밖이다. 다시 맺는 비용은 QUIC handshake와 `hello`·`welcome` 한 번이고 망 바뀜은 드물다 목표가 "멈춤"(닫기 예약 중)이면 위 전이 표의 `network_changed` → `Paused` 행대로 바로 닫고 다시 맺지 않는다 |
+| `Registered` | 목표가 "등록"이면 조정 연결(서버와의 QUIC 연결)을 코드 0(`closed`)으로 닫고 backoff 없이 흐름 1~4(흐름 14와 같다, 시도 번호 1)를 한다. 옛 연결은 로컬에서 먼저 닫고 퇴역시킨다. 옛 경로가 이미 죽어 CLOSE가 서버에 가지 않으면 서버는 새 등록 때 옛 연결에 `superseded`(코드 2)를 보낼 수 있다([rendezvous](rendezvous.md#메시지-표)). 퇴역한 조정 연결에서 오는 종료는 원인과 관계없이 endpoint 전이에 반영하지 않으므로, 그 `superseded`가 endpoint를 `Stopped`로 보내지 않는다. 서버는 등록 제거를 연결로 가려서 하므로 새 등록은 지워지지 않는다. 조정 연결이 새 망에서 살아 있는지 판정하지 않고 늘 다시 맺는다. 근거: rendezvous 프로토콜에는 등록 뒤 서버가 답하는 요청이 없어(흐름 4 `nat_report`도 응답이 없다) 새 망으로 보낸 것이 전달됐다는 증거를 받을 수 없다. quinn `Connection`에는 ping API가 없고, `Connection::stats()`의 `udp_rx.datagrams`는 패킷 인증 전에 늘고 같은 연결의 아무 패킷이나 세므로 증거가 아니다. 흐름 3(STUN)은 조정 연결 밖이다. 다시 맺는 비용은 QUIC handshake와 `hello`·`welcome` 한 번이고 망 바뀜은 드물다. 목표가 "멈춤"(닫기 예약 중)이면 P2P 전이 표의 `network_changed` → `Paused` 행대로 바로 닫고 다시 맺지 않는다 |
 | `Connecting` | 하던 시도를 그대로 둔다(새 망에서 흐름 1부터 하고 있다) |
-| `Backoff`·`Paused` | 위 전이 표대로 흐름 1~4를 한다 |
+| `Backoff`·`Paused` | 목표가 "등록"이면 P2P 전이 표대로 흐름 1~4를 한다. 목표가 "멈춤"이면 `Paused`에 머문다 |
 
 - 소켓 `L`은 다시 열지 않는다. wildcard 바인딩이면 새 망에서도 같은 소켓으로 보낼 수 있다. 보내기가 io 오류로 실패하면 기존 `Registered → Backoff`(`io`) 규칙을 탄다.
 - 진행 중인 펀칭(`Requesting`~`Handshaking`)은 원인 `network_changed`로 끝낸다. A는 남은 시도가 있으면 `RetryWait`, B는 `Closed`다. 옛 망의 후보로 프로브를 보내지 않기 위해서다.
-- 새 펀칭(흐름 6)은 새 망의 흐름 4(`nat_report`)가 끝난 뒤에만 시작한다. 그 전에 온 연결 요청은 흐름 4가 끝날 때까지 기다린다.
+- 망 바뀜 표시는 재등록이 실패하거나 등록이 멈춰도 남는다. 새 펀칭(흐름 6)과 재시도는 `Connecting`·`Registered`에서만 새 등록의 첫 `nat_report`(흐름 4)가 큐에 들어가기를 기다린다. `Backoff`·`Paused`·`Stopped`에서는 `RendezvousUnavailable`로 바로 끝난다([P2P의 정착 대기](p2p.md#endpoint)).
 - `Connected` P2P 연결은 `lifecycle.p2p_on_network_change`를 따른다. `reconnect`(기본)면 원인 `network_changed`로 닫고 transport가 위 조건(새 `nat_report` 뒤)에서 새 펀칭으로 다시 맺는다. `keep`이면 [주소 바뀜](p2p.md#주소-바뀜-quic-경로-이동) 규칙에 맡긴다.
 - 그 규칙과의 관계: 그 규칙은 OS 알림이 없을 때의 동작이다(A 쪽 재매핑은 QUIC 경로 이동, B 쪽 재매핑은 idle timeout 뒤 새 펀칭). 모바일에서 망이 바뀌면 NAT 매핑도 바뀌고, 상대 NAT의 필터가 새 주소를 막으면 경로 이동도 실패한다. 그래서 OS가 알려 준 망 바뀜에는 idle timeout(기본 45 s)을 기다리지 않고 바로 다시 맺는 것을 기본으로 둔다.
 
@@ -202,24 +193,15 @@ P2P 정본의 흐름 번호([P2P 흐름](p2p.md#흐름))로 적는다.
 |---|---|
 | `Background` | 아래 재연결 조건이 거짓이 된 대상의 대기 중인 재연결을 멈춘다. 열린 터널은 그대로 둔다 |
 | `Foreground` | 재연결 조건이 참이 된 대상의 멈춘 재연결을 바로 한 번 시도하고 backoff를 처음 간격으로 되돌린다(망이 없으면 시도하지 않는다) |
-| `NetworkChanged` | `lifecycle.ssh_on_network_change = reconnect`(기본)면 SSH 터널(내장 세션 포함)을 원인 `network_changed`로 닫는다. 재연결 조건이 참인 대상만 `Redialer`가 바로 다시 걸고, 거짓인 대상은 조건이 참이 될 때(`Foreground` 등)까지 기다린다. `keep`이면 keepalive가 끊김을 본다 |
+| `NetworkChanged` | `lifecycle.ssh_on_network_change = reconnect`(기본)면 SSH 터널(내장 세션은 그 터널이 마지막 핸들일 때 함께 닫힌다. exec·SFTP와 공유 중인 세션은 그 핸들이 남는다)을 원인 `network_changed`로 닫는다. 재연결 조건이 참인 대상만 `Redialer`가 바로 다시 걸고, 거짓인 대상은 조건이 참이 될 때(`Foreground` 등)까지 기다린다. `keep`이면 keepalive가 끊김을 본다 |
 | `NetworkLost` | 재연결 대기를 멈추고 `give_up_after` 시계도 멈춘다. 다음 `NetworkChanged`에서 다시 시작한다 |
 
 - 재연결 조건: `Redialer`는 대상마다 `망 있음 && (앞 || lifecycle.background_redial = keep || (그 대상이 home && lifecycle.home_background = keep))`일 때만 시도한다. 두 값(앞·뒤, 망 있음·없음)은 위 "이벤트 처리 규칙"의 값과 같다. 그래서 P2P 등록과 SSH 재연결이 같은 이벤트에 같은 방향으로 움직이고, `home` 대상만 다르게 남길 수 있다.
-- 홈 서버 연결: 앱이 늘 붙어 있으려는 대상(보통 사용자의 데스크톱 tasty)을 연결 옵션 `ConnectOptions::home(true)`로 표시한다. `lifecycle.home_background = keep`이면 백그라운드에서도 그 대상의 재연결을 이어 가고(위 조건), 그 대상이 P2P면 transport가 붙들기(`hold_background_registration(true)`)로 P2P 등록도 유지한다. 실제로 이어지는지는 OS가 앱 실행을 허락하는지(Android 포그라운드 서비스 등)에 달렸고, 그 허가는 앱의 몫이다. 기본 `pause`는 다른 대상과 같다.
+- 홈 서버 연결: 앱이 늘 붙어 있으려는 대상(보통 사용자의 데스크톱 tasty)을 연결 옵션 `ConnectOptions::home(true)`로 표시한다. `lifecycle.home_background = keep`이면 백그라운드에서도 그 대상의 재연결을 이어 가고(위 조건), 그 대상이 P2P면 연결 목록에 `home = true`인 `p2p_udp` 항목이 하나라도 `disconnected`가 아닌 동안 transport가 붙들기(`hold_background_registration(true)`)로 P2P 등록도 유지한다. 실제로 이어지는지는 OS가 앱 실행을 허락하는지(Android 포그라운드 서비스 등)에 달렸고, 그 허가는 앱의 몫이다. 기본 `pause`는 다른 대상과 같다.
 
 ### 수명 설정값
 
-[크레이트 구성](crates.md#설정값-규칙)을 따른다. p2p 쪽 키는 `P2pSettings`, transport 쪽 키는 `ConnectionTableConfig`·`RedialerConfig`로 받고 같은 방식으로 조회된다. 키마다 한 크레이트만 갖는다. 구현 작업이 [P2P](p2p.md#설정값)·[전송 추상화](transport.md#보관-상한과-재연결-도우미) 표로 옮긴다(그 전에는 이 표가 정본이다).
-
-| 키 | 크레이트 | 기본 | 범위 | 근거 |
-|---|---|---|---|---|
-| `lifecycle.background_registration` | p2p | `pause` | `pause`·`keep` | 백그라운드 앱은 곧 멈추므로 등록을 붙들어 둘 수 없다. 멈춘 기기의 등록은 서버 `idle_timeout`(기본 45 s)까지 남고, 그동안 이 기기로 온 펀칭은 서버 `offer_timeout` 뒤 `not_found`로 끝난다([rendezvous](rendezvous.md#서버-상태)). 코드 0(`closed`, 기기가 P2P를 끔)으로 먼저 닫으면 등록이 바로 지워지고 원인이 연결 정보에 남는다 |
-| `lifecycle.background_grace` | p2p | 10 s | 0 s ~ 10 min | 앱 전환처럼 곧 돌아오는 경우에 등록을 다시 하지 않게 한다. OS가 백그라운드 앱에 실행을 허락하는 시간이 얼마인지는 확인하지 않음. 그보다 짧게 두어야 닫기가 실제로 나간다. 펀칭 실험(P1) 때 기기에서 다시 본다 |
-| `lifecycle.p2p_on_network_change` | p2p | `reconnect` | `reconnect`·`keep` | 위 "망 바뀜" |
-| `lifecycle.ssh_on_network_change` | transport | `reconnect` | `reconnect`·`keep` | SSH 터널은 TCP라 로컬 주소가 바뀌면 이어지지 않는다. keepalive가 끊김을 볼 때까지(`ssh.server_alive_interval × ssh.server_alive_count_max`) 기다리지 않는다 |
-| `lifecycle.background_redial` | transport | `pause` | `pause`·`keep` | 실행이 멈출 앱에서 backoff 시도를 쓰지 않고, 복귀 때 바로 시도한다 |
-| `lifecycle.home_background` | transport | `pause` | `pause`·`keep` | OS 허가가 앱 몫이라 기본은 다른 대상과 같다 |
+등록 정책과 유예 시간, P2P 연결의 망 변경 정책은 [P2P 설정값](p2p.md#설정값)의 `P2pSettings`로 받는다. SSH 터널과 홈 대상 정책은 `ConnectionTableConfig`, 백그라운드 재연결 정책은 `RedialerConfig`로 받는다([전송 설정값](transport.md#보관-상한과-재연결-도우미)). 각 설정은 해당 크레이트에서 적용값과 출처를 조회한다.
 
 ## 바인딩 층
 

@@ -11,6 +11,63 @@
 use std::fmt;
 use std::time::{Duration, Instant};
 
+/// SSH tunnel policy on a network change.
+pub const SSH_ON_NETWORK_CHANGE: &str = "lifecycle.ssh_on_network_change";
+/// Background policy for home targets.
+pub const HOME_BACKGROUND: &str = "lifecycle.home_background";
+/// Background policy for the redialer.
+pub const BACKGROUND_REDIAL: &str = "lifecycle.background_redial";
+
+/// What to do with an existing transport when the network changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnNetworkChange {
+    /// Close it so it can be reconnected.
+    Reconnect,
+    /// Leave it to keepalive.
+    Keep,
+}
+
+impl OnNetworkChange {
+    pub(crate) fn value(self) -> SettingValue {
+        SettingValue::Word(match self {
+            Self::Reconnect => "reconnect",
+            Self::Keep => "keep",
+        })
+    }
+    pub(crate) fn default_for_ssh() -> Self {
+        match default_of(SSH_ON_NETWORK_CHANGE) {
+            SettingValue::Word("keep") => Self::Keep,
+            SettingValue::Word("reconnect") => Self::Reconnect,
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// Whether an operation continues in the background.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InBackground {
+    /// Suspend until the app returns.
+    Pause,
+    /// Continue while the network is available.
+    Keep,
+}
+
+impl InBackground {
+    pub(crate) fn value(self) -> SettingValue {
+        SettingValue::Word(match self {
+            Self::Pause => "pause",
+            Self::Keep => "keep",
+        })
+    }
+    pub(crate) fn default_for(key: &str) -> Self {
+        match default_of(key) {
+            SettingValue::Word("keep") => Self::Keep,
+            SettingValue::Word("pause") => Self::Pause,
+            _ => unreachable!(),
+        }
+    }
+}
+
 /// `connections.history_limit`: the transitions kept per entry.
 pub const HISTORY_LIMIT: &str = "connections.history_limit";
 /// `connections.keep_closed`: the `disconnected` entries kept.
@@ -85,6 +142,8 @@ pub const DEFAULT_DRAIN_CAP: Duration = Duration::from_secs(2);
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum SettingValue {
+    /// A choice from the setting's allowed words.
+    Word(&'static str),
     /// A count or a bound.
     Count(u64),
     /// A time.
@@ -104,6 +163,7 @@ impl fmt::Display for SettingValue {
     /// The form of the design tables: `32`, `500 ms`, `30 s`, `0.2`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Word(word) => f.write_str(word),
             Self::Count(n) => write!(f, "{n}"),
             Self::Duration(d) if d.subsec_nanos() == 0 => write!(f, "{} s", d.as_secs()),
             Self::Duration(d) if d.subsec_nanos() % NANOS_PER_MILLI == 0 => {
@@ -235,6 +295,11 @@ pub const DEFAULTS: &[DefaultSetting] = &[
     entry("connections.keep_closed", SettingValue::Count(16)),
     entry("connections.event_queue_limit", SettingValue::Count(256)),
     entry(
+        "lifecycle.ssh_on_network_change",
+        SettingValue::Word("reconnect"),
+    ),
+    entry("lifecycle.home_background", SettingValue::Word("pause")),
+    entry(
         "redial.initial",
         SettingValue::Duration(Duration::from_millis(500)),
     ),
@@ -249,6 +314,7 @@ pub const DEFAULTS: &[DefaultSetting] = &[
         SettingValue::Duration(Duration::from_secs(300)),
     ),
     entry("redial.max_attempts", SettingValue::Count(0)),
+    entry("lifecycle.background_redial", SettingValue::Word("pause")),
     entry("p2p.accept_queue_limit", SettingValue::Count(64)),
 ];
 

@@ -568,3 +568,20 @@ fn a_redial_keeps_the_chosen_role_reversal() {
     assert_eq!(entry.previous, Some(lost));
     assert_eq!(entry.path, PathKind::SshRoleReversed);
 }
+
+#[cfg(feature = "system-ssh")]
+#[test]
+fn home_follows_the_entry_and_its_redial() {
+    let table = ConnectionTable::default();
+    let lost = ssh::fail_once(&ssh::failing(&table), &ConnectOptions::new().home(true));
+    assert!(table.connection(lost).unwrap().home);
+    let redialer =
+        Redialer::new(&table, RedialerConfig::new().with_initial(Duration::ZERO)).unwrap();
+    redialer
+        .redial(lost, None, &AttemptCancel::new(), |options| {
+            assert!(options.is_home());
+            assert!(table.connections().last().unwrap().home);
+            Ok(())
+        })
+        .unwrap();
+}

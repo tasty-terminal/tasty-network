@@ -992,7 +992,7 @@ fn dial_link(
     ))?;
     // The ACK gave the credential this link sends from now on: it is masked too.
     let secrets = Secrets::of_auth(&auth).with_credential(&credential);
-    endpoint.publish().map_err(|_| HandshakeError::Cancelled)?;
+    endpoint.publish().map_err(|e| secrets.error(e))?;
     let control = channel.control();
     let closer = LinkCloser::new(Arc::clone(&control));
     let framed = channel
@@ -1067,7 +1067,7 @@ fn dial_request_on(
         cancel,
     )
     .map_err(|e| secrets.error(explain(&channel, e)))?;
-    endpoint.publish().map_err(|_| HandshakeError::Cancelled)?;
+    endpoint.publish().map_err(|e| secrets.error(e))?;
     let framed = channel
         .with_secrets(secrets.clone())
         .framed(&config.timeouts.channel(config.heartbeat))
@@ -1287,6 +1287,7 @@ fn inbound_entry(config: &AcceptConfig, ch: &RawChannel) -> Option<EntryRef> {
     let table = config.connections.as_ref()?;
     let (local, peer) = inbound_addrs(ch.kind(), ch.addrs())?;
     Some(table.open(NewEntry {
+        home: false,
         previous: None,
         parent: None,
         peer: ConnectionPeer::default(),

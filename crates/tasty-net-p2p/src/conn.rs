@@ -242,7 +242,7 @@ pub(crate) struct ConnInner {
     id: u64,
     peer: DeviceId,
     admission: Admission,
-    local_close: Mutex<Option<P2pCloseReason>>,
+    local_close: Mutex<Option<(P2pCloseReason, &'static str)>>,
 }
 
 impl ConnInner {
@@ -265,6 +265,17 @@ impl ConnInner {
     /// close only, so the first reason is the one kept (docs/design/handshake.md "QUIC 종료
     /// 코드").
     pub(crate) fn close(&self, reason: P2pCloseReason) {
+        self.close_with_cause(reason, "closed_by_local");
+    }
+
+    pub(crate) fn local_cause(&self) -> Option<(P2pCloseReason, &'static str)> {
+        *self
+            .local_close
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn close_with_cause(&self, reason: P2pCloseReason, cause: &'static str) {
         let mut local = self
             .local_close
             .lock()
@@ -272,7 +283,7 @@ impl ConnInner {
         if local.is_some() || self.conn.close_reason().is_some() {
             return;
         }
-        *local = Some(reason);
+        *local = Some((reason, cause));
         self.conn.close(reason.var_int(), reason.reason());
     }
 
@@ -288,12 +299,9 @@ impl ConnInner {
             ConnectionError::ApplicationClosed(c) => {
                 Some(P2pCloseReason::from_code(c.error_code.into_inner()))
             }
-            ConnectionError::LocallyClosed => Some(
-                self.local_close
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .unwrap_or(P2pCloseReason::Closed),
-            ),
+            ConnectionError::LocallyClosed => {
+                Some(self.local_cause().map_or(P2pCloseReason::Closed, |v| v.0))
+            }
             _ => None,
         }
     }

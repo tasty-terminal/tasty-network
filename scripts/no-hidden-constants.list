@@ -196,6 +196,8 @@ settings	crates/tasty-net-transport/src/settings.rs
 table	crates/tasty-net-transport/src/settings.rs	transport.md	전송 설정값
 table	crates/tasty-net-transport/src/settings.rs	transport.md	보관 상한과 재연결 도우미
 table	crates/tasty-net-transport/src/settings.rs	transport.md	P2P 받는 쪽 대기 상한
+allow	crates/tasty-net-transport/src/connection_table/lifecycle.rs	wrapping_add(1)	망 변경과 포그라운드 복귀 세대를 각각 하나 올림
+allow	crates/tasty-net-transport/src/connection_table/lifecycle.rs	Duration::ZERO	현재 망이 있으면 이번 단절 시간은 없음
 allow	crates/tasty-net-transport/src/connection_table/mod.rs	lagged > 0	버린 이벤트가 있는지(있으면 다음 읽기 첫머리에 Lagged)
 allow	crates/tasty-net-transport/src/connection_table/mod.rs	+= 1	세기·번호 매기기: 항목 번호(단조 증가 ID), 버린 이벤트 수, 열린 채널 수를 하나씩
 allow	crates/tasty-net-transport/src/connection_table/mod.rs	history_dropped: 0	새 항목: 버린 이력 수 0에서 시작
@@ -205,6 +207,8 @@ allow	crates/tasty-net-transport/src/connection_table/mod.rs	limit == 0	connecti
 allow	crates/tasty-net-transport/src/connection_table/mod.rs	unwrap_or(u64::MAX)	변환이 넘치면 타입 최대로 포화(버린 이력 수)
 allow	crates/tasty-net-transport/src/connection_table/mod.rs	saturating_sub(1)	세기: 닫힌 채널 하나를 뺌
 allow	crates/tasty-net-transport/src/connection_table/mod.rs	splice(0..0,	적용값을 목록 앞에 끼운다(빈 범위 0..0)
+allow	crates/tasty-net-transport/src/redial.rs	interval += 1	대기 간격 번호를 하나 올림
+allow	crates/tasty-net-transport/src/redial.rs	interval = 1	복귀 직후 재시도의 다음 대기는 처음 간격
 allow	crates/tasty-net-transport/src/redial.rs	saturating_sub(1)	대기 공식의 지수 n−1 (transport.md 보관 상한과 재연결 도우미)
 allow	crates/tasty-net-transport/src/redial.rs	initial == 0.0	redial.initial 0이면 대기도 0 (0 × 무한대를 계산하지 않음)
 allow	crates/tasty-net-transport/src/redial.rs	{ 0.0 } else if	redial.initial 0일 때의 대기 0
@@ -501,6 +505,7 @@ settings	crates/tasty-net-p2p/src/settings.rs
 table	crates/tasty-net-p2p/src/settings.rs	p2p.md	이 레포가 정하는 값
 table	crates/tasty-net-p2p/src/settings.rs	p2p.md	의존성이 노출하는 값
 table	crates/tasty-net-p2p/src/settings.rs	p2p.md	고정값 (설정 불가, 조회에는 보임)
+allow	crates/tasty-net-p2p/src/attempt.rs	u64::MIN	처리할 망 변경 알림 수가 0
 allow	crates/tasty-net-p2p/src/attempt.rs	saturating_sub(1)	하나 빼기: 시도 사이 대기는 punch.attempts − 1번, 끝난 수신 하나를 진행 중 수에서 뺌
 allow	crates/tasty-net-p2p/src/attempt.rs	unwrap_or(u64::MAX)	변환이 넘치면 타입 최대로 포화
 allow	crates/tasty-net-p2p/src/attempt.rs	1..=p.punch_attempts	펀칭 시도 번호는 1부터 punch.attempts까지 (p2p.md 연결 정보)
@@ -511,6 +516,7 @@ allow	crates/tasty-net-p2p/src/attempt.rs	fetch_add(1,	세기: 사건 하나
 allow	crates/tasty-net-p2p/src/close.rs	const CODE_CLOSED: u64 = 0	와이어 형식: 기기 사이 QUIC 종료 코드 0 closed (p2p.md 와이어 형식 상수, handshake.md)
 allow	crates/tasty-net-p2p/src/close.rs	const CODE_NOT_PAIRED: u64 = 1	와이어 형식: 기기 사이 QUIC 종료 코드 1 not_paired (p2p.md 와이어 형식 상수)
 allow	crates/tasty-net-p2p/src/close.rs	const CODE_SESSION_MISMATCH: u64 = 4	와이어 형식: 기기 사이 QUIC 종료 코드 4 session_mismatch (p2p.md 와이어 형식 상수)
+allow	crates/tasty-net-p2p/src/endpoint.rs	fetch_sub(1,	큐에 넣지 못한 망 변경 알림 하나를 뺌
 allow	crates/tasty-net-p2p/src/endpoint.rs	wrapping_add(1)	등록 변화 알림 번호를 하나 올림
 allow	crates/tasty-net-p2p/src/endpoint.rs	const ROUTE_PROBE_V6: std::net::Ipv6Addr = std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)	경로 질의 목적지: IPv6 문서용 주소 2001:db8::1(RFC 3849), 보내지 않는다 (p2p.md 호스트 후보의 IP)
 allow	crates/tasty-net-p2p/src/endpoint.rs	const ROUTE_PROBE_V4: std::net::Ipv4Addr = std::net::Ipv4Addr::new(192, 0, 2, 1)	경로 질의 목적지: IPv4 문서용 주소 192.0.2.1(RFC 5737), 보내지 않는다 (p2p.md 호스트 후보의 IP)
@@ -532,6 +538,8 @@ allow	crates/tasty-net-p2p/src/nat.rs	sent += 1	세기: 보낸 요청 하나
 allow	crates/tasty-net-p2p/src/probe.rs	usize::MIN	후보 차례의 시작 첨자 0
 allow	crates/tasty-net-p2p/src/probe.rs	wrapping_add(1)	다음 후보로 한 칸
 allow	crates/tasty-net-p2p/src/runtime.rs	const BUDGET_PROBE: usize = u8::MAX as usize	tokio 내부 협조 예산(1.54의 128)보다 큰 탐침 상한: 동작값이 아니라 예산 없음 판정의 경계
+allow	crates/tasty-net-p2p/src/server.rs	wrapping_add(1)	망 변경 세대를 하나 올림
+allow	crates/tasty-net-p2p/src/server.rs	fetch_sub(1,	처리한 망 변경 알림 하나를 뺌
 allow	crates/tasty-net-p2p/src/server.rs	u64::MIN	연속 실패 수의 시작·초기화, 0은 무제한 (p2p.md rendezvous.reconnect.max_attempts)
 allow	crates/tasty-net-p2p/src/server.rs	+= 1	세기: 재연결 번호, 연속 실패 수
 allow	crates/tasty-net-p2p/src/server.rs	unwrap_or(u64::MAX)	변환이 넘치면 타입 최대로 포화

@@ -1,23 +1,32 @@
 //! The redialer: connecting again after a loss with a backoff the settings give
 //! (docs/design/transport.md "보관 상한과 재연결 도우미").
 
+#[cfg(feature = "p2p")]
+use crate::connection_table::AppState;
 use std::fmt;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
+#[cfg(not(feature = "p2p"))]
+use std::sync::Condvar;
+#[cfg(any(not(feature = "p2p"), test))]
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::cancel::{AttemptCancel, Cancellable, Cancelled};
+#[cfg(not(feature = "p2p"))]
+use crate::cancel::Cancellable;
+use crate::cancel::{AttemptCancel, Cancelled};
 use crate::connection_table::{
     Cause, ConnectionId, ConnectionPeer, ConnectionState, ConnectionTable, EntryRef, NewEntry,
     PathKind, Phase, RedialProgress, Via,
 };
 use crate::hex::random_unit;
+#[cfg(any(not(feature = "p2p"), test))]
 use crate::lock::lock;
 use crate::reject::HandshakeError;
 use crate::role::Side;
 use crate::settings::{
-    InvalidSetting, REDIAL_GIVE_UP_AFTER, REDIAL_INITIAL, REDIAL_JITTER, REDIAL_MAX_ATTEMPTS,
-    REDIAL_MAX_DELAY, REDIAL_MULTIPLIER, Setting, SettingValue, check_redial, default_count,
-    default_duration, default_ratio, shown,
+    BACKGROUND_REDIAL, InBackground, InvalidSetting, REDIAL_GIVE_UP_AFTER, REDIAL_INITIAL,
+    REDIAL_JITTER, REDIAL_MAX_ATTEMPTS, REDIAL_MAX_DELAY, REDIAL_MULTIPLIER, Setting, SettingValue,
+    check_redial, default_count, default_duration, default_ratio, shown,
 };
 use crate::transport::ConnectOptions;
 
@@ -25,6 +34,7 @@ use crate::transport::ConnectOptions;
 /// [`settings::DEFAULTS`](crate::settings::DEFAULTS).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RedialerConfig {
+    background_redial: Option<InBackground>,
     initial: Option<Duration>,
     multiplier: Option<f64>,
     max_delay: Option<Duration>,
@@ -110,6 +120,17 @@ impl RedialerConfig {
             .unwrap_or_else(|| default_count(REDIAL_MAX_ATTEMPTS))
     }
 
+    /// Set `lifecycle.background_redial`.
+    pub fn with_background_redial(mut self, policy: InBackground) -> Self {
+        self.background_redial = Some(policy);
+        self
+    }
+    /// The background redial policy in use.
+    pub fn background_redial(&self) -> InBackground {
+        self.background_redial
+            .unwrap_or_else(|| InBackground::default_for(BACKGROUND_REDIAL))
+    }
+
     /// Every value with its source, in the order of the design table.
     pub fn settings(&self) -> Vec<Setting> {
         vec![
@@ -124,6 +145,10 @@ impl RedialerConfig {
             shown(
                 REDIAL_MAX_ATTEMPTS,
                 self.max_attempts.map(SettingValue::Count),
+            ),
+            shown(
+                BACKGROUND_REDIAL,
+                self.background_redial.map(InBackground::value),
             ),
         ]
     }
@@ -218,7 +243,12 @@ impl fmt::Debug for Redialer {
 trait Clock: Send + Sync {
     fn now(&self) -> Instant;
     /// Waits `wait`, or until `cancel` stops the attempt.
-    fn sleep(&self, wait: Duration, cancel: &AttemptCancel) -> Result<(), Cancelled>;
+    fn sleep(
+        &self,
+        wait: Duration,
+        cancel: &AttemptCancel,
+        #[cfg(feature = "p2p")] app: (&ConnectionTable, AppState),
+    ) -> Result<(), Cancelled>;
 }
 
 struct SystemClock;
@@ -228,7 +258,17 @@ impl Clock for SystemClock {
         Instant::now()
     }
 
-    fn sleep(&self, wait: Duration, cancel: &AttemptCancel) -> Result<(), Cancelled> {
+    fn sleep(
+        &self,
+        wait: Duration,
+        cancel: &AttemptCancel,
+        #[cfg(feature = "p2p")] app: (&ConnectionTable, AppState),
+    ) -> Result<(), Cancelled> {
+        #[cfg(feature = "p2p")]
+        {
+            app.0.wait_for_app(app.1, Some(wait), cancel)
+        }
+        #[cfg(not(feature = "p2p"))]
         sleep(wait, cancel)
     }
 }
@@ -301,7 +341,9 @@ impl Redialer {
         let path = lost_entry.as_ref().map_or(PathKind::SshForward, |e| e.path);
         let local_side = lost_entry.as_ref().map_or(Side::Dialer, |e| e.local_side);
         let via = lost_entry.as_ref().map_or(Via::Loopback, |e| e.via.clone());
+        let home = lost_entry.as_ref().is_some_and(|e| e.home);
         let pending = self.table.open(NewEntry {
+            home,
             previous: Some(lost),
             parent: None,
             peer: lost_entry
@@ -324,27 +366,50 @@ impl Redialer {
         let applied = config.settings();
         pending.update(|info| info.applied = applied.clone());
         let options = ConnectOptions {
+            home,
             previous: Some(lost),
             name: lost_entry.as_ref().and_then(|e| e.peer.name.clone()),
             holder: None,
             pending: Some(pending.clone()),
         };
         let mut number: u64 = 1;
-        let mut wait = config.wait_before(number, jitter_unit());
+        let mut interval = number;
         let mut last = None;
+        #[cfg(feature = "p2p")]
+        let mut policy = RedialPolicy::new(
+            self,
+            started,
+            home,
+            why.or_else(|| lost_entry.as_ref()?.last_cause.as_ref()),
+        );
         loop {
-            if !fits(config, clock.since(started), wait) {
-                return Err(exhausted(&pending, last));
-            }
-            progress(&pending, clock, number, Some(wait));
-            if clock.sleep(wait, cancel).is_err() {
-                pending.hold(false, None);
-                pending.transition(ConnectionState::Disconnected, None, Some(Cause::Cancelled));
-                return Err(RedialError::Cancelled);
+            let wait = config.wait_before(interval, jitter_unit());
+            #[cfg(feature = "p2p")]
+            let ready = policy.wait(self, &pending, number, wait, cancel);
+            #[cfg(not(feature = "p2p"))]
+            let ready = if fits(config, clock.since(started), wait) {
+                progress(&pending, clock, number, Some(wait));
+                clock.sleep(wait, cancel).map(|()| Ready::AfterDelay)
+            } else {
+                Ok(Ready::Exhausted)
+            };
+            match ready {
+                Err(Cancelled) => {
+                    pending.hold(false, None);
+                    pending.transition(ConnectionState::Disconnected, None, Some(Cause::Cancelled));
+                    return Err(RedialError::Cancelled);
+                }
+                Ok(Ready::Exhausted) => return Err(exhausted(&pending, last)),
+                #[cfg(feature = "p2p")]
+                Ok(Ready::Immediately) => interval = 1,
+                Ok(Ready::AfterDelay) => interval += 1,
             }
             progress(&pending, clock, number, None);
-            // A sleep that woke late may already be past the limit.
-            if clock.since(started) > config.give_up_after() {
+            #[cfg(feature = "p2p")]
+            let elapsed = policy.elapsed(clock.now(), self.table.app_state());
+            #[cfg(not(feature = "p2p"))]
+            let elapsed = clock.since(started);
+            if elapsed > config.give_up_after() {
                 return Err(exhausted(&pending, last));
             }
             // Each attempt shows what it runs with: what an earlier attempt's transport put
@@ -399,11 +464,8 @@ impl Redialer {
                     let cause = Cause::of_handshake(&error);
                     last = Some(error);
                     number += 1;
-                    wait = config.wait_before(number, jitter_unit());
                     let bounded = config.max_attempts();
-                    if (bounded != 0 && number > bounded)
-                        || !fits(config, clock.since(started), wait)
-                    {
+                    if bounded != 0 && number > bounded {
                         return Err(exhausted(&pending, last));
                     }
                     pending.transition(
@@ -417,10 +479,126 @@ impl Redialer {
     }
 }
 
+#[cfg(not(feature = "p2p"))]
 impl dyn Clock + '_ {
     /// The time since `started`.
     fn since(&self, started: Instant) -> Duration {
         self.now().saturating_duration_since(started)
+    }
+}
+
+enum Ready {
+    AfterDelay,
+    #[cfg(feature = "p2p")]
+    Immediately,
+    Exhausted,
+}
+
+/// The backoff interval resets on resume, while the attempt count and online
+/// time budget belong to the whole redial.
+#[cfg(feature = "p2p")]
+struct RedialPolicy {
+    seen: AppState,
+    started: Instant,
+    offline_at_start: Duration,
+    keep: bool,
+    immediate: bool,
+}
+
+#[cfg(feature = "p2p")]
+impl RedialPolicy {
+    fn new(redialer: &Redialer, started: Instant, home: bool, why: Option<&Cause>) -> Self {
+        let seen = redialer.table.app_state();
+        Self {
+            seen,
+            started,
+            offline_at_start: seen.offline_time(started),
+            keep: redialer.config.background_redial() == InBackground::Keep
+                || (home && redialer.table.keep_home()),
+            immediate: matches!(why, Some(Cause::NetworkChanged)),
+        }
+    }
+
+    fn elapsed(&self, now: Instant, app: AppState) -> Duration {
+        now.saturating_duration_since(self.started)
+            .saturating_sub(app.offline_time(now).saturating_sub(self.offline_at_start))
+    }
+
+    fn wait(
+        &mut self,
+        redialer: &Redialer,
+        pending: &EntryRef,
+        number: u64,
+        wait: Duration,
+        cancel: &AttemptCancel,
+    ) -> Result<Ready, Cancelled> {
+        let clock = &*redialer.clock;
+        let table = &redialer.table;
+        let config = &redialer.config;
+        let start = clock.now();
+        let mut paused = None;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(Cancelled);
+            }
+            let app = table.app_state();
+            let network = app.network_changes != self.seen.network_changes;
+            let resumed = !self.keep && app.foregrounds != self.seen.foregrounds;
+            self.seen = app;
+            let now = clock.now();
+            let elapsed = self.elapsed(now, app);
+            let reason = if app.offline_since.is_some() {
+                Some(Cause::NetworkLost)
+            } else if app.background && !self.keep {
+                Some(Cause::AppBackground)
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                if paused.as_ref() != Some(&reason) {
+                    progress(pending, clock, number, None);
+                    pending.transition(
+                        ConnectionState::Reconnecting,
+                        Some(Phase::RetryWait),
+                        Some(reason.clone()),
+                    );
+                    paused = Some(reason);
+                }
+                let limit = if app.offline_since.is_some() {
+                    None
+                } else {
+                    if elapsed >= config.give_up_after() {
+                        return Ok(Ready::Exhausted);
+                    }
+                    Some(config.give_up_after() - elapsed)
+                };
+                table.wait_for_app(app, limit, cancel)?;
+                continue;
+            }
+            if network || resumed || self.immediate || paused.is_some() {
+                let cause = if network || self.immediate {
+                    Cause::NetworkChanged
+                } else {
+                    Cause::AppForeground
+                };
+                self.immediate = false;
+                pending.transition(
+                    ConnectionState::Reconnecting,
+                    Some(Phase::RetryWait),
+                    Some(cause),
+                );
+                return Ok(Ready::Immediately);
+            }
+            let remaining = wait.saturating_sub(now.saturating_duration_since(start));
+            if !fits(config, elapsed, remaining) {
+                return Ok(Ready::Exhausted);
+            }
+            progress(pending, clock, number, Some(remaining));
+            clock.sleep(remaining, cancel, (table, app))?;
+            if table.app_state() == app {
+                return Ok(Ready::AfterDelay);
+            }
+        }
     }
 }
 
@@ -467,12 +645,14 @@ fn jitter_unit() -> f64 {
 }
 
 /// Wakes a sleeping redialer when the attempt is cancelled.
+#[cfg(not(feature = "p2p"))]
 #[derive(Default)]
 struct Wake {
     woken: Mutex<bool>,
     cv: Condvar,
 }
 
+#[cfg(not(feature = "p2p"))]
 impl Cancellable for Wake {
     fn cancel(&self) {
         *lock(&self.woken) = true;
@@ -481,6 +661,7 @@ impl Cancellable for Wake {
 }
 
 /// Sleeps `wait`, or until `cancel` stops the attempt.
+#[cfg(not(feature = "p2p"))]
 fn sleep(wait: Duration, cancel: &AttemptCancel) -> Result<(), Cancelled> {
     let wake = Arc::new(Wake::default());
     let _registration = cancel.register(Arc::clone(&wake) as Arc<dyn Cancellable>)?;
@@ -545,8 +726,19 @@ mod tests {
             *lock(&self.now)
         }
 
-        fn sleep(&self, wait: Duration, cancel: &AttemptCancel) -> Result<(), Cancelled> {
-            let _registration = cancel.register(Arc::new(Wake::default()))?;
+        fn sleep(
+            &self,
+            wait: Duration,
+            cancel: &AttemptCancel,
+            #[cfg(feature = "p2p")] app: (&ConnectionTable, AppState),
+        ) -> Result<(), Cancelled> {
+            #[cfg(feature = "p2p")]
+            if app.0.app_state() != app.1 {
+                return Ok(());
+            }
+            if cancel.is_cancelled() {
+                return Err(Cancelled);
+            }
             lock(&self.waits).push(wait);
             self.advance(wait + self.late);
             Ok(())
@@ -704,7 +896,12 @@ mod tests {
 
     /// Opens an entry and ends it with `cause`, as a lost connection.
     fn ended(table: &ConnectionTable, cause: Cause) -> ConnectionId {
+        ended_target(table, cause, false)
+    }
+
+    fn ended_target(table: &ConnectionTable, cause: Cause, home: bool) -> ConnectionId {
         let entry = table.open(NewEntry {
+            home,
             previous: None,
             parent: None,
             peer: ConnectionPeer::default(),
@@ -926,6 +1123,7 @@ mod tests {
     fn an_attempt_does_not_keep_an_earlier_attempts_peer() {
         let table = ConnectionTable::default();
         let entry = table.open(NewEntry {
+            home: false,
             previous: None,
             parent: None,
             peer: ConnectionPeer {
@@ -966,5 +1164,160 @@ mod tests {
             ..ConnectionPeer::default()
         };
         assert_eq!(seen, [fresh.clone(), fresh]);
+    }
+
+    #[cfg(feature = "p2p")]
+    mod lifecycle {
+        use super::*;
+        use crate::AppEvent::*;
+
+        fn until(mut ready: impl FnMut() -> bool) {
+            let end = Instant::now() + Duration::from_secs(5);
+            while !ready() {
+                assert!(Instant::now() < end);
+                std::thread::yield_now();
+            }
+        }
+
+        #[test]
+        fn background_resume_is_immediate_and_resets_the_interval() {
+            let table = ConnectionTable::default();
+            let clock = FakeClock::new(Duration::ZERO);
+            let initial = Duration::from_secs(1);
+            let config = RedialerConfig::new().with_initial(initial).with_jitter(0.0);
+            let redialer = Redialer::with_clock(&table, config, clock.clone()).unwrap();
+            let cancel = AttemptCancel::new();
+            std::thread::scope(|scope| {
+                let dial = scope.spawn(|| {
+                    let mut n = 0;
+                    redialer.redial(LOST, None, &cancel, |_| {
+                        n += 1;
+                        match n {
+                            1 => {
+                                table.app_event(Background);
+                                Err(HandshakeError::TimedOut)
+                            }
+                            2 => {
+                                assert_eq!(last_cause(&table), Some(Cause::AppForeground));
+                                Err(HandshakeError::TimedOut)
+                            }
+                            _ => Ok(()),
+                        }
+                    })
+                });
+                until(|| last_cause(&table) == Some(Cause::AppBackground));
+                assert_eq!(
+                    table.connections()[0]
+                        .redial
+                        .as_ref()
+                        .unwrap()
+                        .next_attempt_in,
+                    None
+                );
+                table.app_event(Foreground);
+                dial.join().unwrap().unwrap();
+            });
+            assert_eq!(*lock(&clock.waits), [initial, initial]);
+        }
+
+        #[test]
+        fn foreground_without_a_network_does_not_spend_the_budget() {
+            let table = ConnectionTable::default();
+            let clock = FakeClock::new(Duration::ZERO);
+            let config = RedialerConfig::new().with_give_up_after(Duration::from_secs(2));
+            let redialer = Redialer::with_clock(&table, config, clock.clone()).unwrap();
+            table.app_event_at(NetworkLost, clock.now());
+            table.app_event_at(Background, clock.now());
+            std::thread::scope(|scope| {
+                let dial = scope.spawn(|| {
+                    redialer.redial(LOST, None, &AttemptCancel::new(), |_| {
+                        assert_eq!(last_cause(&table), Some(Cause::NetworkChanged));
+                        Ok(())
+                    })
+                });
+                until(|| last_cause(&table) == Some(Cause::NetworkLost));
+                clock.advance(Duration::from_secs(30));
+                table.app_event_at(Foreground, clock.now());
+                assert!(!dial.is_finished());
+                table.app_event_at(NetworkChanged, clock.now());
+                dial.join().unwrap().unwrap();
+            });
+            assert!(lock(&clock.waits).is_empty());
+        }
+
+        #[test]
+        fn only_kept_targets_continue_in_the_background() {
+            for (general, home, keep_home, runs) in [
+                (true, false, false, true),
+                (false, true, true, true),
+                (false, false, true, false),
+                (false, true, false, false),
+            ] {
+                let policy = |keep| {
+                    if keep {
+                        InBackground::Keep
+                    } else {
+                        InBackground::Pause
+                    }
+                };
+                let table = ConnectionTable::new(
+                    ConnectionTableConfig::new().with_home_background(policy(keep_home)),
+                );
+                table.app_event(Background);
+                let clock = FakeClock::new(Duration::ZERO);
+                let redialer = Redialer::with_clock(
+                    &table,
+                    RedialerConfig::new().with_background_redial(policy(general)),
+                    clock.clone(),
+                )
+                .unwrap();
+                let cancel = AttemptCancel::new();
+                let lost = ended_target(&table, Cause::Lost, home);
+                std::thread::scope(|scope| {
+                    let dial = scope.spawn(|| {
+                        redialer.redial(lost, None, &cancel, |options| Ok(options.is_home()))
+                    });
+                    until(|| {
+                        dial.is_finished() || last_cause(&table) == Some(Cause::AppBackground)
+                    });
+                    cancel.cancel();
+                    let result = dial.join().unwrap();
+                    if runs {
+                        assert_eq!(result.unwrap(), home)
+                    } else {
+                        assert!(matches!(result, Err(RedialError::Cancelled)))
+                    }
+                });
+                assert_eq!(!lock(&clock.waits).is_empty(), runs);
+            }
+        }
+
+        #[test]
+        fn network_change_wakes_a_sleeping_redialer() {
+            let table = ConnectionTable::default();
+            let redialer = Redialer::new(
+                &table,
+                RedialerConfig::new().with_initial(Duration::from_secs(20)),
+            )
+            .unwrap();
+            std::thread::scope(|scope| {
+                let dial =
+                    scope.spawn(|| redialer.redial(LOST, None, &AttemptCancel::new(), |_| Ok(())));
+                until(|| {
+                    table.connections().iter().any(|e| {
+                        e.redial
+                            .as_ref()
+                            .is_some_and(|r| r.next_attempt_in.is_some())
+                    })
+                });
+                table.app_event(Background);
+                until(|| last_cause(&table) == Some(Cause::AppBackground));
+                table.app_event(NetworkChanged);
+                assert!(!dial.is_finished());
+                table.app_event(Foreground);
+                until(|| dial.is_finished());
+                dial.join().unwrap().unwrap();
+            });
+        }
     }
 }

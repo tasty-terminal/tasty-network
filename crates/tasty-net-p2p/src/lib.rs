@@ -9,6 +9,7 @@
 //! pairing invitation open, candidates on a queue of their own ([`P2pEndpoint::accept_pairing`]). The server never relays data.
 //!
 //! - [`P2pEndpoint`], [`P2pConfig`], [`ServerCredential`]: binding, the owned runtime and the blocking API.
+//! - [`AppEvent`]: app visibility and network notifications.
 //! - [`P2pConnection`], [`P2pStream`]: a connection and its bidirectional streams.
 //! - [`settings`]: every time, count and limit, with defaults and sources.
 //! - [`P2pStatus`], [`P2pConnectionInfo`], [`P2pEvent`]: state, connection info and events.
@@ -24,6 +25,7 @@ mod endpoint;
 mod error;
 mod events;
 mod info;
+mod lifecycle;
 mod nat;
 mod pairing;
 mod probe;
@@ -37,13 +39,14 @@ mod wait_tests;
 pub use close::P2pCloseReason;
 pub use conn::{P2pCancel, P2pConnection, P2pRecvStream, P2pSendStream, P2pStream};
 pub use credential::{InvalidCredential, ServerCredential};
-pub use endpoint::{P2pConfig, P2pEndpoint};
+pub use endpoint::{BackgroundRegistration, P2pConfig, P2pEndpoint};
 pub use error::{P2pConnectError, P2pError, StopCause};
 pub use events::{AttemptPhase, Cause, CauseDetail, EndpointPhase, P2pEvent, Phase, Subject};
 pub use info::{
     AddressPair, AppliedSetting, AttemptInfo, HistoryEntry, NatInfo, P2pConnectionInfo, P2pStatus,
     RendezvousServer, Side,
 };
+pub use lifecycle::AppEvent;
 pub use nat::{NatJudgement, StunAnswer, judge};
 pub use pairing::{Admission, PairingList, PairingStore};
 pub use socket::{RemoteCandidate, RemoteKind, StunCounters};

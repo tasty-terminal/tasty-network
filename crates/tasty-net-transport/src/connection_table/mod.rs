@@ -5,6 +5,10 @@
 //! them; a consumer only reads the table.
 
 mod info;
+#[cfg(feature = "p2p")]
+mod lifecycle;
+#[cfg(feature = "p2p")]
+pub(crate) use lifecycle::AppState;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -26,14 +30,16 @@ use crate::link_id::LinkId;
 use crate::lock::lock;
 use crate::role::{Holder, Side};
 use crate::settings::{
-    EVENT_QUEUE_LIMIT, HISTORY_LIMIT, KEEP_CLOSED, Setting, SettingValue, as_bound, default_count,
-    link_timeouts, shown,
+    EVENT_QUEUE_LIMIT, HISTORY_LIMIT, HOME_BACKGROUND, InBackground, KEEP_CLOSED, OnNetworkChange,
+    SSH_ON_NETWORK_CHANGE, Setting, SettingValue, as_bound, default_count, link_timeouts, shown,
 };
 
 /// The bounds of a [`ConnectionTable`]. A value not given is the default of
 /// [`settings::DEFAULTS`](crate::settings::DEFAULTS).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConnectionTableConfig {
+    ssh_on_network_change: Option<OnNetworkChange>,
+    home_background: Option<InBackground>,
     history_limit: Option<u64>,
     keep_closed: Option<u64>,
     event_queue_limit: Option<u64>,
@@ -81,6 +87,27 @@ impl ConnectionTableConfig {
             .unwrap_or_else(|| default_count(EVENT_QUEUE_LIMIT))
     }
 
+    /// Set `lifecycle.ssh_on_network_change`.
+    pub fn with_ssh_on_network_change(mut self, policy: OnNetworkChange) -> Self {
+        self.ssh_on_network_change = Some(policy);
+        self
+    }
+    /// The SSH network policy in use.
+    pub fn ssh_on_network_change(&self) -> OnNetworkChange {
+        self.ssh_on_network_change
+            .unwrap_or_else(OnNetworkChange::default_for_ssh)
+    }
+    /// Set `lifecycle.home_background`.
+    pub fn with_home_background(mut self, policy: InBackground) -> Self {
+        self.home_background = Some(policy);
+        self
+    }
+    /// The home target policy in use.
+    pub fn home_background(&self) -> InBackground {
+        self.home_background
+            .unwrap_or_else(|| InBackground::default_for(HOME_BACKGROUND))
+    }
+
     /// Every value with its source, in the order of the design table.
     pub fn settings(&self) -> Vec<Setting> {
         [
@@ -90,6 +117,16 @@ impl ConnectionTableConfig {
         ]
         .into_iter()
         .map(|(key, value)| shown(key, value.map(SettingValue::Count)))
+        .chain([
+            shown(
+                SSH_ON_NETWORK_CHANGE,
+                self.ssh_on_network_change.map(OnNetworkChange::value),
+            ),
+            shown(
+                HOME_BACKGROUND,
+                self.home_background.map(InBackground::value),
+            ),
+        ])
         .collect()
     }
 }
@@ -113,12 +150,20 @@ pub struct ConnectionTable {
 }
 
 struct Inner {
+    #[cfg(feature = "p2p")]
+    changed: std::sync::Condvar,
+    #[cfg(feature = "p2p")]
+    registration: Mutex<Option<tasty_net_p2p::BackgroundRegistration>>,
     config: ConnectionTableConfig,
     state: Mutex<State>,
 }
 
 #[derive(Default)]
 struct State {
+    #[cfg(feature = "p2p")]
+    app: AppState,
+    #[cfg(feature = "p2p")]
+    refresh_hold: bool,
     /// The last number given.
     last_id: u64,
     entries: BTreeMap<ConnectionId, Stored>,
@@ -130,6 +175,8 @@ struct State {
 }
 
 struct Stored {
+    #[cfg(all(feature = "ssh", feature = "p2p"))]
+    tunnel: Option<std::sync::Weak<crate::ssh::TunnelHold>>,
     info: ConnectionInfo,
     /// When the redialer's next attempt starts.
     next_attempt_at: Option<Instant>,
@@ -213,6 +260,10 @@ impl ConnectionTable {
     pub fn new(config: ConnectionTableConfig) -> Self {
         Self {
             inner: Arc::new(Inner {
+                #[cfg(feature = "p2p")]
+                changed: std::sync::Condvar::new(),
+                #[cfg(feature = "p2p")]
+                registration: Mutex::default(),
                 config,
                 state: Mutex::new(State::default()),
             }),
@@ -256,6 +307,7 @@ impl ConnectionTable {
         state.last_id += 1;
         let id = ConnectionId(state.last_id);
         let info = ConnectionInfo {
+            home: new.home,
             id,
             previous: new.previous,
             previous_dropped: false,
@@ -287,6 +339,8 @@ impl ConnectionTable {
             id,
             Stored {
                 info,
+                #[cfg(all(feature = "ssh", feature = "p2p"))]
+                tunnel: None,
                 next_attempt_at: None,
                 held: new.held,
                 path_fixed: new.path_fixed,
@@ -298,6 +352,11 @@ impl ConnectionTable {
             },
         );
         state.record(config, id, None);
+        drop(state);
+        #[cfg(feature = "p2p")]
+        if new.home {
+            self.refresh_hold();
+        }
         EntryRef {
             table: self.clone(),
             id,
@@ -306,7 +365,13 @@ impl ConnectionTable {
 
     fn with_state<R>(&self, f: impl FnOnce(&mut State, &ConnectionTableConfig) -> R) -> R {
         let mut state = lock(&self.inner.state);
-        f(&mut state, &self.inner.config)
+        let result = f(&mut state, &self.inner.config);
+        #[cfg(feature = "p2p")]
+        if std::mem::take(&mut state.refresh_hold) {
+            drop(state);
+            self.refresh_hold();
+        }
+        result
     }
 }
 
@@ -390,6 +455,10 @@ impl State {
             info.last_cause = None;
         }
         if to == ConnectionState::Disconnected {
+            #[cfg(feature = "p2p")]
+            {
+                self.refresh_hold |= info.home;
+            }
             stored.held = false;
             stored.next_attempt_at = None;
             if let Some(progress) = &mut info.redial {
@@ -476,7 +545,11 @@ impl State {
     }
 
     fn drop_entry(&mut self, config: &ConnectionTableConfig, id: ConnectionId) {
-        if self.entries.remove(&id).is_some() {
+        if let Some(_removed) = self.entries.remove(&id) {
+            #[cfg(feature = "p2p")]
+            {
+                self.refresh_hold |= _removed.info.home;
+            }
             self.closed.retain(|c| *c != id);
             self.push_event(config, ConnectionEvent::Removed { id });
         }
@@ -485,6 +558,7 @@ impl State {
 
 /// What a new entry starts with.
 pub(crate) struct NewEntry {
+    pub home: bool,
     pub previous: Option<ConnectionId>,
     pub parent: Option<ConnectionId>,
     pub peer: ConnectionPeer,
@@ -714,7 +788,17 @@ impl EntryRef {
         self.table.with_state(|state, _| {
             if let Some(stored) = state.entries.get_mut(&self.id) {
                 stored.p2p_owner = None;
+                #[cfg(all(feature = "ssh", feature = "p2p"))]
+                {
+                    stored.tunnel = None;
+                }
+                #[cfg(feature = "p2p")]
+                let before = (stored.info.home, stored.info.path);
                 f(&mut stored.info);
+                #[cfg(feature = "p2p")]
+                {
+                    state.refresh_hold |= before != (stored.info.home, stored.info.path);
+                }
             }
         });
     }
@@ -741,7 +825,10 @@ impl EntryRef {
     /// connected.
     pub(crate) fn note_cause(&self, cause: Cause) {
         self.update(|info| {
-            if info.state != ConnectionState::Connected {
+            if !matches!(
+                info.state,
+                ConnectionState::Connected | ConnectionState::Disconnected
+            ) {
                 info.last_cause = Some(cause);
             }
         });
@@ -756,7 +843,13 @@ impl EntryRef {
     pub(crate) fn update(&self, f: impl FnOnce(&mut ConnectionInfo)) {
         self.table.with_state(|state, _| {
             if let Some(stored) = state.entries.get_mut(&self.id) {
+                #[cfg(feature = "p2p")]
+                let before = (stored.info.home, stored.info.path);
                 f(&mut stored.info);
+                #[cfg(feature = "p2p")]
+                {
+                    state.refresh_hold |= before != (stored.info.home, stored.info.path);
+                }
             }
         });
     }
@@ -964,7 +1057,14 @@ impl Stored {
 
 impl EntryRef {
     fn peer_up(&self, peer: &PeerInfo, timeouts: &LinkTimeouts) {
-        self.update(|info| {
+        // The last tunnel hold can block on drop. Keep it past the table lock.
+        #[cfg(all(feature = "ssh", feature = "p2p"))]
+        let mut tunnel = None;
+        self.table.with_state(|state, config| {
+            let Some(stored) = state.entries.get_mut(&self.id) else {
+                return;
+            };
+            let info = &mut stored.info;
             info.peer.device_id = Some(peer.device_id);
             // The shown form: the list leaves this end (docs/design/transport.md "상대 글의
             // 비밀 가림").
@@ -980,8 +1080,24 @@ impl EntryRef {
             {
                 info.applied.splice(0..0, applied);
             }
+            // A network change after publish can leave a redial entry waiting for
+            // another attempt. Only the tunnel still registered here can end it.
+            #[cfg(all(feature = "ssh", feature = "p2p"))]
+            if let Some(registered) = &stored.tunnel {
+                tunnel = registered.upgrade();
+                if tunnel.as_ref().is_some_and(|hold| hold.retired()) {
+                    state.transition(
+                        config,
+                        self.id,
+                        ConnectionState::Disconnected,
+                        None,
+                        Some(Cause::NetworkChanged),
+                    );
+                    return;
+                }
+            }
+            state.transition(config, self.id, ConnectionState::Connected, None, None);
         });
-        self.transition(ConnectionState::Connected, None, None);
     }
 }
 

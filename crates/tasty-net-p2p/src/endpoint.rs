@@ -27,6 +27,7 @@ use crate::credential::ServerCredential;
 use crate::error::{P2pConnectError, P2pError, StopCause};
 use crate::events::{AttemptPhase, Cause, CauseDetail, EndpointPhase, Events, P2pEvent, Phase};
 use crate::info::{P2pConnectionInfo, P2pStatus, RendezvousServer, Tracked, Tracker};
+use crate::lifecycle::{AppEvent, Input};
 use crate::nat::NatJudgement;
 use crate::pairing::{Admission, PairingStore};
 use crate::runtime::{Finished, Owner};
@@ -173,6 +174,12 @@ pub(crate) struct AcceptSession {
 /// The endpoint's registration state.
 #[derive(Debug, Default)]
 pub(crate) struct Registration {
+    pub(crate) paused_at: Option<SystemTime>,
+    pub(crate) coordination: Option<quinn::Connection>,
+    /// A network change still needs the first report of a new registration,
+    /// even across failed attempts and pauses.
+    pub(crate) settling: bool,
+    pub(crate) keep: Option<bool>,
     pub(crate) phase: Option<EndpointPhase>,
     pub(crate) attempt: u64,
     pub(crate) next_at: Option<Instant>,
@@ -288,6 +295,10 @@ pub(crate) struct Core {
     pub(crate) events: Arc<Events>,
     pub(crate) tracker: Arc<Tracker>,
     pub(crate) reg: Mutex<Registration>,
+    life_tx: mpsc::UnboundedSender<Input>,
+    pub(crate) network: watch::Sender<u64>,
+    // Gate calls made immediately after app_event, before the server task runs.
+    pub(crate) pending_changes: AtomicU64,
     /// Bumped at every registration change, for attempts that wait for one.
     pub(crate) reg_changed: watch::Sender<u64>,
     pub(crate) link: Mutex<Option<Link>>,
@@ -379,6 +390,14 @@ fn move_endpoint_in(
     if r.phase == Some(EndpointPhase::Off) && shutting_down() {
         return false;
     }
+    let at = SystemTime::now();
+    r.paused_at = (to == EndpointPhase::Paused).then_some(at);
+    if to != EndpointPhase::Backoff {
+        r.next_at = None;
+    }
+    if to == EndpointPhase::Off {
+        r.settling = false;
+    }
     let from = r.phase.replace(to);
     r.last_cause = Some(cause.clone());
     events.push(P2pEvent::Transition {
@@ -386,7 +405,7 @@ fn move_endpoint_in(
         from: from.map(Phase::Endpoint),
         to: Phase::Endpoint(to),
         cause,
-        at: SystemTime::now(),
+        at,
         nat: None,
     });
     true
@@ -521,6 +540,19 @@ impl Core {
 #[derive(Clone)]
 pub struct P2pEndpoint {
     inner: Arc<Inner>,
+}
+
+/// A weak handle to the endpoint's background registration input. It works
+/// even when only connections or streams keep the endpoint alive.
+pub struct BackgroundRegistration(mpsc::WeakUnboundedSender<Input>);
+
+impl BackgroundRegistration {
+    /// Like [`P2pEndpoint::hold_background_registration`]. Does nothing once the endpoint ends.
+    pub fn hold(&self, hold: bool) {
+        if let Some(tx) = self.0.upgrade() {
+            let _sent = tx.send(Input::Hold(hold)).is_ok();
+        }
+    }
 }
 
 struct Inner {
@@ -734,7 +766,11 @@ impl P2pEndpoint {
         let tracker = Arc::new(Tracker::new(events.clone(), params.history_limit));
         let (accepted_tx, accepted_rx) = mpsc::unbounded_channel();
         let candidates = Arc::new(tokio::sync::Semaphore::new(params.max_pairing_candidates));
+        let (life_tx, life_rx) = mpsc::unbounded_channel();
         let core = Arc::new(Core {
+            life_tx,
+            network: watch::channel(u64::MIN).0,
+            pending_changes: AtomicU64::new(u64::MIN),
             params,
             settings: config.settings.clone(),
             os,
@@ -770,7 +806,7 @@ impl P2pEndpoint {
             key_hold: Mutex::new(Some(key_hold)),
         });
         lock(&core.reg).phase = Some(EndpointPhase::Off);
-        handle.spawn(crate::server::run(core.clone()));
+        handle.spawn(crate::server::run(core.clone(), life_rx));
         handle.spawn(accept_loop(core.clone()));
         Ok(P2pEndpoint {
             inner: Arc::new(Inner {
@@ -801,6 +837,39 @@ impl P2pEndpoint {
     /// The local socket address.
     pub fn local_addr(&self) -> Option<SocketAddr> {
         self.core().and_then(|c| c.io.local_addr().ok())
+    }
+
+    /// Queue an app visibility or network notification without waiting for registration.
+    pub fn app_event(&self, event: AppEvent) {
+        self.enqueue(Input::App(event));
+    }
+
+    /// Keep the background registration while a home target needs it.
+    pub fn hold_background_registration(&self, hold: bool) {
+        self.enqueue(Input::Hold(hold));
+    }
+
+    /// Control the background hold without keeping this endpoint alive. None when disabled.
+    pub fn background_registration(&self) -> Option<BackgroundRegistration> {
+        self.core()
+            .map(|core| BackgroundRegistration(core.life_tx.downgrade()))
+    }
+
+    /// Change `lifecycle.background_registration` at runtime (true for `keep`).
+    pub fn set_background_registration(&self, keep: bool) {
+        self.enqueue(Input::Keep(keep));
+    }
+
+    fn enqueue(&self, input: Input) {
+        if let Some(core) = self.core().filter(|c| !c.is_shutting_down()) {
+            let change = matches!(input, Input::App(AppEvent::NetworkChanged));
+            if change {
+                core.pending_changes.fetch_add(1, Ordering::Release);
+            }
+            if core.life_tx.send(input).is_err() && change {
+                core.pending_changes.fetch_sub(1, Ordering::Release);
+            }
+        }
     }
 
     /// Connect to `peer` (punching through the server). Blocks until the connection is up or
@@ -944,6 +1013,7 @@ impl P2pEndpoint {
                 nat_answers: Vec::new(),
                 limits: None,
                 limits_mismatch: None,
+                paused_at: None,
                 registered_at: None,
                 reconnect_attempt: u64::MIN,
                 next_attempt_in: None,
@@ -967,6 +1037,7 @@ impl P2pEndpoint {
                 .unwrap_or_default(),
             limits: r.limits,
             limits_mismatch: r.mismatch,
+            paused_at: r.paused_at,
             registered_at: r.registered_at,
             reconnect_attempt: r.attempt,
             next_attempt_in: r
@@ -1008,7 +1079,16 @@ impl P2pEndpoint {
     /// Every setting with the value in effect and its source.
     pub fn settings(&self) -> Vec<SettingEntry> {
         let os = self.core().map(|c| c.os).unwrap_or_default();
-        self.inner.settings.entries_with(os)
+        let mut entries = self.inner.settings.entries_with(os);
+        if let Some(keep) = self.core().and_then(|c| lock(&c.reg).keep)
+            && let Some(entry) = entries
+                .iter_mut()
+                .find(|e| e.key == "lifecycle.background_registration")
+        {
+            entry.source = crate::settings::Source::Configured;
+            entry.value = crate::settings::Value::Choice(if keep { "keep" } else { "pause" });
+        }
+        entries
     }
 
     /// The STUN and QUIC demux counts.
@@ -1237,6 +1317,7 @@ pub(crate) async fn watch_connection(
     conn: Arc<ConnInner>,
     quic: quinn::Connection,
     observed_from: Option<SocketAddr>,
+    mut network: watch::Receiver<u64>,
 ) {
     tokio::spawn(refuse_uni_streams(quic.clone()));
     let mut tick = tokio::time::interval(core.params.path_poll_interval);
@@ -1246,7 +1327,10 @@ pub(crate) async fn watch_connection(
     let mut shutdown = core.shutdown.subscribe();
     let cause = loop {
         tokio::select! {
-            e = quic.closed() => break close_cause(&e, || conn.close_reason()),
+            e = quic.closed() => break close_cause(&e, || conn.local_cause()),
+            _ = network.changed(), if core.params.reconnect_on_network_change => {
+                conn.close_with_cause(P2pCloseReason::Closed, "network_changed");
+            }
             _ = shut_down(&mut shutdown) => {
                 conn.close(P2pCloseReason::Closed);
                 break Cause::named("endpoint_off");
@@ -1286,17 +1370,18 @@ pub(crate) async fn refuse_uni_streams(quic: quinn::Connection) {
 
 fn close_cause(
     e: &ConnectionError,
-    local_reason: impl FnOnce() -> Option<P2pCloseReason>,
+    local_reason: impl FnOnce() -> Option<(P2pCloseReason, &'static str)>,
 ) -> Cause {
     match e {
         ConnectionError::ApplicationClosed(c) => Cause::with(
             "closed_by_peer",
             CauseDetail::Close(P2pCloseReason::from_code(c.error_code.into_inner())),
         ),
-        ConnectionError::LocallyClosed => Cause::with(
-            "closed_by_local",
-            CauseDetail::Close(local_reason().unwrap_or(P2pCloseReason::Closed)),
-        ),
+        ConnectionError::LocallyClosed => {
+            let (reason, name) =
+                local_reason().unwrap_or((P2pCloseReason::Closed, "closed_by_local"));
+            Cause::with(name, CauseDetail::Close(reason))
+        }
         ConnectionError::TimedOut => Cause::named("idle_timeout"),
         other => Cause::with(
             "closed_by_peer",
@@ -2448,11 +2533,12 @@ mod tests {
             );
             let wrapped = ConnInner::new(conn.clone(), t.id, peer, Admission::Paired);
             tokio::spawn(watch_connection(
-                watcher,
+                watcher.clone(),
                 t,
                 wrapped,
                 conn.clone(),
                 Some(handed_out),
+                watcher.network.subscribe(),
             ));
             (server, client, (conn, client_conn), now)
         });

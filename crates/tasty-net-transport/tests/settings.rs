@@ -158,7 +158,13 @@ fn settings_list_matches_query() {
 
     // Each value given: that key is configured with the value, the others stay default. A
     // value equal to its default is configured too (link.handshake_timeout).
-    let given: [(&str, SettingValue); 11] = [
+    let given: [(&str, SettingValue); 14] = [
+        (
+            "lifecycle.ssh_on_network_change",
+            SettingValue::Word("keep"),
+        ),
+        ("lifecycle.home_background", SettingValue::Word("keep")),
+        ("lifecycle.background_redial", SettingValue::Word("keep")),
         (
             "ssh_transport.local_connect_timeout",
             SettingValue::Duration(Duration::from_millis(700)),
@@ -191,10 +197,13 @@ fn settings_list_matches_query() {
     ];
     let table = ConnectionTable::new(
         ConnectionTableConfig::new()
+            .with_home_background(tasty_net_transport::InBackground::Keep)
+            .with_ssh_on_network_change(tasty_net_transport::OnNetworkChange::Keep)
             .with_history_limit(4)
             .with_event_queue_limit(9),
     );
     let config = RedialerConfig::new()
+        .with_background_redial(tasty_net_transport::InBackground::Keep)
         .with_initial(Duration::from_millis(250))
         .with_jitter(0.5);
     assert_eq!(config.initial(), Duration::from_millis(250));
@@ -295,6 +304,11 @@ fn settings_list_matches_query() {
 /// A value cell of the design table: `32`, `500 ms`, `30 s`, `0.2`, or a number followed by
 /// a note in parentheses.
 fn parse_cell(cell: &str) -> SettingValue {
+    for word in ["pause", "keep", "reconnect"] {
+        if cell.trim_matches('`') == word {
+            return SettingValue::Word(word);
+        }
+    }
     let number: String = cell
         .chars()
         .take_while(|c| c.is_ascii_digit() || *c == '.')

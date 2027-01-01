@@ -59,6 +59,8 @@ pub enum Absent {
 /// The type of a setting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
+    /// A word from this list.
+    Choice(&'static [&'static str]),
     /// A time.
     Duration,
     /// A time or nothing.
@@ -84,6 +86,8 @@ pub enum Kind {
 /// A setting value.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Value {
+    /// One of the words allowed by the setting.
+    Choice(&'static str),
     /// A time.
     Duration(Duration),
     /// A count.
@@ -147,7 +151,7 @@ impl fmt::Display for Value {
             Value::Switch(false) | Value::Absent(Absent::Off) => f.write_str("off"),
             Value::Absent(Absent::None) => f.write_str("none"),
             Value::Os => f.write_str("OS value"),
-            Value::Fixed(text, _) => f.write_str(text),
+            Value::Choice(text) | Value::Fixed(text, _) => f.write_str(text),
         }
     }
 }
@@ -204,6 +208,17 @@ const fn fixed(key: &'static str, text: &'static str, doc: &'static str) -> Sett
 /// docs/design/p2p.md: "이 레포가 정하는 값", "의존성이 노출하는 값", "고정값".
 pub static DEFAULTS: &[Setting] = &[
     // docs/design/p2p.md "이 레포가 정하는 값".
+    entry(
+        "lifecycle.background_registration",
+        Kind::Choice(&["pause", "keep"]),
+        Value::Choice("pause"),
+    ),
+    entry("lifecycle.background_grace", Kind::Duration, secs(10)),
+    entry(
+        "lifecycle.p2p_on_network_change",
+        Kind::Choice(&["reconnect", "keep"]),
+        Value::Choice("reconnect"),
+    ),
     entry("rendezvous.connect_timeout", Kind::Duration, secs(5)),
     entry("rendezvous.hello_timeout", Kind::Duration, secs(5)),
     entry(
@@ -502,6 +517,9 @@ impl P2pSettings {
                     | (Kind::Ratio, Value::Ratio(_, _))
                     | (Kind::Factor, Value::Factor(_))
                     | (Kind::Switch, Value::Switch(_))
+            ) || matches!(
+                (s.kind, value),
+                (Kind::Choice(choices), Value::Choice(word)) if choices.contains(word)
             );
             if !ok {
                 return Err(SettingsError::WrongType {
@@ -583,6 +601,12 @@ fn entry_of(
 /// The values the endpoint runs with, checked.
 #[derive(Clone, Debug, PartialEq)]
 pub struct P2pParams {
+    /// Whether to keep the registration in the background.
+    pub background_registration: bool,
+    /// Delay before releasing a registration in the background.
+    pub background_grace: Duration,
+    /// Whether a network change closes established P2P connections.
+    pub reconnect_on_network_change: bool,
     /// `rendezvous.connect_timeout`.
     pub connect_timeout: Duration,
     /// `rendezvous.hello_timeout`.
@@ -948,7 +972,16 @@ impl Resolver<'_> {
         let mut rendezvous_quic = quic.clone();
         rendezvous_quic.keepalive_interval = rendezvous_keepalive;
         rendezvous_quic.idle_timeout = rendezvous_idle;
+        let background_grace = self.duration("lifecycle.background_grace");
+        if background_grace > Duration::from_secs(600) {
+            return Err(self.out_of_range("lifecycle.background_grace", "0 s to 10 min"));
+        }
         let params = P2pParams {
+            background_grace,
+            background_registration: self.value("lifecycle.background_registration")
+                == Value::Choice("keep"),
+            reconnect_on_network_change: self.value("lifecycle.p2p_on_network_change")
+                == Value::Choice("reconnect"),
             connect_timeout: self.nonzero("rendezvous.connect_timeout")?,
             hello_timeout: self.nonzero("rendezvous.hello_timeout")?,
             max_message_bytes: u32::try_from(max_message_bytes).expect("checked against 1 MiB"),
@@ -1235,6 +1268,23 @@ mod tests {
     }
 
     #[test]
+    fn lifecycle_settings_check_their_domains() {
+        for (key, value) in [
+            (
+                "lifecycle.background_grace",
+                Value::Duration(Duration::from_secs(601)),
+            ),
+            (
+                "lifecycle.background_registration",
+                Value::Choice("reconnect"),
+            ),
+            ("lifecycle.p2p_on_network_change", Value::Choice("pause")),
+        ] {
+            assert!(P2pSettings::new().set(key, value).resolve().is_err());
+        }
+    }
+
+    #[test]
     fn defaults_match_design_tables() {
         let rows = design_rows();
         let doc_keys: Vec<&str> = rows.iter().map(|(k, _)| k.as_str()).collect();
@@ -1249,7 +1299,13 @@ mod tests {
     #[test]
     fn settings_list_matches_query() {
         let mut s = P2pSettings::new();
-        s.set("punch.attempts", Value::Count(3))
+        s.set("lifecycle.background_registration", Value::Choice("keep"))
+            .set("lifecycle.p2p_on_network_change", Value::Choice("keep"))
+            .set(
+                "lifecycle.background_grace",
+                Value::Duration(Duration::from_secs(600)),
+            )
+            .set("punch.attempts", Value::Count(3))
             .set(
                 "quic.initial_rtt",
                 Value::Duration(Duration::from_millis(100)),
@@ -1258,6 +1314,9 @@ mod tests {
             .set("history.limit", Value::Count(32))
             .set("socket.recv_buffer", Value::Bytes(MIB));
         let configured = [
+            "lifecycle.background_registration",
+            "lifecycle.p2p_on_network_change",
+            "lifecycle.background_grace",
             "punch.attempts",
             "quic.initial_rtt",
             "history.limit",

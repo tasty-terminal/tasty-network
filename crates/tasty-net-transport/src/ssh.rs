@@ -7,6 +7,8 @@ use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
+#[cfg(feature = "p2p")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -19,14 +21,14 @@ use tasty_net_ssh::{
     SshTunnel, TunnelError,
 };
 
-use crate::cancel::{AttemptCancel, Cancellable, Cancelled, Registration};
+use crate::cancel::{AttemptCancel, Cancellable, Registration};
 use crate::channel::{ChannelControl, RawChannel};
 use crate::connection_table::{
     Cause, ConnectionInfo, ConnectionPeer, ConnectionState, ConnectionTable, EntryRef, JoinGuard,
     Joined, NewEntry, PathKind, Phase, Segment, SshEntryInfo, Via,
 };
 use crate::lock::lock;
-use crate::reject::TooOldEvidence;
+use crate::reject::{HandshakeError, TooOldEvidence};
 use crate::role::{Holder, Side};
 use crate::secrets::Secrets;
 use crate::settings::{
@@ -90,7 +92,11 @@ const EMBEDDED_KEYS: &str = "embedded.";
 
 /// A tunnel and its entry in the connection table. Every channel through the tunnel and the
 /// endpoint hold it; when the last one goes, the entry ends (and the tunnel is reaped).
-struct TunnelHold {
+pub(crate) struct TunnelHold {
+    #[cfg(feature = "p2p")]
+    retired: AtomicBool,
+    #[cfg(feature = "p2p")]
+    published: Published,
     /// What the entry of the attempt that opened the tunnel shows in `applied` from its
     /// transport. A reconnection that joins the tunnel shows these: its channel runs with
     /// the values the tunnel was opened with, whatever its own transport says.
@@ -109,6 +115,27 @@ struct TunnelHold {
     ssh: SshEntryInfo,
 }
 
+#[cfg(feature = "p2p")]
+impl TunnelHold {
+    // The table marks this tunnel under its lock. A redial can reuse the entry
+    // for another tunnel before this one is reaped.
+    pub(crate) fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(feature = "p2p")]
+impl Cancellable for TunnelHold {
+    fn cancel(&self) {
+        lock(&self.published).retain(|_, hold| !std::ptr::eq(hold.as_ptr(), self));
+        OwnedTunnel(self.tunnel.clone()).cancel();
+    }
+}
+
 impl Drop for TunnelHold {
     /// Ends the entry. A dying `ssh` closes its sockets before it exits, so the last link can
     /// end with a loss while the tunnel child still runs: when the entry would end with such a
@@ -125,6 +152,12 @@ impl Drop for TunnelHold {
     /// drops and queries on a blocking thread. Only that end waits; a link that ends
     /// otherwise, or a tunnel already seen dead, does not.
     fn drop(&mut self) {
+        // The table ends a retired tunnel's entry on the network change or at
+        // peer_up. A retry may already have registered another tunnel there.
+        #[cfg(feature = "p2p")]
+        if self.retired() {
+            return;
+        }
         let Some(entry) = &self.entry else {
             return;
         };
@@ -573,6 +606,8 @@ impl SshTransport {
             published.get(key).and_then(Weak::upgrade)
         };
         // A dead tunnel's hold is let go after the lock, as in `live_tunnels`.
+        #[cfg(feature = "p2p")]
+        let found = found.filter(|hold| !hold.retired());
         found.filter(|t| t.tunnel.is_alive())
     }
 
@@ -591,6 +626,7 @@ impl SshTransport {
         let applied = self.applied(target);
         if let Some(pending) = &options.pending {
             pending.update(|info| {
+                info.home = options.home;
                 // The redialer's entry may show another transport's path (a P2P attempt's
                 // before this one): an SSH attempt is on an SSH path, the forward one until
                 // a holder or its first link says.
@@ -618,6 +654,7 @@ impl SshTransport {
             None => ConnectionState::Connecting,
         };
         Some(table.open(NewEntry {
+            home: options.home,
             previous: options.previous,
             parent: None,
             peer: ConnectionPeer {
@@ -654,6 +691,11 @@ impl SshTransport {
         let (hold, owned) = match self.shared_tunnel(&key) {
             Some(hold) => {
                 self.check_reuse(&selected, target, &discovered, &hold)?;
+                if let Some(shared) = &hold.entry
+                    && options.home
+                {
+                    shared.update(|i| i.home = true);
+                }
                 if let Some(entry) = entry {
                     match (
                         &hold.entry,
@@ -713,6 +755,10 @@ impl SshTransport {
                     entry.phase(Phase::Handshake);
                 }
                 let hold = Arc::new(TunnelHold {
+                    #[cfg(feature = "p2p")]
+                    retired: AtomicBool::new(false),
+                    #[cfg(feature = "p2p")]
+                    published: self.published.clone(),
                     applied: self.applied(target),
                     ssh: tunnel_info(&selected, &tunnel),
                     tunnel: Arc::clone(&tunnel),
@@ -721,6 +767,10 @@ impl SshTransport {
                     exit_grace: self.tunnel_exit_grace(),
                     exit_poll: self.tunnel_exit_poll(),
                 });
+                #[cfg(feature = "p2p")]
+                if let Some(entry) = entry {
+                    entry.register_tunnel(&hold);
+                }
                 // A cancel from here on finds the tunnel registered, or is refused by the
                 // registration, which reaps it.
                 let registration = cancel
@@ -1120,13 +1170,22 @@ impl EndpointHandle for SshEndpoint {
         Some(DialAuth::Token(self.token.clone()))
     }
 
-    fn publish(&self) -> Result<(), Cancelled> {
-        let Some(owned) = lock(&self.owned).take() else {
-            return Ok(());
+    fn publish(&self) -> Result<(), HandshakeError> {
+        // Only a new tunnel needs publishing. A cancel that came first wins
+        // over retirement, which also applies to joins on a shared tunnel.
+        let published = if let Some(owned) = lock(&self.owned).take() {
+            owned.release().map_err(|_| HandshakeError::Cancelled)?;
+            Some(lock(&self.published))
+        } else {
+            None
         };
-        // A cancel that came first closes the tunnel; it is not shared.
-        owned.release()?;
-        lock(&self.published).insert(self.key.clone(), Arc::downgrade(&self.hold));
+        #[cfg(feature = "p2p")]
+        if self.hold.retired() {
+            return Err(HandshakeError::Connect(tunnel_gone()));
+        }
+        if let Some(mut published) = published {
+            published.insert(self.key.clone(), Arc::downgrade(&self.hold));
+        }
         Ok(())
     }
 }
@@ -1179,6 +1238,7 @@ mod tests {
     /// A tunnel's entry, as [`SshTransport`] opens it.
     fn tunnel_entry(table: &ConnectionTable) -> EntryRef {
         table.open(NewEntry {
+            home: false,
             previous: None,
             parent: None,
             peer: ConnectionPeer::default(),
@@ -1255,6 +1315,82 @@ mod tests {
     /// The last hold of the tunnel goes ([`TunnelHold`]'s drop), `alive` if it still runs.
     fn tunnel_gone(entry: &EntryRef, alive: bool) {
         entry.end_by(|state, recorded| tunnel_end(alive, state, recorded));
+    }
+
+    #[cfg(all(unix, feature = "system-ssh", feature = "p2p"))]
+    mod redial {
+        use super::*;
+        use crate::AppEvent;
+        use crate::ssh::ended_tunnel_tests::fake_hold;
+
+        fn pending(table: &ConnectionTable) -> EntryRef {
+            let entry = tunnel_entry(table);
+            entry.hold(true, None);
+            entry.transition(ConnectionState::Reconnecting, Some(Phase::Handshake), None);
+            entry
+        }
+
+        fn attempt(entry: &EntryRef, cancel: &AttemptCancel) -> SshEndpoint {
+            let hold = fake_hold(Some(entry.clone()));
+            entry.register_tunnel(&hold);
+            let owned = cancel
+                .register(Arc::new(OwnedTunnel(hold.tunnel.clone())))
+                .expect("register tunnel");
+            let record = ConnectionRecord {
+                port: 4100,
+                token: tasty_net_identity::ConnectionToken::issue().expect("token"),
+                instance_id: "peer".into(),
+            };
+            SshEndpoint {
+                key: TunnelKey::new(
+                    &SshTarget::parse("fake-host"),
+                    &record,
+                    hold.tunnel.backend(),
+                ),
+                token: record.token,
+                published: hold.published.clone(),
+                hold,
+                owned: Mutex::new(Some(owned)),
+                _joined: None,
+            }
+        }
+
+        #[test]
+        fn retirement_after_publish_ends_the_pending_entry_at_link_up() {
+            let table = ConnectionTable::default();
+            let entry = pending(&table);
+            let cancel = AttemptCancel::new();
+            let endpoint = attempt(&entry, &cancel);
+            endpoint.publish().expect("publish");
+            table.app_event(AppEvent::NetworkChanged);
+            let (closer, control) = link(&entry, 1);
+            assert_eq!(
+                entry.status(),
+                Some((ConnectionState::Disconnected, Some(Cause::NetworkChanged)))
+            );
+            closer.force_close(EndReason::Lost);
+            release(&entry, &control);
+            drop(endpoint);
+            assert_eq!(
+                ended(&table, &entry),
+                [const { Some(Cause::NetworkChanged) }; 3]
+            );
+        }
+
+        #[test]
+        fn a_replacement_tunnel_connects_on_the_same_pending_entry() {
+            let table = ConnectionTable::default();
+            let entry = pending(&table);
+            let cancel = AttemptCancel::new();
+            let old = attempt(&entry, &cancel);
+            table.app_event(AppEvent::NetworkChanged);
+            assert!(old.publish().is_err());
+            let new = attempt(&entry, &cancel);
+            new.publish().expect("publish replacement");
+            let (_closer, _control) = link(&entry, 1);
+            drop(old);
+            assert_eq!(entry.status(), Some((ConnectionState::Connected, None)));
+        }
     }
 
     /// Two links one after another on one shared tunnel: the first is closed here, then the
@@ -1558,6 +1694,7 @@ mod tunnel_key_tests {
     fn an_ssh_attempt_takes_the_redialers_entry_off_a_p2p_path() {
         let table = ConnectionTable::default();
         let pending = table.open(NewEntry {
+            home: false,
             previous: None,
             parent: None,
             peer: ConnectionPeer::default(),
@@ -1859,12 +1996,7 @@ mod ended_tunnel_tests {
         assert!(status.success(), "writing {} failed", path.display());
     }
 
-    /// The tunnel's ssh ends after the check a channel makes before it opens, and another
-    /// process takes the local port: the channel's connect reaches that process. The channel
-    /// fails as one to an ended tunnel, and the other process reads nothing from it (the
-    /// handshake, with the token, never starts).
-    #[test]
-    fn a_channel_to_a_tunnel_that_ended_meanwhile_sends_nothing() {
+    pub(super) fn fake_hold(entry: Option<EntryRef>) -> Arc<TunnelHold> {
         // The fake goes in a folder of this run, which goes when the test ends, a failed one
         // too.
         let dir = crate::ssh::test_dir::TestDir::new("ended-tunnel");
@@ -1873,20 +2005,33 @@ mod ended_tunnel_tests {
         let launcher = SshLauncher::new(&script);
         let tunnel = SshTunnel::establish(&launcher, &SshTarget::parse("fake-host"), 4100)
             .expect("the fake ssh says it listens");
-        let port = tunnel.local_port();
         let tunnel = Arc::new(tunnel);
-        let hold = Arc::new(TunnelHold {
+        Arc::new(TunnelHold {
+            #[cfg(feature = "p2p")]
+            retired: AtomicBool::new(false),
+            #[cfg(feature = "p2p")]
+            published: Arc::default(),
             applied: Vec::new(),
             ssh: tunnel_info(tunnel.backend(), &tunnel),
-            tunnel: Arc::clone(&tunnel),
-            entry: None,
+            tunnel,
+            entry,
             local_connect_timeout: crate::LOCAL_CONNECT_TIMEOUT,
             exit_grace: default_duration(SSH_TRANSPORT_TUNNEL_EXIT_GRACE),
             exit_poll: default_duration(SSH_TRANSPORT_TUNNEL_EXIT_POLL),
-        });
+        })
+    }
+
+    /// The tunnel's ssh ends after the check a channel makes before it opens, and another
+    /// process takes the local port: the channel's connect reaches that process. The channel
+    /// fails as one to an ended tunnel, and the other process reads nothing from it (the
+    /// handshake, with the token, never starts).
+    #[test]
+    fn a_channel_to_a_tunnel_that_ended_meanwhile_sends_nothing() {
+        let hold = fake_hold(None);
+        let port = hold.tunnel.local_port();
         // The check before the channel passed while ssh ran; now it ends and the port is free.
         assert!(hold.tunnel.is_alive());
-        tunnel.terminate_and_reap().expect("reaped");
+        hold.tunnel.terminate_and_reap().expect("reaped");
         let other = TcpListener::bind(("127.0.0.1", port)).expect("take the freed port");
 
         let opened = open_through(&hold, &AttemptCancel::new());

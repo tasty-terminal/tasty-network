@@ -43,12 +43,13 @@ use tasty_net_p2p::{
     P2pCancel, P2pConnectError, P2pConnection, P2pConnectionInfo, P2pEndpoint, P2pError,
 };
 
-use crate::cancel::{AttemptCancel, Cancelled, Registration};
+use crate::cancel::{AttemptCancel, Registration};
 use crate::channel::RawChannel;
 use crate::connection_table::{
     Cause, ConnectionPeer, ConnectionTable, EntryRef, JoinGuard, Joined, Phase,
 };
 use crate::lock::lock;
+use crate::reject::HandshakeError;
 use crate::role::Side;
 use crate::settings::DEFAULT_DRAIN_CAP;
 use crate::transport::{
@@ -130,6 +131,7 @@ impl P2pTransport {
 
     /// Reports every QUIC connection it punches in `table`.
     pub fn with_connections(mut self, table: ConnectionTable) -> Self {
+        table.follow_home(&self.endpoint);
         self.connections = Some(table);
         self
     }
@@ -164,7 +166,10 @@ impl P2pTransport {
     fn start_entry(&self, peer: DeviceId, options: &ConnectOptions) -> Option<EntryRef> {
         if let Some(pending) = &options.pending {
             take_pending(pending);
-            pending.update(|info| info.peer.device_id = Some(peer));
+            pending.update(|info| {
+                info.peer.device_id = Some(peer);
+                info.home = options.home;
+            });
             return Some(pending.clone());
         }
         let table = self.connections.as_ref()?;
@@ -173,7 +178,13 @@ impl P2pTransport {
             name: options.name.clone(),
             ..ConnectionPeer::default()
         };
-        Some(open_entry(table, Side::Dialer, options.previous, peer))
+        Some(open_entry(
+            table,
+            Side::Dialer,
+            options.previous,
+            peer,
+            options.home,
+        ))
     }
 
     /// A new channel on the shared connection to `peer`, if there is one. A shared connection
@@ -389,6 +400,11 @@ impl Transport for P2pTransport {
         let reused = reused?;
         let (channel, state, owned, joined) = match reused {
             Some((channel, state)) => {
+                if let Some(shared) = &state.entry
+                    && options.home
+                {
+                    shared.update(|i| i.home = true);
+                }
                 // A reconnection stays visible: once its handshake on the shared connection
                 // succeeds it ends naming the entry it joined.
                 let reconnects = options.previous.is_some() || options.pending.is_some();
@@ -504,16 +520,16 @@ impl EndpointHandle for P2pEndpointHandle {
     /// The share takes the attempt's cancel off the connection and lists it as shared, both
     /// under the lock [`P2pEndpointHandle::connect_more`] reads `owned` under: no more channel
     /// takes the connection before both are done, nor after a cancel that came first.
-    fn publish(&self) -> Result<(), Cancelled> {
+    fn publish(&self) -> Result<(), HandshakeError> {
         let mut owned = lock(&self.owned);
         let Some((registration, _hold)) = owned.take() else {
             return Ok(());
         };
-        if let Err(cancelled) = registration.release() {
+        if registration.release().is_err() {
             // The cancel came first and closes the connection; closed here as well before the
             // lock goes, as the cancel may not have reached it yet.
             self.state.close(tasty_net_p2p::P2pCloseReason::Closed);
-            return Err(cancelled);
+            return Err(HandshakeError::Cancelled);
         }
         lock(&self.shared).insert(
             self.state.conn.remote_device_id(),

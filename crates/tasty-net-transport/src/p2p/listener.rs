@@ -376,7 +376,7 @@ fn accept_connections(
                         device_id: Some(conn.remote_device_id()),
                         ..ConnectionPeer::default()
                     };
-                    let entry = open_entry(table, Side::Acceptor, None, peer);
+                    let entry = open_entry(table, Side::Acceptor, None, peer, false);
                     let applied = config.settings();
                     entry.update(|info| info.applied.extend(applied));
                     entry

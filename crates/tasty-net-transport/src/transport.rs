@@ -13,10 +13,10 @@ use tasty_net_p2p::P2pError;
 #[cfg(feature = "ssh")]
 use tasty_net_ssh::{EffectiveTarget, PortDiscoveryError, SshBackendError, TunnelError};
 
-use crate::cancel::{AttemptCancel, Cancelled};
+use crate::cancel::AttemptCancel;
 use crate::channel::RawChannel;
 use crate::connection_table::{ConnectionId, EntryRef};
-use crate::reject::TooOldEvidence;
+use crate::reject::{HandshakeError, TooOldEvidence};
 use crate::role::Holder;
 
 /// Which transport a channel came from.
@@ -78,6 +78,7 @@ pub trait Transport: Send + Sync {
 /// ([`Transport::connect_with`]). The default is a plain new connection.
 #[derive(Clone, Debug, Default)]
 pub struct ConnectOptions {
+    pub(crate) home: bool,
     pub(crate) previous: Option<ConnectionId>,
     pub(crate) name: Option<String>,
     pub(crate) holder: Option<Holder>,
@@ -97,6 +98,17 @@ impl ConnectOptions {
     pub fn after(mut self, previous: ConnectionId) -> Self {
         self.previous = Some(previous);
         self
+    }
+
+    /// Mark a home target for the table's background policy.
+    pub fn home(mut self, home: bool) -> Self {
+        self.home = home;
+        self
+    }
+
+    /// Whether this is a home target.
+    pub fn is_home(&self) -> bool {
+        self.home
     }
 
     /// The display name of the peer.
@@ -140,8 +152,9 @@ pub trait EndpointHandle: Send + Sync {
     /// (a new SSH tunnel, a new QUIC connection) may now be shared with other channels and
     /// leaves the attempt that created it. It is ordered against the attempt's cancel
     /// ([`Registration::release`](crate::Registration::release)): when the cancel came first
-    /// it shares nothing and returns [`Cancelled`], and the handshake returns `Cancelled`.
-    fn publish(&self) -> Result<(), Cancelled> {
+    /// it shares nothing and returns [`HandshakeError::Cancelled`]. A tunnel retired by
+    /// a network change returns a retryable [`HandshakeError::Connect`].
+    fn publish(&self) -> Result<(), HandshakeError> {
         Ok(())
     }
 }
@@ -187,7 +200,7 @@ impl Endpoint {
         self.handle.auth()
     }
 
-    pub(crate) fn publish(&self) -> Result<(), Cancelled> {
+    pub(crate) fn publish(&self) -> Result<(), HandshakeError> {
         self.handle.publish()
     }
 }

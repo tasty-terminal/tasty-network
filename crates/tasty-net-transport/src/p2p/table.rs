@@ -24,6 +24,7 @@ pub(crate) fn open_entry(
     local_side: Side,
     previous: Option<ConnectionId>,
     peer: ConnectionPeer,
+    home: bool,
 ) -> EntryRef {
     let state = match previous {
         Some(_) => ConnectionState::Reconnecting,
@@ -34,6 +35,7 @@ pub(crate) fn open_entry(
         Side::Acceptor => AttemptPhase::Offered,
     };
     table.open(NewEntry {
+        home,
         previous,
         parent: None,
         peer,
@@ -210,7 +212,7 @@ mod tests {
     #[test]
     fn an_earlier_connection_leaves_the_entry_the_next_attempt_took() {
         let table = ConnectionTable::default();
-        let entry = open_entry(&table, Side::Dialer, None, ConnectionPeer::default());
+        let entry = open_entry(&table, Side::Dialer, None, ConnectionPeer::default(), false);
         entry.own_p2p(1, |info| info.p2p_id = Some(5));
         take_pending(&entry);
         let taken = table.connection(entry.id()).expect("the entry");

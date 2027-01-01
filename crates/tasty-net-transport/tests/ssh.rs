@@ -2208,3 +2208,7 @@ fn the_session_list_bounds_default_to_those_of_the_connection_table() {
         Some(table.event_queue_limit())
     );
 }
+
+#[cfg(feature = "p2p")]
+#[path = "app_lifecycle/ssh.rs"]
+mod app_lifecycle;

@@ -183,12 +183,12 @@ A                         서버                          B
 - 연결 시도 하나의 전체 상한: 시도마다 `punch.request_timeout` + 서버 `start_delay_max` + `window_ms` + `handshake_ms`, 시도 사이마다 `max(punch.retry_delay, nat.stun_rto × nat.stun_attempts)`. 기본값이면 2 × (3 + 1 + 5 + 5) s + 1.5 s = 29.5 s다. 재시도가 옛 세션을 바꾸므로 B 쪽 옛 세션의 남은 기한은 이 합에 들어가지 않는다. 서버 값은 `welcome.limits`로 알고 계산해 연결 정보에 보인다. `punch_go`의 창과 handshake 기한이 `welcome.limits`보다 길면 그 시도를 `limits_invalid`로 끝내고(흐름 3), 이 상한이 지나면 시도는 그때의 단계에서 끝난다.
 - 전체 상한의 범위: 상한은 시각(지금 + 상한)이 되어야 하므로, 다른 시간 설정처럼 2^32 − 1 s 이하이고 현재 시각에 더해 시계 범위 안이어야 한다. 키 하나하나가 범위 안이어도 합이 넘을 수 있다(예: `nat.stun_rto` 2 s, `nat.stun_attempts`·`punch.attempts` 2^32 − 1). `bind`는 서버가 알릴 수 있는 가장 긴 창과 handshake(`punch.window_max`·`quic.handshake_timeout_max`)와 시작 지연 0으로 상한을 계산해, 넘으면 설정 관계 오류(`SettingsError::Relation`, 관계에 드는 키 `punch.request_timeout`·`punch.window_max`·`quic.handshake_timeout_max`·`punch.attempts`·`punch.retry_delay`·`nat.stun_rto`·`nat.stun_attempts`와 값)로 거절한다. 서버 값이 끼는 상한은 등록 때 `welcome.limits`(`start_delay_max_ms`·`punch_window_ms`·`quic_handshake_ms`)로 다시 계산하고, 넘으면 키 `attempt_bound`의 `server_limits_mismatch`이고 그 서버로의 연결 시도는 `ServerLimitsInvalid{key: "attempt_bound"}`로 끝난다. 시도의 기한은 검사한 덧셈으로 만든다(넘으면 같은 오류로 끝나고 패닉하지 않는다).
 - 바로 끝내는 경우(재시도 없음): `nat_unsupported`, `declined`, `self`, P2P 꺼짐, 상대 키 불일치, ALPN 불일치, 서버 한계값 불일치(이쪽이든 상대든).
-- 서버에 아직 붙지 못한 상태의 연결 시도는 `RendezvousUnavailable`로 바로 끝난다. 다음 시도를 언제 할지는 연결 목록의 재연결 도우미나 소비자가 정한다([전송 추상화](transport.md#연결-목록)).
+- 망이 바뀐 뒤 첫 `nat_report`를 기다리는 상태는 `Connecting`·`Registered`뿐이다. `Backoff`·`Paused`·`Stopped`에서는 기다리던 연결 시도와 새 연결 시도 모두 `RendezvousUnavailable`로 바로 끝난다. 망 변경 없이 서버에 처음 붙는 중에도 같다. 다음 시도를 언제 할지는 연결 목록의 재연결 도우미나 소비자가 정한다([전송 추상화](transport.md#연결-목록)).
 
 | `P2pConnectError` | 뜻 | `is_retryable` |
 |---|---|---|
 | `Disabled` | 이 기기의 P2P가 꺼져 있다. 네트워크에 아무것도 보내지 않았다 | 아니오 |
-| `RendezvousUnavailable` | 서버에 붙어 있지 않다(endpoint가 `Connecting`·`Backoff`·`Stopped`. `Stopped`면 원인을 함께 싣는다) | `Stopped`면 아니오, 그 밖은 예 |
+| `RendezvousUnavailable` | 서버에 붙어 있지 않다(endpoint가 `Connecting`·`Backoff`·`Paused`·`Stopped`. `Stopped`면 원인을 함께 싣는다) | `Stopped`면 아니오, 그 밖은 예 |
 | `RendezvousLost` | `punch_go`를 받기 전에 조정 연결을 잃었다 | 예 |
 | `RequestTimeout` | `punch.request_timeout` 안에 서버 답이 없다 | 예 |
 | `PeerNotFound` | 서버에 상대가 없다(꺼져 있음, 다른 서버, 응답 없음) | 예 |
@@ -218,6 +218,7 @@ endpoint(서버 등록)와 연결 시도·연결이 각각 상태 기계다. 전
 | `Connecting` | 서버 접속·등록 중(흐름 1~2) | 서버 주소, 시도 번호 |
 | `Registered` | 등록됨. 연결을 걸고 받을 수 있다 | 서버 주소, 로컬 소켓 주소, 반사 주소, `NatMapping`, 서버 한계값(`welcome.limits`), 등록 시각 |
 | `Backoff` | 다음 재연결 대기 | 시도 번호, 다음 시도 시각, 직전 실패 원인 |
+| `Paused` | 등록을 일시 중지했다. 소켓 `L`과 기존 기기 연결은 유지한다 | 원인, 멈춘 시각(`paused_at`) |
 | `Stopped` | 재연결하지 않고 멈춤 | 원인 |
 
 | 전이 | 원인(`cause`) |
@@ -227,9 +228,18 @@ endpoint(서버 등록)와 연결 시도·연결이 각각 상태 기계다. 전
 | `Connecting` → `Backoff` | `connect_timeout`, `hello_timeout`, `io`(분류 포함), `server_closed`(코드 0·4·5·6) |
 | `Registered` → `Registered` | `nat_changed`(반사 주소나 `NatMapping`이 바뀜. 상태는 같고 값만 바뀐다), `server_limits_mismatch`(서버 한계값이 이 기기 설정과 어긋남. 펀칭은 `ServerLimitsInvalid`로 끝난다) |
 | `Registered` → `Backoff` | `idle_timeout`, `server_closed`, `io` |
-| `Backoff` → `Connecting` | `backoff_elapsed` |
+| `Backoff` → `Connecting` | `backoff_elapsed`, `network_changed`(대기를 끝내고 시도 번호 1) |
+| `Connecting`·`Backoff` → `Paused` | 목표가 멈춤으로 바뀌면 즉시 중단한다. `app_background`, `background_hold_released`, `setting_changed`, `network_lost` |
+| `Registered` → `Paused` | `network_lost`는 즉시, `app_background`·`background_hold_released`·`setting_changed`는 유예가 끝나도 목표가 멈춤이면 코드 0으로 닫는다. 유예 중 `network_changed`도 즉시 닫는다. 유예 중 조정 연결이 먼저 끊기면 위 `Backoff` 원인 그대로 대기 없이 멈춘다 |
+| `Registered` → `Registered` | 유예 중 목표가 등록으로 돌아와 닫기를 취소한 원인(`app_foreground`, `background_hold`, `setting_changed`) |
+| `Paused` → `Connecting` | `app_foreground`, `background_hold`, `network_changed`, `setting_changed`로 목표가 등록이 되면 시도 번호 1부터 시작한다 |
+| `Registered` → `Connecting` | `network_changed`이고 목표가 등록이면 옛 조정 연결을 코드 0으로 닫고 즉시 시도 번호 1부터 시작한다. 옛 연결의 종료는 무시한다 |
 | `Connecting`·`Registered`·`Backoff` → `Stopped` | `superseded`, `access_denied`, `unsupported_proto`, `credential_rejected`(서버 종료 코드 2·1·3·7), `alpn_mismatch`, `server_key_mismatch`(TLS 단계, [rendezvous](rendezvous.md#메시지-표)), `reconnect_exhausted` |
 | 어느 상태든 → `Off` | `disabled` |
+
+[앱 수명](mobile.md#앱-수명)의 목표가 등록일 때만 `Connecting`·`Backoff`로 간다. `Connecting` 중 망이 바뀌면 시도를 이어 간다. `Stopped`는 앱 이벤트로 재등록하지 않으며, 망 변경이 기존 기기 연결과 펀칭에 미치는 효과는 그대로다.
+
+망이 바뀌면 등록 목표와 관계없이 새 망의 첫 NAT 보고가 필요하다고 표시한다. 재등록이 실패하거나 등록을 멈춰도 이 표시는 남는다. `Connecting`·`Registered`에서 새 연결 요청과 `RetryWait` 뒤 재요청은 새 등록의 첫 `nat_report`를 조정 연결의 큐에 넣을 때까지 기다린다. 등록의 한도 정보가 없거나 보고가 메시지 상한을 넘으면 판별 결과를 상태에 보이지 않고 정착 대기를 끝낸다. 이 대기는 취소할 수 있다. 진행 중인 연결 시도가 `RetryWait` 뒤 새 망의 정착을 기다리는 시간도 [연결 시도 전체 상한](#재시도와-포기)에 들어간다.
 
 ### 연결 시도와 연결
 
@@ -260,9 +270,11 @@ endpoint(서버 등록)와 연결 시도·연결이 각각 상태 기계다. 전
 | `Punching` → `RetryWait` / `Closed` | A: `punch_window_elapsed`(남은 시도가 있으면 `RetryWait`, 없으면 `Closed`. 마지막 시도가 `host_only`면 오류는 `NatUnsupported`, 아니면 `PunchFailed`). B: `accept_deadline_elapsed`(`Closed`) |
 | `Handshaking` → `Connected` | `quic_established` |
 | `Handshaking` → `RetryWait` / `Closed` | `handshake_timeout`(A는 남은 시도가 있으면 `RetryWait`. 오류는 위 `Punching`과 같은 규칙), `peer_identity_mismatch`(바로 `Closed`), `session_mismatch`(B, 바로 `Closed`), `alpn_mismatch`(바로 `Closed`). B는 받은 Initial의 주소가 맞은 세션이 하나뿐일 때만 그 handshake의 실패를 그 세션의 원인으로 보고, 여럿이면 어느 세션의 실패인지 모르므로 받기 기한까지 기다린다 |
+| `Requesting`·`Offered`·`Scheduled`·`Punching`·`Handshaking` → `RetryWait` 또는 `Closed` | `network_changed`로 이전 망에서의 펀칭을 중단한다. A는 남은 시도가 있으면 `RetryWait`, 나머지는 `Closed` |
+| `RetryWait` → `Closed` | 망 변경 후 등록을 회복하지 못하면 `rendezvous_unavailable` |
 | `RetryWait` → `Requesting` | `retry_elapsed` |
 | `Connected` → `Connected` | `remote_address_observed_change`(B에서만, 아래) |
-| `Connected` → `Closed` | `closed_by_local(code)`, `closed_by_peer(code)`, `idle_timeout`, `endpoint_off` |
+| `Connected` → `Closed` | `network_changed`(`reconnect`일 때 코드 0으로 닫음, `keep`이면 경로 이동에 맡김), `closed_by_local(code)`, `closed_by_peer(code)`, `idle_timeout`, `endpoint_off` |
 | 어느 상태든 → `Closed` | `cancelled`, `disabled`, `endpoint_off`(endpoint가 끝남. 끝날 때 진행 중인 시도는 모두 취소되고, 연결 목록에서 빠진 뒤 이 전이를 남긴다. 이 전이는 endpoint의 `Off`보다 먼저 나온다. 그때 다른 원인으로 닫히던 시도의 `Closed`도 같다) |
 
 - `Connected`에서 끊긴 연결을 다시 맺는 일은 연결 목록을 가진 transport 쪽이 한다([전송 추상화](transport.md#연결-목록)). P2P 크레이트는 새 연결 시도(새 펀칭)로 받는다. 중계로 넘어가지 않는다.
@@ -280,6 +292,7 @@ endpoint(서버 등록)와 연결 시도·연결이 각각 상태 기계다. 전
 
 모든 타이머·재시도 횟수·간격·타임아웃·keepalive 주기·상한은 설정값이다(사용자 결정 2026-11-27, 원문 "타이머, 재시도횟수 이런것은 전부 설정가능 및 보기 가능값이어야하지").
 
+- 실행 중에는 `P2pEndpoint::set_background_registration(keep)`으로 `lifecycle.background_registration`을 바꿀 수 있다. 반영 뒤 출처는 `configured`다.
 - 바꾸기: `P2pConfig.settings`(`P2pSettings`)로 준다. 주지 않은 항목은 기본값이다. 값의 범위 검사(예: `idle_timeout > keepalive_interval`, 연결 시도 전체 상한의 범위([재시도와 포기](#재시도와-포기)))는 `bind`가 하고 어긋나면 오류로 돌려준다.
 - 보기: `P2pEndpoint::settings()`가 항목마다 `{key, value, source}`를 돌려준다. `source`는 `default`(이 표의 기본), `configured`(설정으로 줌), `os_default`(OS가 정한 값을 읽어 보임), `fixed`(아래 "고정값"), `server`(rendezvous 서버가 정해 알린 값. 연결 정보의 `applied`에만 나온다) 중 하나다. 서버가 정한 값이 서버 안에서 기본인지 운영자가 준 값인지는 서버의 `settings()`와 시작 로그에서 본다(기기는 그 구분을 받지 않는다). 연결마다 그 연결에 적용된 값과 진행 값(지금 몇 번째 시도인지, 다음 시도까지 남은 시간)은 [연결 정보](#연결-정보)에 있다.
 - 네 가지를 구분한다.
@@ -295,6 +308,9 @@ endpoint(서버 등록)와 연결 시도·연결이 각각 상태 기계다. 전
 
 | 키 | 기본 | 근거 |
 |---|---|---|
+| `lifecycle.background_registration` | `pause` | 범위 `pause`·`keep`. 백그라운드 앱은 곧 멈추므로 등록을 붙들어 둘 수 없다. 멈춘 기기의 등록은 서버 `idle_timeout`(기본 45 s)까지 남고, 그동안 이 기기로 온 펀칭은 서버 `offer_timeout` 뒤 `not_found`로 끝난다([rendezvous](rendezvous.md#서버-상태)). 코드 0(`closed`, 기기가 P2P를 끔)으로 먼저 닫으면 등록이 바로 지워지고 원인이 연결 정보에 남는다 |
+| `lifecycle.background_grace` | 10 s | 범위 0 s ~ 10 min. 앱 전환처럼 곧 돌아오는 경우에 등록을 다시 하지 않게 한다. OS가 백그라운드 앱에 실행을 허락하는 시간이 얼마인지는 확인하지 않음. 그보다 짧게 두어야 닫기가 실제로 나간다. 펀칭 실험(P1) 때 기기에서 다시 본다 |
+| `lifecycle.p2p_on_network_change` | `reconnect` | 범위 `reconnect`·`keep`. [망 바뀜](mobile.md#망-바뀜-networkchanged) |
 | `rendezvous.connect_timeout` | 5 s | 서버까지 QUIC handshake는 RTT 두세 번이다. 먼 서버(RTT 300 ms)와 손실 몇 번을 덮는다 |
 | `rendezvous.hello_timeout` | 5 s | `hello` → `welcome` 한 번 왕복. 위와 같은 여유 |
 | `rendezvous.max_message_bytes` | 64 KiB | 서버에서 받는 프레임 상한. `welcome` 전에도 쓴다. 서버 기본 16 KiB의 네 배 여유. 1 KiB–1 MiB만 받는다([rendezvous](rendezvous.md#프레임)) |
@@ -480,6 +496,7 @@ quinn-proto와 rustls가 노출하지 않는 값이다. 바꿀 수 없으므로 
 
 - `P2pEndpoint::bind(config)`가 tokio 런타임을 만들고 소켓을 연다. config: `enabled`, 기기 키, rendezvous 서버(주소와 서버 공개키), 페어링 허용 목록 저장소, 서버 접근 자격(선택), `settings`([설정값](#설정값)). 자격은 등록마다 `hello.credential`로 보내고, `P2pEndpoint::set_server_credential`로 바꾸면 다음 등록부터 쓴다. `Debug`와 로그에는 자격이 나오지 않는다. 켜져 있는데 서버를 주지 않으면 `bind`가 오류다.
 - 소유 런타임의 작업 스레드 수와 종료 대기 상한은 설정값이다(`runtime.worker_threads`·`runtime.shutdown_timeout`). 비동기 작업 안에서 블로킹 API를 부르면 `P2pError::InAsyncContext`다(`spawn_blocking` 안은 된다). `tokio::task::coop::unconstrained`로 감싼 작업은 가려내지 못해 거절되지 않고 그 워커를 막는다(한계는 [전송 추상화](transport.md#동기비동기-경계)).
+- `P2pEndpoint::background_registration()`이 주는 `BackgroundRegistration`은 입력 큐의 약한 핸들이다. 연결 표는 이 핸들로 endpoint의 수명을 늘리지 않고 백그라운드 등록을 붙들거나 풀 수 있다.
 - endpoint는 마지막 clone과 그 endpoint의 마지막 `P2pConnection`·스트림이 모두 drop될 때, 또는 `close()`에서 끝난다(연결만 쥐고 endpoint를 놓아도 연결은 계속 쓸 수 있다). 끝날 때는 새 블로킹 호출을 받지 않고, 런타임 안에서 막힌 호출(`accept` 등)을 `P2pError::Closed`로 깨우고, QUIC을 `closed`로 닫고, 받지 않은 연결과 소켓을 놓은 뒤 `Off`가 된다(`Off`는 소켓 없음). `close()` 뒤의 블로킹 호출은 런타임에 들어가지 않고 `Closed`(스트림은 `ConnectionAborted`)다.
 - 동기 API와 소유 런타임의 관계(블로킹 호출, 소유 스레드에서의 종료·회수, 예산이 있는 비동기 작업 안에서 부르면 `InAsyncContext` 오류, 예산이 없는 `unconstrained` 작업 안에서는 워커를 막고 소유 런타임의 `runtime.worker_threads` = 1이면 교착할 수 있음)는 [전송 추상화](transport.md#동기비동기-경계)에 적힌 규칙을 이 크레이트가 자기 API에 지킨다. 어댑터는 그 위에 아무것도 더하지 않는다.
 - 같은 기기 키로 P2P endpoint는 하나만 연다. 서버는 같은 기기 ID의 등록을 하나만 두므로(새 등록이 옛 등록을 밀어낸다), 같은 키로 둘을 열면 서로를 밀어낸다. `bind`는 키 디렉터리의 잠금 파일을 배타로 잡고, 이미 잡혀 있으면 `P2pError::EndpointInUse`를 돌려준다. 한 프로세스 안에서는 키 디렉터리를 주지 않아도 같은 기기 ID의 켜진 endpoint를 하나만 둔다(프로세스 전역 목록, 두 번째 `bind`는 `EndpointInUse`). 잠금과 목록 자리는 `Off`에서 놓는다. 독립 P2P endpoint가 필요한 인스턴스는 다른 키 디렉터리를 쓴다. SSH 경로는 이 제약 없이 같은 키를 함께 쓴다.

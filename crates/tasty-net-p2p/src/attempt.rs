@@ -287,12 +287,42 @@ enum Retry {
     Fail(Fail),
 }
 
+/// Subscribe before checking the gate so a report queued during the check cannot be missed.
+async fn settled(core: &Core) -> tokio::sync::watch::Receiver<u64> {
+    let mut moved = core.reg_changed.subscribe();
+    loop {
+        {
+            let r = lock(&core.reg);
+            let waiting_for_report = r.settling
+                && matches!(
+                    r.phase,
+                    Some(EndpointPhase::Connecting | EndpointPhase::Registered)
+                );
+            if !waiting_for_report
+                && core
+                    .pending_changes
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == u64::MIN
+            {
+                return core.network.subscribe();
+            }
+        }
+        let _changed = moved.changed().await;
+    }
+}
+
 /// The dialer (A).
 pub(crate) async fn dial(
     core: Arc<Core>,
     peer: DeviceId,
     cancel: P2pCancel,
 ) -> Result<Arc<ConnInner>, P2pConnectError> {
+    let mut down = core.shutdown.subscribe();
+    let network = tokio::select! {
+        network = settled(&core) => network,
+        () = cancel.cancelled() => return Err(P2pConnectError::Cancelled),
+        _ = down.wait_for(|down| *down) => return Err(P2pConnectError::Cancelled),
+    };
     {
         let r = lock(&core.reg);
         if r.phase != Some(EndpointPhase::Registered) {
@@ -311,9 +341,8 @@ pub(crate) async fn dial(
     );
     cancel.started(t.id);
     // The endpoint's end cancels the attempt here too; its caller was already woken.
-    let mut down = core.shutdown.subscribe();
     let r = tokio::select! {
-        r = dial_attempts(&core, &t, peer) => r,
+        r = dial_attempts(&core, &t, peer, network) => r,
         () = cancel.cancelled() => Err(Fail::new(P2pConnectError::Cancelled, "cancelled")),
         _ = down.wait_for(|down| *down) => Err(Fail {
             error: P2pConnectError::Cancelled,
@@ -333,6 +362,7 @@ async fn dial_attempts(
     core: &Arc<Core>,
     t: &Tracked,
     peer: DeviceId,
+    mut network: tokio::sync::watch::Receiver<u64>,
 ) -> Result<Arc<ConnInner>, Fail> {
     let p = &core.params;
     let mut last_mode = PunchMode::All;
@@ -385,13 +415,25 @@ async fn dial_attempts(
             }
         };
         t.update(|r| r.info.local_reflexive = reflexive);
-        let once = tokio::time::timeout_at(end, punch_once(core, t, peer, &limits, local_nat, n));
-        let outcome = match once.await {
-            Err(_) => return Err(bound_elapsed(t, last_mode)),
-            Ok(Ok(conn)) => return Ok(conn),
-            Ok(Err((mode, outcome))) => {
-                last_mode = mode.unwrap_or(last_mode);
-                outcome
+        let once = tokio::time::timeout_at(
+            end,
+            punch_once(core, t, peer, &limits, local_nat, n, network.clone()),
+        );
+        let mut interrupted = network.clone();
+        let outcome = tokio::select! {
+            biased;
+            _ = interrupted.changed() => Retry::Again(Cause::named("network_changed")),
+            done = once => match done {
+                // The generation may have changed while this poll saw the lost link.
+                Ok(Err(_)) if network.has_changed().unwrap_or(false) => {
+                    Retry::Again(Cause::named("network_changed"))
+                }
+                Err(_) => return Err(bound_elapsed(t, last_mode)),
+                Ok(Ok(conn)) => return Ok(conn),
+                Ok(Err((mode, outcome))) => {
+                    last_mode = mode.unwrap_or(last_mode);
+                    outcome
+                }
             }
         };
         let cause = match outcome {
@@ -432,6 +474,19 @@ async fn dial_attempts(
             return Err(bound_elapsed(t, last_mode));
         }
         t.update(|r| r.retry_at = None);
+        let settled_network = tokio::time::timeout_at(end, settled(core))
+            .await
+            .map_err(|_| bound_elapsed(t, last_mode))?;
+        if network.has_changed().unwrap_or(false) {
+            let r = lock(&core.reg);
+            if r.phase != Some(EndpointPhase::Registered) {
+                return Err(Fail::new(
+                    P2pConnectError::RendezvousUnavailable { stopped: r.stopped },
+                    "rendezvous_unavailable",
+                ));
+            }
+        }
+        network = settled_network;
         t.to(AttemptPhase::Requesting, Cause::named("retry_elapsed"));
     }
     Err(Fail::new(
@@ -449,6 +504,7 @@ async fn punch_once(
     limits: &Limits,
     local_nat: tasty_net_rendezvous::wire::message::NatMapping,
     n: u32,
+    network: tokio::sync::watch::Receiver<u64>,
 ) -> Result<Arc<ConnInner>, (Option<PunchMode>, Retry)> {
     let p = &core.params;
     let fail = |f: Fail| (None, Retry::Fail(f));
@@ -648,18 +704,41 @@ async fn punch_once(
         wrapped.clone(),
         conn,
         None,
+        network,
     ));
     Ok(wrapped)
 }
 
 /// The acceptor (B) of `punch_offer{punch_id, from}`.
-pub(crate) async fn accept(core: Arc<Core>, generation: u64, punch_id: u64, from: DeviceId) {
-    // The endpoint's end cancels the attempt: its guards clean up, and the shutdown closes its
-    // record with `endpoint_off`.
-    let mut down = core.shutdown.subscribe();
-    tokio::select! {
-        () = accept_punch(core.clone(), generation, punch_id, from) => {}
-        _ = down.wait_for(|down| *down) => {}
+pub(crate) fn accept(
+    core: Arc<Core>,
+    generation: u64,
+    punch_id: u64,
+    from: DeviceId,
+) -> impl Future<Output = ()> {
+    // Take the network generation at dispatch, before the spawned task can be delayed.
+    let mut network = core.network.subscribe();
+    async move {
+        let mut down = core.shutdown.subscribe();
+        let reflexive = lock(&core.reg).reflexive;
+        let t = core.tracker.start(
+            Side::Acceptor,
+            from,
+            AttemptPhase::Offered,
+            Cause::named("punch_offer"),
+            |i| {
+                i.local_bind = core.io.local_addr().ok();
+                i.local_reflexive = reflexive;
+                i.rendezvous = Some(core.server);
+            },
+        );
+        let punch = accept_punch(core, generation, punch_id, from, t.clone(), network.clone());
+        tokio::select! {
+            biased;
+            _ = down.wait_for(|down| *down) => {}
+            _ = network.changed() => t.to(AttemptPhase::Closed, Cause::named("network_changed")),
+            () = punch => {}
+        }
     }
 }
 
@@ -679,7 +758,14 @@ fn admit(
     }
 }
 
-async fn accept_punch(core: Arc<Core>, generation: u64, punch_id: u64, from: DeviceId) {
+async fn accept_punch(
+    core: Arc<Core>,
+    generation: u64,
+    punch_id: u64,
+    from: DeviceId,
+    t: Tracked,
+    watch: tokio::sync::watch::Receiver<u64>,
+) {
     let p = &core.params;
     let key: PunchKey = (generation, punch_id);
     let (sig_tx, mut signals) = mpsc::unbounded_channel();
@@ -688,26 +774,14 @@ async fn accept_punch(core: Arc<Core>, generation: u64, punch_id: u64, from: Dev
         _punch: Some(PunchHold::insert(&core, key, sig_tx)),
         session: None,
     };
-    let (mismatch, limits, local_nat, reflexive) = {
+    let (mismatch, limits, local_nat) = {
         let r = lock(&core.reg);
         (
             r.mismatch,
             r.limits,
             r.nat.as_ref().map(|j| j.mapping).unwrap_or_default(),
-            r.reflexive,
         )
     };
-    let t = core.tracker.start(
-        Side::Acceptor,
-        from,
-        AttemptPhase::Offered,
-        Cause::named("punch_offer"),
-        |i| {
-            i.local_bind = core.io.local_addr().ok();
-            i.local_reflexive = reflexive;
-            i.rendezvous = Some(core.server);
-        },
-    );
     let answer = |accept: bool, reason: Option<AnswerReason>| {
         core.send_on(
             generation,
@@ -717,6 +791,13 @@ async fn accept_punch(core: Arc<Core>, generation: u64, punch_id: u64, from: Dev
                 reason,
             }),
         )
+    };
+    let lost_cause = || {
+        Cause::named(if watch.has_changed().unwrap_or(false) {
+            "network_changed"
+        } else {
+            "rendezvous_lost"
+        })
     };
     let (Some(limits), None) = (limits, mismatch) else {
         answer(false, Some(AnswerReason::LimitsInvalid));
@@ -729,7 +810,7 @@ async fn accept_punch(core: Arc<Core>, generation: u64, punch_id: u64, from: Dev
         return;
     };
     if !answer(true, None) {
-        t.to(AttemptPhase::Closed, Cause::named("rendezvous_lost"));
+        t.to(AttemptPhase::Closed, lost_cause());
         return;
     }
     let go = match tokio::time::timeout(p.go_timeout, signals.recv()).await {
@@ -743,7 +824,7 @@ async fn accept_punch(core: Arc<Core>, generation: u64, punch_id: u64, from: Dev
             return;
         }
         Ok(Some(PunchSignal::Lost)) | Ok(None) => {
-            t.to(AttemptPhase::Closed, Cause::named("rendezvous_lost"));
+            t.to(AttemptPhase::Closed, lost_cause());
             return;
         }
     };
@@ -870,6 +951,7 @@ async fn accept_punch(core: Arc<Core>, generation: u64, punch_id: u64, from: Dev
                         wrapped,
                         conn,
                         Some(addr),
+                        watch,
                     );
                     tokio::spawn(async move {
                         watch.await;

@@ -170,6 +170,8 @@ pub struct P2pStatus {
     pub limits_mismatch: Option<&'static str>,
     /// When the registration began.
     pub registered_at: Option<SystemTime>,
+    /// When the current pause began.
+    pub paused_at: Option<SystemTime>,
     /// The reconnect attempt number.
     pub reconnect_attempt: u64,
     /// In `Backoff`: the time to the next attempt.

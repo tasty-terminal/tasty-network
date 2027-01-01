@@ -86,6 +86,7 @@ fn assert_clean(what: &str, text: &str, credential: Option<&str>) {
 /// end it as that transport would.
 fn dialing_entry(table: &ConnectionTable, conn: Connection) -> (Connection, EntryRef) {
     let entry = table.open(NewEntry {
+        home: false,
         previous: None,
         parent: None,
         peer: ConnectionPeer::default(),
@@ -1273,6 +1274,7 @@ fn closing_stream(
     .expect("first line");
     line.push(b'\n');
     let entry = table.open(NewEntry {
+        home: false,
         previous: None,
         parent: None,
         peer: ConnectionPeer::default(),
@@ -1743,6 +1745,7 @@ fn a_first_line_that_fails_with_the_peers_words_is_masked() {
         .with_connections(table.clone());
     let words = format!("revoked {} {}", hex().to_uppercase(), token_bytes());
     let entry = table.open(NewEntry {
+        home: false,
         previous: None,
         parent: None,
         peer: ConnectionPeer::default(),
@@ -1901,6 +1904,7 @@ fn the_credential_the_success_ack_sent_is_masked_in_a_later_failure() {
             watch: Arc::clone(&watch),
         };
         let entry = table.open(NewEntry {
+            home: false,
             previous: None,
             parent: None,
             peer: ConnectionPeer::default(),

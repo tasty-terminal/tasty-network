@@ -558,7 +558,7 @@ mod tests {
     impl Scene {
         fn new(side: Side) -> Self {
             let table = ConnectionTable::default();
-            let entry = open_entry(&table, side, None, ConnectionPeer::default());
+            let entry = open_entry(&table, side, None, ConnectionPeer::default(), false);
             entry.own_p2p(1, |_| {});
             Self { table, entry, side }
         }

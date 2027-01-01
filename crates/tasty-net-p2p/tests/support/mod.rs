@@ -867,3 +867,57 @@ pub fn raw_endpoint(
     quinn::Endpoint::new_with_abstract_socket(config, server, socket, Arc::new(quinn::TokioRuntime))
         .expect("raw endpoint")
 }
+
+/// Register `key` on `server` from `port` as a plain coordination client: `hello`, then the
+/// server's `welcome`. Another process with the same key does the same.
+pub fn register_raw(
+    w: &World,
+    port: Arc<Port>,
+    key: &tasty_net_identity::DeviceKey,
+    server: RendezvousServer,
+) -> (quinn::Connection, quinn::SendStream, quinn::RecvStream) {
+    use tasty_net_rendezvous::tls::{self, TlsOptions};
+    use tasty_net_rendezvous::wire::frame::{encode_frame, read_frame};
+    use tasty_net_rendezvous::wire::message::ServerMessage;
+    use tasty_net_rendezvous::wire::message::{DeviceMessage, Hello};
+    let ep = raw_endpoint(&w.rt, port, None);
+    let tls = tls::client_config(
+        key,
+        server.public_key,
+        tasty_net_rendezvous::wire::ALPN_RENDEZVOUS,
+        TlsOptions {
+            max_fragment_size: None,
+        },
+    )
+    .unwrap();
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+    let config = quinn::ClientConfig::new(Arc::new(crypto));
+    w.rt.block_on(async move {
+        let conn = ep
+            .connect_with(config, server.addr, tls::SERVER_NAME)
+            .unwrap()
+            .await
+            .expect("coordination connection");
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let hello = DeviceMessage::Hello(Hello {
+            proto: tasty_net_rendezvous::wire::PROTO,
+            host_candidates: Vec::new(),
+            credential: None,
+        });
+        let frame = encode_frame(&hello.to_json().unwrap(), 1 << 16).unwrap();
+        send.write_all(&frame).await.unwrap();
+        let welcome = read_frame(&mut recv, 1 << 16, Duration::from_secs(10))
+            .await
+            .unwrap()
+            .expect("welcome");
+        assert!(
+            matches!(
+                ServerMessage::parse(&welcome),
+                Ok(ServerMessage::Welcome(_))
+            ),
+            "{}",
+            String::from_utf8_lossy(&welcome)
+        );
+        (conn, send, recv)
+    })
+}

@@ -208,58 +208,6 @@ fn reconnect_delay_never_exceeds_max_delay() {
     }
 }
 
-/// Register `key` on `server` from `port` as a plain coordination client: `hello`, then the
-/// server's `welcome`. Another process with the same key does the same.
-fn register_raw(
-    w: &World,
-    port: Arc<support::Port>,
-    key: &tasty_net_identity::DeviceKey,
-    server: RendezvousServer,
-) -> (quinn::Connection, quinn::SendStream, quinn::RecvStream) {
-    use tasty_net_rendezvous::wire::frame::{encode_frame, read_frame};
-    use tasty_net_rendezvous::wire::message::{DeviceMessage, Hello};
-    let ep = raw_endpoint(&w.rt, port, None);
-    let tls = tls::client_config(
-        key,
-        server.public_key,
-        tasty_net_rendezvous::wire::ALPN_RENDEZVOUS,
-        TlsOptions {
-            max_fragment_size: None,
-        },
-    )
-    .unwrap();
-    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
-    let config = quinn::ClientConfig::new(Arc::new(crypto));
-    w.rt.block_on(async move {
-        let conn = ep
-            .connect_with(config, server.addr, tls::SERVER_NAME)
-            .unwrap()
-            .await
-            .expect("coordination connection");
-        let (mut send, mut recv) = conn.open_bi().await.unwrap();
-        let hello = DeviceMessage::Hello(Hello {
-            proto: tasty_net_rendezvous::wire::PROTO,
-            host_candidates: Vec::new(),
-            credential: None,
-        });
-        let frame = encode_frame(&hello.to_json().unwrap(), 1 << 16).unwrap();
-        send.write_all(&frame).await.unwrap();
-        let welcome = read_frame(&mut recv, 1 << 16, Duration::from_secs(10))
-            .await
-            .unwrap()
-            .expect("welcome");
-        assert!(
-            matches!(
-                ServerMessage::parse(&welcome),
-                Ok(ServerMessage::Welcome(_))
-            ),
-            "{}",
-            String::from_utf8_lossy(&welcome)
-        );
-        (conn, send, recv)
-    })
-}
-
 /// The same key registers from elsewhere (as another process would): the server supersedes
 /// the endpoint, which stops. One process cannot open a second endpoint for the key.
 #[test]
@@ -272,7 +220,7 @@ fn superseded_endpoint_stops() {
     let elsewhere = n2.socket(2);
     let same_key = support::device_key(&first.port, 1);
     assert_eq!(same_key.id(), first.id());
-    let _second = register_raw(&w, elsewhere, &same_key, s.info);
+    let _second = support::register_raw(&w, elsewhere, &same_key, s.info);
     stopped_with(&first, StopCause::Superseded);
 }
 

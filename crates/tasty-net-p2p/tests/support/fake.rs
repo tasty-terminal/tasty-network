@@ -80,6 +80,7 @@ impl Default for Script {
 }
 
 struct Dev {
+    connection: quinn::Connection,
     tx: mpsc::UnboundedSender<Out>,
     remote: SocketAddr,
     host: Vec<String>,
@@ -184,6 +185,11 @@ impl Fake {
         }
     }
 
+    /// Keep the old connection to check its close code after re-registration.
+    pub fn connection(&self, id: DeviceId) -> quinn::Connection {
+        self.state.lock().unwrap().devices[&id].connection.clone()
+    }
+
     /// Send a message to a registered device.
     pub fn send(&self, to: DeviceId, msg: ServerMessage) {
         if let Some(d) = self.state.lock().unwrap().devices.get(&to) {
@@ -283,6 +289,7 @@ async fn serve(conn: quinn::Connection, state: Arc<Mutex<State>>, script: Arc<Sc
     state.lock().unwrap().devices.insert(
         id,
         Dev {
+            connection: conn.clone(),
             tx,
             remote,
             host: hello.host_candidates,
@@ -325,7 +332,14 @@ async fn serve(conn: quinn::Connection, state: Arc<Mutex<State>>, script: Arc<Sc
         };
         on_message(&state, &script, id, msg);
     }
-    state.lock().unwrap().devices.remove(&id);
+    let mut state = state.lock().unwrap();
+    if state
+        .devices
+        .get(&id)
+        .is_some_and(|dev| dev.connection.stable_id() == conn.stable_id())
+    {
+        state.devices.remove(&id);
+    }
 }
 
 fn on_message(state: &Arc<Mutex<State>>, script: &Arc<Script>, from: DeviceId, msg: DeviceMessage) {

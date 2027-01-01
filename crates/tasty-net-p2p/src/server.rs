@@ -22,10 +22,13 @@ use crate::endpoint::{
 };
 use crate::error::StopCause;
 use crate::events::{Cause, CauseDetail, EndpointPhase};
+use crate::lifecycle::{Input, LifeState};
 use crate::nat;
 
 /// How a registration ended or failed.
 pub(crate) enum End {
+    Lifecycle(Cause),
+    BackoffElapsed,
     /// Reconnect after the backoff.
     Retry(Cause),
     /// Do not reconnect.
@@ -121,73 +124,171 @@ pub(crate) fn tls_stage(e: &ConnectionError) -> Option<TlsStage> {
     }
 }
 
-/// The endpoint's server loop: connect, register, keep, back off, until stopped or shut down.
-pub(crate) async fn run(core: Arc<Core>) {
-    let mut failures: u64 = u64::MIN;
-    let mut from_backoff = false;
+/// Drive one session or wait. Keep its future pinned across irrelevant notifications,
+/// including a foreground return that only cancels a scheduled close.
+async fn drive(
+    core: &Arc<Core>,
+    life: &mut LifeState,
+    inputs: &mut mpsc::UnboundedReceiver<Input>,
+    work: impl Future<Output = End>,
+) -> End {
+    let mut shutdown = core.shutdown.subscribe();
+    let mut grace = None;
+    tokio::pin!(work);
     loop {
-        if core.is_shutting_down() {
-            return;
+        tokio::select! {
+            biased;
+            _ = crate::endpoint::shut_down(&mut shutdown) => return End::Shutdown,
+            Some(input) = inputs.recv() => {
+                if let Some(cause) = on_input(core, life, input, &mut grace) {
+                    return End::Lifecycle(cause);
+                }
+            }
+            () = async {
+                if let Some((at, _)) = &grace {
+                    tokio::time::sleep_until(*at).await;
+                }
+            }, if grace.is_some() => {
+                if let Some((_, cause)) = grace.take() && !life.target() {
+                    close_coordination(&mut lock(&core.reg));
+                    return End::Lifecycle(cause);
+                }
+            }
+            end = &mut work => return end,
         }
-        lock(&core.reg).attempt += 1;
-        lock(&core.reg).next_at = None;
-        core.endpoint_to(
-            EndpointPhase::Connecting,
-            Cause::named(if from_backoff {
-                "backoff_elapsed"
-            } else {
-                "enabled"
-            }),
-        );
-        let end = session(&core).await;
-        // How long the registration that just ended was held; none when it did not register.
+    }
+}
+
+/// Some(cause) interrupts the current session or wait.
+fn on_input(
+    core: &Core,
+    life: &mut LifeState,
+    input: Input,
+    grace: &mut Option<(tokio::time::Instant, Cause)>,
+) -> Option<Cause> {
+    use EndpointPhase::*;
+    if let Input::Keep(keep) = input {
+        lock(&core.reg).keep = Some(keep);
+    }
+    let change = life.apply(input)?;
+    let mut r = lock(&core.reg);
+    let phase = r.phase.unwrap_or(Off);
+    if change.network_changed {
+        if phase != Off {
+            r.settling = true;
+        }
+        core.network.send_modify(|g| *g = g.wrapping_add(1));
+        // Retire the link under the judgement lock: no old report can
+        // release a caller waiting for the new network.
+        if phase == Registered {
+            *lock(&core.link) = None;
+        }
+        core.pending_changes
+            .fetch_sub(1, std::sync::atomic::Ordering::Release);
+        core.reg_moved();
+    }
+    let cause = Cause::named(change.cause);
+    match phase {
+        Stopped | Off => None,
+        Paused if !change.register => None,
+        Connecting if change.register => None,
+        Backoff if change.register && !change.network_changed => None,
+        Registered
+            if !change.network_changed
+                && !matches!(input, Input::App(crate::AppEvent::NetworkLost)) =>
+        {
+            if change.before != change.register {
+                if change.register {
+                    *grace = None;
+                    drop(r);
+                    core.endpoint_to(Registered, cause);
+                } else {
+                    *grace = Some((
+                        tokio::time::Instant::now() + core.params.background_grace,
+                        cause,
+                    ));
+                }
+            }
+            None
+        }
+        _ => {
+            close_coordination(&mut r);
+            Some(cause)
+        }
+    }
+}
+
+fn close_coordination(r: &mut Registration) {
+    if let Some(conn) = r.coordination.take() {
+        conn.close(CloseCode::Closed.var_int(), CloseCode::Closed.reason());
+    }
+}
+
+/// A session, its backoff and an indefinite pause all consume the same ordered inputs.
+pub(crate) async fn run(core: Arc<Core>, mut inputs: mpsc::UnboundedReceiver<Input>) {
+    let mut life = LifeState::new(core.params.background_registration);
+    let mut failures = u64::MIN;
+    let mut next = Cause::named("enabled");
+    while !core.is_shutting_down() {
+        {
+            let mut r = lock(&core.reg);
+            r.attempt += 1;
+        }
+        core.endpoint_to(EndpointPhase::Connecting, next);
+        let end = drive(&core, &mut life, &mut inputs, session(&core)).await;
         let held = lock(&core.reg).registered_since.map(|t| t.elapsed());
         clear_registration(&core);
-        // The shutdown sets its flag and reports `Off` before it closes the QUIC endpoint, so a
-        // session that ended with the closing socket's error ends here without a transition.
         if core.is_shutting_down() {
             return;
         }
-        let cause = match end {
-            End::Shutdown => return,
-            End::Stop(c) => {
-                lock(&core.reg).stopped = Some(c);
-                core.endpoint_to(
-                    EndpointPhase::Stopped,
-                    Cause::with(c.name(), CauseDetail::Stop(c)),
-                );
-                return;
-            }
-            End::Retry(c) => c,
-        };
-        // A registration held longer than reset_after starts the failures again
-        // (docs/design/p2p.md "재시도와 포기").
-        if held.is_some_and(|h| h >= core.params.reconnect.reset_after) {
-            failures = u64::MIN;
+        let mut action = end;
+        loop {
+            action = match action {
+                End::Shutdown => return,
+                End::Stop(c) => {
+                    lock(&core.reg).stopped = Some(c);
+                    core.endpoint_to(
+                        EndpointPhase::Stopped,
+                        Cause::with(c.name(), CauseDetail::Stop(c)),
+                    );
+                    drive(&core, &mut life, &mut inputs, std::future::pending()).await;
+                    return;
+                }
+                End::Retry(c) | End::Lifecycle(c) if !life.target() => {
+                    core.endpoint_to(EndpointPhase::Paused, c);
+                    drive(&core, &mut life, &mut inputs, std::future::pending()).await
+                }
+                End::BackoffElapsed => {
+                    next = Cause::named("backoff_elapsed");
+                    break;
+                }
+                End::Lifecycle(c) => {
+                    failures = u64::MIN;
+                    lock(&core.reg).attempt = u64::MIN;
+                    next = c;
+                    break;
+                }
+                End::Retry(c) => {
+                    let backoff = &core.params.reconnect;
+                    if held.is_some_and(|h| h >= backoff.reset_after) {
+                        failures = u64::MIN;
+                    }
+                    failures += 1;
+                    if backoff.max_attempts > u64::MIN && failures >= backoff.max_attempts {
+                        End::Stop(StopCause::ReconnectExhausted)
+                    } else {
+                        let delay = backoff.delay(failures, backoff.draw_jitter());
+                        lock(&core.reg).next_at = Instant::now().checked_add(delay);
+                        core.endpoint_to(EndpointPhase::Backoff, c);
+                        drive(&core, &mut life, &mut inputs, async {
+                            tokio::time::sleep(delay).await;
+                            End::BackoffElapsed
+                        })
+                        .await
+                    }
+                }
+            };
         }
-        failures += 1;
-        let max = core.params.reconnect.max_attempts;
-        if max > u64::MIN && failures >= max {
-            let c = StopCause::ReconnectExhausted;
-            lock(&core.reg).stopped = Some(c);
-            core.endpoint_to(
-                EndpointPhase::Stopped,
-                Cause::with(c.name(), CauseDetail::Stop(c)),
-            );
-            return;
-        }
-        let delay = core
-            .params
-            .reconnect
-            .delay(failures, core.params.reconnect.draw_jitter());
-        lock(&core.reg).next_at = Instant::now().checked_add(delay);
-        core.endpoint_to(EndpointPhase::Backoff, cause);
-        let mut shutdown = core.shutdown.subscribe();
-        tokio::select! {
-            () = tokio::time::sleep(delay) => {}
-            _ = crate::endpoint::shut_down(&mut shutdown) => return,
-        }
-        from_backoff = true;
     }
 }
 
@@ -206,6 +307,7 @@ pub(crate) fn clear_registration(core: &Core) {
 /// of a registration drop it through this: the server loop's (`clear_registration`) and the
 /// shutdown's, which reports `Off` in the same section.
 pub(crate) fn drop_registration(core: &Core, r: &mut Registration) {
+    r.coordination = None;
     r.reflexive = None;
     r.nat = None;
     r.limits = None;
@@ -322,6 +424,7 @@ async fn registered(
     let Some(generation) = open_registration(core, &welcome, mismatch, tx) else {
         return End::Shutdown;
     };
+    lock(&core.reg).coordination = Some(conn.clone());
     let server_limit = welcome.limits.max_message_bytes;
     core.endpoint_to(EndpointPhase::Registered, Cause::named("registered"));
     if let Some(key) = mismatch {
@@ -342,7 +445,8 @@ async fn registered(
     let (msg_tx, mut msg_rx) = mpsc::unbounded_channel();
     let limit = p.max_message_bytes;
     let frame_timeout = p.frame_timeout;
-    let reader = tokio::spawn(async move {
+    let mut reader = JoinSet::new();
+    reader.spawn(async move {
         loop {
             let r = read_frame(&mut recv, limit, frame_timeout).await;
             let stop = !matches!(r, Ok(Some(_)));
@@ -389,7 +493,7 @@ async fn registered(
             _ = crate::endpoint::shut_down(shutdown) => break End::Shutdown,
         }
     };
-    reader.abort();
+    reader.abort_all();
     end
 }
 
@@ -643,6 +747,9 @@ pub(crate) async fn rejudge(core: Arc<Core>, generation: u64) {
             .and_then(|l| coordination_frame(&report, l.max_message_bytes))
         {
             debug!(error = %e, "a judgement whose report cannot be sent dropped");
+            r.settling = false;
+            drop(r);
+            core.reg_moved();
             return;
         }
         // The report goes into the link's queue before the judgement shows in the status:
@@ -659,6 +766,7 @@ pub(crate) async fn rejudge(core: Arc<Core>, generation: u64) {
             .map(|n| (n.mapping, n.answers.first().and_then(|a| a.reflexive)));
         let changed = before != Some((j.mapping, j.answers.first().and_then(|a| a.reflexive)));
         r.nat = Some(j);
+        r.settling = false;
         // The transition goes in the same section as the check of the registration: the
         // server loop clears a registration under this lock before it moves to Backoff or
         // Stopped, so a judgement of a registration that ended never moves the state back.

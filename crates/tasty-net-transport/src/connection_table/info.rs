@@ -163,6 +163,14 @@ impl Phase {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Cause {
+    /// The app entered the background.
+    AppBackground,
+    /// The app returned to the foreground.
+    AppForeground,
+    /// A network became available or changed.
+    NetworkChanged,
+    /// No network is available.
+    NetworkLost,
     /// Port discovery over SSH failed.
     #[cfg(feature = "ssh")]
     Discovery(PortDiscoveryFailureKind),
@@ -291,6 +299,10 @@ impl Cause {
         match self {
             #[cfg(feature = "ssh")]
             Self::Discovery(_) => "discovery_failed",
+            Self::AppBackground => "app_background",
+            Self::AppForeground => "app_foreground",
+            Self::NetworkChanged => "network_changed",
+            Self::NetworkLost => "network_lost",
             Self::PeerTooOld => "peer_too_old",
             Self::TunnelFailed(_) => "tunnel_failed",
             Self::SshBackendUnavailable => "ssh_backend_unavailable",
@@ -360,7 +372,11 @@ impl Cause {
             // Only the SSH transport refuses a channel with a code.
             #[cfg(not(feature = "ssh"))]
             Self::ChannelOpenRefused(_) => true,
-            Self::TunnelFailed(_)
+            Self::AppBackground
+            | Self::AppForeground
+            | Self::NetworkChanged
+            | Self::NetworkLost
+            | Self::TunnelFailed(_)
             | Self::SshBackendUnavailable
             | Self::TunnelExited
             | Self::RemoteListenerAbsent
@@ -621,6 +637,8 @@ pub struct RedialProgress {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct ConnectionInfo {
+    /// A target the app wants to keep connected in the background.
+    pub home: bool,
     /// This entry's number.
     pub id: ConnectionId,
     /// The entry this one reconnects.

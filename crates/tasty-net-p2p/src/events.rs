@@ -28,6 +28,8 @@ pub enum EndpointPhase {
     Registered,
     /// Waiting for the next reconnect.
     Backoff,
+    /// Registration suspended until the app or network allows it.
+    Paused,
     /// Stopped without reconnecting.
     Stopped,
 }
@@ -77,6 +79,7 @@ impl EndpointPhase {
             EndpointPhase::Connecting => "Connecting",
             EndpointPhase::Registered => "Registered",
             EndpointPhase::Backoff => "Backoff",
+            EndpointPhase::Paused => "Paused",
             EndpointPhase::Stopped => "Stopped",
         }
     }
