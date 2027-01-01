@@ -28,7 +28,8 @@ use tasty_net_transport::{
 use crate::channel::{AttachLink, FrameTag, RequestChannel};
 use crate::error::{HandshakeFailure, P2pConnectFailure, RequestFailure, TooOld};
 use crate::net::{
-    AttachOptions, Dialer, EventStream, RequestOptions, SessionSource, TastyNet, TastyNetConfig,
+    AppEvent, AttachOptions, Dialer, EventStream, RequestOptions, SessionSource, TastyNet,
+    TastyNetConfig,
 };
 use crate::records::{ConnectionRecord, LinkHolder, NetEvent};
 use crate::sessions::{SshSessionCauseRecord, SshSessionEventRecord, SshSessionHandlesRecord};
@@ -812,6 +813,48 @@ fn every_p2p_error() -> Vec<P2pError> {
     ];
     all.extend(every_p2p_connect_error().into_iter().map(P2pError::Connect));
     all
+}
+
+#[test]
+fn app_events_keep_their_core_variants() {
+    use tasty_net_transport::AppEvent as Core;
+    for (event, expected) in [
+        (AppEvent::Foreground, Core::Foreground),
+        (AppEvent::Background, Core::Background),
+        (AppEvent::NetworkChanged, Core::NetworkChanged),
+        (AppEvent::NetworkLost, Core::NetworkLost),
+    ] {
+        assert_eq!(Core::from(event), expected);
+    }
+}
+
+#[test]
+fn lifecycle_causes_keep_their_kind_code_and_retry_rule() {
+    use crate::records::{CauseKind, ConnectionCause};
+    use tasty_net_transport::Cause;
+    for (cause, kind, code) in [
+        (
+            Cause::AppBackground,
+            CauseKind::AppBackground,
+            "app_background",
+        ),
+        (
+            Cause::AppForeground,
+            CauseKind::AppForeground,
+            "app_foreground",
+        ),
+        (
+            Cause::NetworkChanged,
+            CauseKind::NetworkChanged,
+            "network_changed",
+        ),
+        (Cause::NetworkLost, CauseKind::NetworkLost, "network_lost"),
+    ] {
+        let record = ConnectionCause::from(&cause);
+        assert_eq!(record.kind, kind);
+        assert_eq!(record.code, code);
+        assert!(record.retryable, "{record:?}");
+    }
 }
 
 /// A connection cause of an unavailable P2P endpoint carries the core's kind, as the same
@@ -2008,6 +2051,21 @@ pub(crate) fn config(dir: &TempDir) -> TastyNetConfig {
         caps: vec!["net.request".into()],
         p2p: None,
         settings: Vec::new(),
+    }
+}
+
+#[test]
+fn app_events_without_p2p_or_ssh_leave_the_table_empty() {
+    let dir = TempDir::new();
+    let net = TastyNet::new(config(&dir), None).expect("new");
+    for event in [
+        AppEvent::Background,
+        AppEvent::NetworkLost,
+        AppEvent::NetworkChanged,
+        AppEvent::Foreground,
+    ] {
+        net.app_event(event);
+        assert!(net.connections().is_empty(), "{event:?}");
     }
 }
 

@@ -24,6 +24,8 @@ Breaking changes, each with what a consumer changes:
   Change: Rust struct literals add the field; it defaults to `null` / `nil` in Kotlin and Swift. Kotlin and Swift apps add the cases to exhaustive `when` and `switch`, and test doubles of `TastyNet` add the methods.
 - `tasty-net-ffi`: `SftpFailure` has the new variants `TimedOut`, `AlreadyExists`, `DirNotEmpty`, `NoSpace`, `Unsupported` and `Changed { found }`, and `SftpSession` new methods (below).
   Change: Kotlin and Swift apps add the cases to exhaustive `when` and `switch`, and test doubles of `SftpSession` add the methods. Only the new calls return these variants.
+- `tasty-net-ffi`: `CauseKind` adds `AppBackground`, `AppForeground`, `NetworkChanged` and `NetworkLost`.
+  Add these cases to exhaustive Kotlin `when` and Swift `switch` expressions and implement `appEvent` in test doubles of `TastyNet`.
 
 Update the generated Kotlin and Swift sources and the native library together, both from this version.
 
@@ -32,6 +34,7 @@ Additions:
 - New crate `tasty-net-pairing`: the invitation behind a QR code (`Invitation`), the inviting side (`PairingHost`, `run_host`), the scanning side (`Joiner`, `run_joiner`), the six-digit confirmation code and the record of a paired device (`PairedPeer`). It opens no socket.
 - `tasty-net-p2p`: while `PairingList::set_candidates_open(true)` is in effect, devices off the list can connect as candidates, at most `pairing.max_candidates` (default 4) at a time. Only `P2pEndpoint::accept_pairing` gives their connections, and `P2pConnection::admission` tells how one was taken. Other stores decide with `PairingStore::admission`.
 - `tasty-net-p2p`: `ServerCredential`, `P2pConfig::server_credential` and `P2pEndpoint::set_server_credential`. `tasty-net-rendezvous`: `AccessPolicy::allows_credential`, which lets every device in by default, and `wire::message::credential_is_valid`, the range of a credential.
+- `tasty-net-ffi`: `TastyNet::app_event(AppEvent)` forwards [app visibility and network changes](docs/design/mobile.md#앱-수명) to the P2P endpoint when present and then to the connection table. Call it off the UI thread because it can wait for SSH tunnels to close.
 - `tasty-net-ffi`: `parse_invitation` and `TastyNet::pair` for the device that scans (a `PairingCodeListener` that fails ends the pairing with `PairingFailure.CodeNotShown`), `add_paired_device`, `remove_paired_device`, `paired_devices` and `set_server_credential`.
 - `tasty-net-rendezvous`: a device that closes its connection or goes silent is logged as `connection ended` or `connection timed out`, no longer as `coordination stream failed code=malformed`.
 - The embedded SSH backend supports interactive shells through `SshConnector::shell` and `ExecStdinHandle::resize`. UniFFI exposes `TastyNet::ssh_shell` and `ExecChannel::resize_pty`. Regenerate the mobile bindings when updating.

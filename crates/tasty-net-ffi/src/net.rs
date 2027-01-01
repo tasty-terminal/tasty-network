@@ -99,6 +99,30 @@ pub struct TastyNetConfig {
     pub settings: Vec<DurationSetting>,
 }
 
+/// An app visibility or network change reported by the app to [`TastyNet::app_event`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum AppEvent {
+    /// The app returned to the foreground.
+    Foreground,
+    /// The app entered the background.
+    Background,
+    /// A network is available. Each report retires the old path, even on repeated calls.
+    NetworkChanged,
+    /// No network is available.
+    NetworkLost,
+}
+
+impl From<AppEvent> for tasty_net_transport::AppEvent {
+    fn from(event: AppEvent) -> Self {
+        match event {
+            AppEvent::Foreground => Self::Foreground,
+            AppEvent::Background => Self::Background,
+            AppEvent::NetworkChanged => Self::NetworkChanged,
+            AppEvent::NetworkLost => Self::NetworkLost,
+        }
+    }
+}
+
 /// How an attach link is opened.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct AttachOptions {
@@ -324,6 +348,8 @@ pub struct TastyNet {
     device_id: DeviceId,
     dialer: Dialer,
     table: ConnectionTable,
+    /// Keep concurrent reports in the same order at the endpoint and the table.
+    app_events: Mutex<()>,
     p2p: Option<P2pTransport>,
     /// The server the P2P endpoint registers on.
     p2p_server: Option<DeviceId>,
@@ -426,6 +452,7 @@ impl TastyNet {
                 store: peer_store,
             },
             table,
+            app_events: Mutex::new(()),
             p2p,
             p2p_server,
             pairing,
@@ -433,6 +460,11 @@ impl TastyNet {
             settings,
             ssh,
         }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn p2p_endpoint(&self) -> Option<&P2pEndpoint> {
+        self.p2p.as_ref().map(P2pTransport::endpoint)
     }
 
     /// The SSH side and the registered entry of `alias`.
@@ -490,6 +522,18 @@ impl TastyNet {
     /// This device's ID. The secret key never leaves the library.
     pub fn device_id(&self) -> String {
         self.device_id.to_string()
+    }
+
+    /// Queues the event on the P2P endpoint, if present, then updates the connection table.
+    /// Without P2P only the table receives it. Apps that never call this keep the default
+    /// behavior. Call off the UI thread as this can block until SSH tunnels close.
+    pub fn app_event(&self, event: AppEvent) {
+        let _guard = lock(&self.app_events);
+        let core = event.into();
+        if let Some(p2p) = &self.p2p {
+            p2p.endpoint().app_event(core);
+        }
+        self.table.app_event(core);
     }
 
     /// A snapshot of every connection, oldest first.

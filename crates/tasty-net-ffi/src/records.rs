@@ -399,6 +399,14 @@ pub enum CauseKind {
     /// Android blocked the embedded backend's connection for the local network permission.
     /// It stays until the permission changes.
     LocalNetworkBlocked,
+    /// The app entered the background.
+    AppBackground,
+    /// The app returned to the foreground.
+    AppForeground,
+    /// A network became available or changed.
+    NetworkChanged,
+    /// No network is available.
+    NetworkLost,
     /// A cause this version does not know.
     Other,
 }
@@ -460,6 +468,10 @@ impl From<&Cause> for ConnectionCause {
             },
             Cause::LocalNetworkDenied => CauseKind::LocalNetworkDenied,
             Cause::LocalNetworkBlocked => CauseKind::LocalNetworkBlocked,
+            Cause::AppBackground => CauseKind::AppBackground,
+            Cause::AppForeground => CauseKind::AppForeground,
+            Cause::NetworkChanged => CauseKind::NetworkChanged,
+            Cause::NetworkLost => CauseKind::NetworkLost,
             _ => CauseKind::Other,
         };
         Self {

@@ -9,6 +9,7 @@
 //!   SSH targets by alias, attach and request over SSH, remote commands
 //!   ([`TastyNet::ssh_exec`]), SFTP reads and writes ([`TastyNet::sftp`]), the SSH session
 //!   list ([`TastyNet::ssh_sessions`]) and the settings query ([`TastyNet::ssh_inspect`]).
+//!   [`TastyNet::app_event`] forwards app visibility and network changes to the endpoint and table.
 //! - [`parse_invitation`], [`TastyNet::pair`]: pairing with the device whose QR code the app
 //!   scanned. The app shows the code [`PairingCodeListener`] gets and keeps the record.
 //! - [`EventStream`]: the connection table's events and, with an SSH setup, the SSH session
@@ -81,7 +82,8 @@ pub use inspect::{
 };
 pub use local_network::{LocalNetworkCheck, LocalNetworkCheckError};
 pub use net::{
-    AttachOptions, DurationSetting, EventStream, P2pSetup, RequestOptions, TastyNet, TastyNetConfig,
+    AppEvent, AttachOptions, DurationSetting, EventStream, P2pSetup, RequestOptions, TastyNet,
+    TastyNetConfig,
 };
 pub use pairing::{
     InvitationFailureKind, InvitationRecord, PairedPeerRecord, PairingCodeError,

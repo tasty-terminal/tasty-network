@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tasty_net_identity::{DeviceId, DeviceKey};
 use tasty_net_p2p::settings::{P2pSettings, Value as P2pValue};
-use tasty_net_p2p::{P2pConfig, P2pEndpoint, P2pStream, PairingList};
+use tasty_net_p2p::{EndpointPhase, P2pConfig, P2pEndpoint, P2pStream, PairingList};
 use tasty_net_pairing::settings::PairingSettings;
 use tasty_net_pairing::{Decision, PairError, PairedPeer, PairingHost, PairingServer, run_host};
 use tasty_net_rendezvous::server::{Server, ServerConfig};
@@ -27,7 +27,7 @@ use tasty_net_transport::{
 
 use crate::channel::FrameTag;
 use crate::error::{HandshakeFailure, RequestFailure};
-use crate::net::{AttachOptions, P2pSetup, RequestOptions, TastyNet, TastyNetConfig};
+use crate::net::{AppEvent, AttachOptions, P2pSetup, RequestOptions, TastyNet, TastyNetConfig};
 use crate::pairing::{
     InvitationFailureKind, PairingCodeError, PairingCodeListener, PairingFailure, PairingRefusal,
     parse_invitation,
@@ -305,6 +305,33 @@ fn request_options() -> RequestOptions {
         name: Some("desk".into()),
         peer_name: Some("desk".into()),
     }
+}
+
+#[test]
+fn app_events_pause_and_resume_p2p_registration() {
+    let server = Rendezvous::start();
+    let dir = TempDir::new();
+    let net = TastyNet::new(p2p_config(&dir, &server, key(230).id()), None).expect("new");
+    let endpoint = net.p2p_endpoint().expect("P2P enabled");
+    let wait_for = |expected| {
+        let started = Instant::now();
+        loop {
+            let state = endpoint.status().state;
+            if state == expected {
+                return;
+            }
+            assert!(
+                started.elapsed() < PATIENCE,
+                "expected {expected:?}, got {state:?}"
+            );
+            std::thread::sleep(RETRY_WAIT);
+        }
+    };
+    wait_for(EndpointPhase::Registered);
+    net.app_event(AppEvent::NetworkLost);
+    wait_for(EndpointPhase::Paused);
+    net.app_event(AppEvent::NetworkChanged);
+    wait_for(EndpointPhase::Registered);
 }
 
 #[test]

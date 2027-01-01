@@ -17,13 +17,14 @@ use support::russh_server::{RusshServer, Secrets};
 use support::scene::{Scene, one_at_a_time};
 use support::sshd::SshServer;
 use tasty_net_ffi::{
-    AttachOptions, CancelHandle, ExecChannel, ExecEventRecord, ExecFailure, ExecOptionsInput,
-    ExecStreamKind, ExitRecord, FrameTag, HandshakeFailure, HostKeyQuestionRecord,
-    HostKeyReasonKind, KeyboardInteractiveRecord, LinkHolder, MemoryKeyFailure, PortDiscoveryInput,
-    PortModeKind, RequestOptions, SftpFailure, SftpFileKindRecord, SftpRenameKind, SftpSession,
-    SftpStampRecord, SftpWriteFailure, SftpWriteOptionsInput, SshBackendChoiceRecord,
-    SshBackendKindRecord, SshFailure, SshKey, SshPrompt, SshPromptError, SshPurposeInput,
-    SshSettingInput, SshSettingValue, SshSetup, SshTargetInput, TastyNet, TastyNetConfig,
+    AppEvent, AttachOptions, CancelHandle, CauseKind, ConnectionStatus, ExecChannel,
+    ExecEventRecord, ExecFailure, ExecOptionsInput, ExecStreamKind, ExitRecord, FrameTag,
+    HandshakeFailure, HostKeyQuestionRecord, HostKeyReasonKind, KeyboardInteractiveRecord,
+    LinkHolder, MemoryKeyFailure, PortDiscoveryInput, PortModeKind, RequestOptions, SftpFailure,
+    SftpFileKindRecord, SftpRenameKind, SftpSession, SftpStampRecord, SftpWriteFailure,
+    SftpWriteOptionsInput, SshBackendChoiceRecord, SshBackendKindRecord, SshFailure, SshKey,
+    SshPrompt, SshPromptError, SshPurposeInput, SshSettingInput, SshSettingValue, SshSetup,
+    SshTargetInput, TastyNet, TastyNetConfig,
 };
 
 /// How long a step that connects may take.
@@ -865,6 +866,51 @@ fn attach_and_request_run_over_ssh_with_each_alias_discovery() {
     }
 
     drop((held, link, bulk, channel, request, ordered));
+    ssh.stop();
+    Scene::stop_server(server);
+    scene.finish();
+}
+
+#[test]
+fn a_network_change_retires_the_ssh_tunnel_and_allows_a_new_attach() {
+    let _one = one_at_a_time();
+    let mut scene = Scene::new();
+    let (server, _ready) = scene.start_server();
+    let app = App::new("ffi-network-change");
+    let ssh = served(&app, Secrets::default(), ACCEPT_NEW);
+    let net = app.net(vec![], None);
+    net.set_ssh_target("h".to_string(), target(Some(explicit(&scene.record))))
+        .expect("h");
+    let attach = || {
+        net.open_ssh_attach("h".to_string(), attach_options(), None)
+            .expect("attach")
+    };
+    let connected_id = || {
+        net.connections()
+            .into_iter()
+            .find(|c| c.ssh.is_some() && c.state == ConnectionStatus::Connected)
+            .expect("connected SSH tunnel")
+            .id
+    };
+    let first = attach();
+    let id = connected_id();
+    for event in [AppEvent::Background, AppEvent::NetworkLost] {
+        net.app_event(event);
+        assert_eq!(
+            net.connection(id).expect("tunnel").state,
+            ConnectionStatus::Connected
+        );
+    }
+    net.app_event(AppEvent::NetworkChanged);
+    let retired = net.connection(id).expect("retired tunnel");
+    assert_eq!(retired.state, ConnectionStatus::Disconnected);
+    let cause = retired.last_cause.expect("disconnect cause");
+    assert_eq!(cause.kind, CauseKind::NetworkChanged);
+    assert!(cause.retryable);
+    let second = attach();
+    assert_ne!(connected_id(), id);
+
+    drop((first, second));
     ssh.stop();
     Scene::stop_server(server);
     scene.finish();
