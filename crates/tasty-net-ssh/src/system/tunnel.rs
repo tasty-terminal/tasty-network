@@ -429,7 +429,6 @@ fn poll_until_ready(
 mod tests {
     use super::*;
     use crate::SpawnHook;
-    use std::sync::PoisonError;
     use std::sync::atomic::AtomicUsize;
 
     /// Held while a test reserves, frees or listens on ports the kernel picks: every test of this
@@ -770,6 +769,7 @@ mod tests {
         use crate::listener::RemoteListenerAbsent;
         use std::io::{Read, Write};
         use std::path::{Path, PathBuf};
+        use std::sync::PoisonError;
 
         const FAKE_ARGS_ENV: &str = "TASTY_NET_SSH_FAKE_FORWARDER_ARGS";
         /// How the forwarding fake binds its local port ([`fake_bind`]).
