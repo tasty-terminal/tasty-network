@@ -837,6 +837,21 @@ fn an_invitation_that_cannot_be_used_sends_nothing() {
 }
 
 #[test]
+fn a_host_that_breaks_the_protocol_is_told_apart() {
+    let failure = PairingFailure::from(PairError::Protocol);
+    assert_eq!(failure, PairingFailure::ProtocolViolation);
+    assert_eq!(failure.to_string(), PairError::Protocol.to_string());
+    assert_eq!(
+        PairingFailure::from(PairError::Timeout),
+        PairingFailure::Timeout
+    );
+    assert_eq!(
+        PairingFailure::from(PairError::Tampered),
+        PairingFailure::Tampered
+    );
+}
+
+#[test]
 fn a_server_credential_is_checked_and_hidden() {
     let server = Rendezvous::start();
     let dir = TempDir::new();

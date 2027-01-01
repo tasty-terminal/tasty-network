@@ -182,7 +182,8 @@ pub enum PairingFailure {
         kind: P2pFailureKind,
     },
     /// The inviting device broke the pairing protocol.
-    Protocol,
+    /// Swift does not allow `Protocol` as the name of a case without associated values.
+    ProtocolViolation,
     /// The inviting device did not answer in time.
     Timeout,
     /// The connection failed during the exchange.
@@ -211,7 +212,7 @@ impl fmt::Display for PairingFailure {
                 f.write_str("the pairing invitation names another rendezvous server")
             }
             Self::Unavailable { kind } => write!(f, "P2P cannot be used: {kind:?}"),
-            Self::Protocol => PairError::Protocol.fmt(f),
+            Self::ProtocolViolation => PairError::Protocol.fmt(f),
             Self::Timeout => PairError::Timeout.fmt(f),
             Self::Io { detail } => write!(f, "the pairing failed: {detail}"),
             Self::Cancelled => f.write_str("the pairing was cancelled"),
@@ -242,7 +243,7 @@ impl From<PairError> for PairingFailure {
             },
             PairError::Tampered => Self::Tampered,
             PairError::CodeNotShown => Self::CodeNotShown,
-            PairError::Protocol => Self::Protocol,
+            PairError::Protocol => Self::ProtocolViolation,
             PairError::Timeout => Self::Timeout,
             PairError::Io(kind) => Self::Io {
                 detail: kind.to_string(),

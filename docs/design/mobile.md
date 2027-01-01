@@ -319,7 +319,7 @@ P2P 정본의 흐름 번호([P2P 흐름](p2p.md#흐름))로 적는다.
 | 허용 목록 | `add_paired_device(id)`, `remove_paired_device(id) -> bool`, `paired_devices()`. 앱이 다시 시작하면 보관한 기기 ID를 `P2pSetup.paired_devices`로 준다 | [저장과 해제](pairing.md#저장과-해제) |
 | 자격 | `P2pSetup.server_credential`, `set_server_credential(credential)`(다음 등록부터). 보이는 ASCII(0x21–0x7E) 1–4096바이트가 아니면 `SetupFailure::InvalidCredential`이다. Rust `Debug`에는 있는지만 나온다. `P2pSetup`의 Kotlin `toString()`도 Rust `Debug`를 따라(`#[uniffi::export(Debug)]`) 자격이 있는지만 보이고, 그것을 품은 `TastyNetConfig`의 `toString()`도 같다 | [서버 접근 자격](pairing.md#서버-접근-자격) |
 
-오류 `PairingFailure`: `Invitation { kind }`, `Refused { reason }`, `Tampered`, `CodeNotShown`(앱이 확인 코드를 보이지 못함), `Connect { failure }`(펀칭·서버 쪽 실패, 자격 거절 포함), `NoP2p`(P2P 설정 없음), `OtherServer`(초대의 서버가 이 `TastyNet`의 서버가 아님), `Unavailable { kind }`(endpoint를 쓸 수 없음), `Protocol`, `Timeout`, `Io { detail }`, `Cancelled`.
+오류 `PairingFailure`: `Invitation { kind }`, `Refused { reason }`, `Tampered`, `CodeNotShown`(앱이 확인 코드를 보이지 못함), `Connect { failure }`(펀칭·서버 쪽 실패, 자격 거절 포함), `NoP2p`(P2P 설정 없음), `OtherServer`(초대의 서버가 이 `TastyNet`의 서버가 아님), `Unavailable { kind }`(endpoint를 쓸 수 없음), `ProtocolViolation`(초대 측이 페어링 규약을 어김. 코어의 `PairError::Protocol`에 해당하며, 필드 없는 `Protocol`은 Swift에서 case 이름으로 쓸 수 없어 이름이 다르다), `Timeout`, `Io { detail }`, `Cancelled`.
 
 ### 바인딩 API (2단계, SSH)
 
