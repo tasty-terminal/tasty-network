@@ -6,6 +6,8 @@ All crates share one workspace version and are not published to crates.io. Consu
 
 ## Unreleased
 
+## v0.4.0
+
 ### Wire
 
 - Handshake `proto`, `caps`, ALPN and the frame format are the same as v0.3.1.
